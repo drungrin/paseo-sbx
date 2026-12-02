@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
-import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, type Spawner } from "../server/hosts/daemon";
+import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/instance";
@@ -15,7 +15,7 @@ import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { createHost, hostConnection, hostLabel, removeHost, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
-import { cloneStaging, inspectSource, isNetworkUrl } from "../server/hosts/staging";
+import { cloneStaging, inspectSource, isNetworkUrl, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
 let paths: HostPaths;
@@ -180,6 +180,28 @@ describe("gateway", () => {
     expect(readGateway({ CLAUDE_CONFIG_DIR: join(root, "none") }, root)).toBeNull();
   });
 
+  it("refuses unreadable settings and a base URL that is not a URL", () => {
+    const env = settings({});
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, "settings.json"), "{");
+    expect(() => readGateway(env, root)).toThrow(/not valid JSON/);
+    expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "not a url" }), root)).toThrow(/not a URL/);
+  });
+
+  it("reads the placeholder from sbx 0.54's real output", async () => {
+    // Captured from sbx 0.54 with a dummy value.
+    const stdout =
+      "Applied secret updates to sandbox paseo-host-exp-secret-0000aaaa\n" +
+      "Saved custom secret sbx-cs-QbnDM7w55IweJUOC for target example.invalid env EXP_DUMMY (paseo-host-exp-secret-0000aaaa)\n" +
+      "  Generated placeholder:  sbx-cs-QbnDM7w55IweJUOC\n";
+    const stderr =
+      'You may need to update environment variable EXP_DUMMY inside sandbox "paseo-host-exp-secret-0000aaaa" to "sbx-cs-QbnDM7w55IweJUOC" (the placeholder value).\n';
+    const gateway = { baseUrl: "http://g/", rule: "g:80", secretHosts: ["g"], token: "t" };
+    await expect(installGateway(async (args) => (args[0] === "secret" ? ok(stdout, stderr) : ok()), "s", gateway)).resolves.toBe(
+      "sbx-cs-QbnDM7w55IweJUOC",
+    );
+    await expect(installGateway(async (args) => (args[0] === "secret" ? ok("Saved") : ok()), "s", gateway)).rejects.toThrow(/placeholder: Saved/);
+  });
+
   it("passes the token on stdin only and returns the placeholder", async () => {
     const calls: Array<{ args: string[]; input?: string }> = [];
     const run: SbxRunner = async (args, options) => {
@@ -229,6 +251,20 @@ describe("staging clone", () => {
   it("refuses a directory that is not a git repository", async () => {
     mkdirSync(join(root, "plain"));
     await expect(inspectSource(join(root, "plain"))).rejects.toThrow(/not a git repository/);
+  });
+
+  it("copies remotes without the credentials in their URLs", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "remote", "add", "origin", "https://user:tok123@github.com/me/app.git");
+    gitRun(repo, "remote", "add", "bare", "https://tok456@github.com/me/other.git");
+    gitRun(repo, "remote", "add", "ssh", "ssh://git:pw789@host.example/me/app.git");
+    const dest = join(root, "staging", "s");
+    await cloneStaging(await inspectSource(repo), "main", dest);
+    const remotes = gitRun(dest, "remote", "-v");
+    expect(remotes).not.toMatch(/tok123|tok456|pw789|user/);
+    expect(remotes).toContain("https://github.com/me/app.git");
+    expect(remotes).toContain("ssh://git@host.example/me/app.git");
+    expect(remoteUrlForVm("git@github.com:me/app.git")).toBe("git@github.com:me/app.git");
   });
 
   it("tells network remotes from local paths", () => {
@@ -311,6 +347,54 @@ describe("B", () => {
     vi.advanceTimersByTime(60_000);
     expect(children).toHaveLength(2);
   });
+
+  function fakeSpawner(children: EventEmitter[]): Spawner {
+    return () => {
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });
+      children.push(child);
+      return child as never;
+    };
+  }
+
+  it("survives sbx failing to run and tries again", () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", () => undefined);
+    daemons.start(record());
+    expect(() => children[0].emit("error", new Error("spawn sbx ENOENT"))).not.toThrow();
+    expect(daemons.isRunning("paseo-host-app-0123abcd")).toBe(false);
+    children[0].emit("exit", null);
+    vi.advanceTimersByTime(1000);
+    expect(children).toHaveLength(2);
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(2);
+    daemons.stopAll();
+  });
+
+  it("starts once when asked during a pending restart", () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", () => undefined);
+    daemons.start(record());
+    children[0].emit("exit", 1);
+    vi.advanceTimersByTime(500);
+    daemons.start(record());
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(2);
+    daemons.stopAll();
+  });
+
+  it("cuts a health check that never answers", async () => {
+    vi.useFakeTimers();
+    const hanging = (_url: string, init: { signal: AbortSignal }) =>
+      new Promise<{ ok: boolean; status: number }>((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    const waiting = waitHealthy(1, 5000, hanging);
+    const checked = expect(waiting).rejects.toThrow(/within 5 s \(aborted\)/);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await checked;
+  });
 });
 
 describe("Paseo install", () => {
@@ -334,7 +418,8 @@ describe("provisioning", () => {
   let repo: string;
   let calls: string[][];
   let inspectMounts: object[];
-  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string };
+  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean };
+  let rmResult: SbxResult;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
 
@@ -344,6 +429,7 @@ describe("provisioning", () => {
     mkdirSync(install);
     calls = [];
     inspectMounts = [];
+    rmResult = ok();
     const run: SbxRunner = async (args) => {
       calls.push(args);
       if (args[0] === "policy" && args[1] === "ls") {
@@ -352,12 +438,14 @@ describe("provisioning", () => {
       if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
+      if (args[0] === "rm") return rmResult;
       return ok();
     };
     const fakeHosts = {
       added: [] as unknown[],
       removed: [] as string[],
       status: "online",
+      registered: true,
       async add(input: unknown) {
         fakeHosts.added.push(input);
         return { registrationId: "hst_1" };
@@ -365,7 +453,7 @@ describe("provisioning", () => {
       async list() {
         return {
           self: { serverId: "srv_a", label: "a" },
-          hosts: [{ registrationId: "hst_1", serverId: "srv_b", status: fakeHosts.status, error: null }],
+          hosts: fakeHosts.registered ? [{ registrationId: "hst_1", serverId: "srv_b", status: fakeHosts.status, error: null }] : [],
         };
       },
       async remove(id: string) {
@@ -439,8 +527,17 @@ describe("provisioning", () => {
     await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/did not come online/);
     expect(hostsApi.removed).toEqual(["hst_1"]);
     expect(daemons.stop).toHaveBeenCalled();
-    expect(calls.some((args) => args[0] === "secret" && args[1] === "rm")).toBe(true);
+    expect(calls.some((args) => args[0] === "rm")).toBe(true);
     expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("keeps the record failed when the undo cannot remove the VM", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: "/mangled", read_only: false }];
+    rmResult = { code: 1, stdout: "", stderr: "timed out" };
+    await expect(createHost(deps, hostsApi, { source: repo, cpus: 0 })).rejects.toThrow(/differently than asked/);
+    const name = nameOf();
+    expect(calls.find((args) => args[0] === "create")).not.toContain("--cpus");
+    expect(readRecord(paths, name)).toMatchObject({ state: "failed", error: expect.stringContaining("timed out") });
   });
 
   it("removes and starts a recorded sandbox host", async () => {
@@ -454,6 +551,34 @@ describe("provisioning", () => {
     expect(calls).toContainEqual(["rm", "-f", "paseo-host-app-0123abcd"]);
     expect(existsSync(staging)).toBe(false);
     expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("keeps a host it could not remove as failed, for another Remove", async () => {
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
+    mkdirSync(staging, { recursive: true });
+    writeRecord(paths, record({ registrationId: "hst_1", gatewayPlaceholder: "sbx-cs-PH1" }));
+    rmResult = { code: 1, stdout: "", stderr: "daemon not running" };
+    await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/daemon not running/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "failed", registrationId: null });
+    expect(existsSync(staging)).toBe(true);
+    rmResult = ok();
+    hostsApi.registered = false;
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("starts only complete hosts, and stops B when it does not come up", async () => {
+    writeRecord(paths, record({ state: "failed" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/remove it and create it again/);
+    expect(daemons.start).not.toHaveBeenCalled();
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1" }));
+    deps.waitHealthy = async () => {
+      throw new Error("B did not answer");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/did not answer/);
+    expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "stopped", error: expect.stringContaining("did not answer") });
   });
 
   it("marks an interrupted creation failed and resumes active hosts at start", () => {

@@ -27,9 +27,9 @@ const PASSWORD_FILE = "$HOME/.paseo-sbx-password";
 export async function prepareGuest(run: SbxRunner, sandbox: string): Promise<void> {
   const script = [
     "set -e",
+    "umask 077",
     'rm -rf "$HOME/.paseo"',
     'mkdir -p "$HOME/.paseo"',
-    "umask 077",
     'cat > "$HOME/.paseo/config.json"',
     `head -c 24 /dev/urandom | base64 | tr -d '/+=' > "${PASSWORD_FILE}"`,
   ].join("; ");
@@ -63,19 +63,27 @@ export function daemonArgs(record: HostRecord, paseoLink: string): string[] {
   return ["exec", ...env, record.name, "sh", "-c", script];
 }
 
-export type FetchLike = (url: string) => Promise<{ ok: boolean }>;
+export type FetchLike = (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
 
+/** Waits for B's health endpoint; each try is cut at 2 s so a silent port cannot outlast the deadline. */
 export async function waitHealthy(port: number, timeoutMs = 60_000, fetchFn: FetchLike = fetch): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let last = "no answer";
   while (Date.now() < deadline) {
+    const abort = new AbortController();
+    const cut = setTimeout(() => abort.abort(), 2000);
     try {
-      if ((await fetchFn(`http://127.0.0.1:${port}/api/health`)).ok) return;
-    } catch {
-      // not listening yet
+      const response = await fetchFn(`http://127.0.0.1:${port}/api/health`, { signal: abort.signal });
+      if (response.ok) return;
+      last = `HTTP ${response.status}`;
+    } catch (error) {
+      last = error instanceof Error ? error.message : String(error);
+    } finally {
+      clearTimeout(cut);
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error(`B did not answer on 127.0.0.1:${port} within ${Math.round(timeoutMs / 1000)} s`);
+  throw new Error(`B did not answer on 127.0.0.1:${port} within ${Math.round(timeoutMs / 1000)} s (${last})`);
 }
 
 export type Spawner = (args: string[]) => ChildProcess;
@@ -103,6 +111,11 @@ export class HostDaemons {
     if (current?.child) return;
     const entry = current ?? { record, child: null, failures: 0, timer: null };
     entry.record = record;
+    // A restart may be pending: launching now replaces it, never adds a second B.
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
     this.wanted.set(record.name, entry);
     this.launch(record.name);
   }
@@ -125,7 +138,7 @@ export class HostDaemons {
 
   private launch(name: string): void {
     const entry = this.wanted.get(name);
-    if (!entry) return;
+    if (!entry || entry.child) return;
     const started = Date.now();
     const child = this.spawner(daemonArgs(entry.record, this.paseoLink));
     entry.child = child;
@@ -133,16 +146,24 @@ export class HostDaemons {
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2000);
     });
-    child.on("exit", (code) => {
-      if (this.wanted.get(name) !== entry) return;
+    // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'exit'; a process that ran
+    // emits 'exit' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be
+    // thrown and take the plugin's process down.
+    let ended = false;
+    const end = (reason: string) => {
+      if (ended) return;
+      ended = true;
+      if (this.wanted.get(name) !== entry || entry.child !== child) return;
       entry.child = null;
       entry.failures = Date.now() - started > 60_000 ? 1 : entry.failures + 1;
       const delay = Math.min(30_000, 1000 * 2 ** (entry.failures - 1));
-      this.log(`${name}: B exited (code ${code ?? "signal"}), restarting in ${delay / 1000} s${stderr ? `: ${stderr.trim().slice(-300)}` : ""}`);
+      this.log(`${name}: B ${reason}, restarting in ${delay / 1000} s${stderr ? `: ${stderr.trim().slice(-300)}` : ""}`);
       entry.timer = setTimeout(() => {
         entry.timer = null;
         this.launch(name);
       }, delay);
-    });
+    };
+    child.on("error", (error) => end(`could not run (${error.message})`));
+    child.on("exit", (code) => end(`exited (code ${code ?? "signal"})`));
   }
 }

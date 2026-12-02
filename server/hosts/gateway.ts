@@ -18,25 +18,35 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 /**
  * The Claude gateway of your host Claude settings (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`),
- * or null when there is none. A loopback gateway is reached from the VM at `host.docker.internal`,
- * which sbx's policy names `localhost`.
+ * or null when there is no settings file or no base URL. A settings file that cannot be read or
+ * parsed, or a base URL that is not a URL, is an error: a sandbox created without its gateway
+ * would only fail later, in the agent. A loopback gateway is reached from the VM at
+ * `host.docker.internal`, which sbx's policy names `localhost`.
  */
 export function readGateway(env: NodeJS.ProcessEnv = process.env, home = homedir()): Gateway | null {
   const file = join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "settings.json");
-  let settingsEnv: Record<string, unknown> = {};
+  let text: string;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { env?: Record<string, unknown> };
-    settingsEnv = parsed.env ?? {};
-  } catch {
-    return null;
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error(`cannot read ${file}: ${error instanceof Error ? error.message : error}`);
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${file} is not valid JSON: ${error instanceof Error ? error.message : error}`);
+  }
+  const rawEnv = parsed && typeof parsed === "object" ? (parsed as { env?: unknown }).env : undefined;
+  const settingsEnv = rawEnv && typeof rawEnv === "object" ? (rawEnv as Record<string, unknown>) : {};
   const base = typeof settingsEnv.ANTHROPIC_BASE_URL === "string" ? settingsEnv.ANTHROPIC_BASE_URL : null;
   if (!base) return null;
   let url: URL;
   try {
     url = new URL(base);
   } catch {
-    return null;
+    throw new Error(`env.ANTHROPIC_BASE_URL in ${file} is not a URL`);
   }
   const port = url.port || (url.protocol === "https:" ? "443" : "80");
   const loopback = LOOPBACK.has(url.hostname);
@@ -55,7 +65,8 @@ const PLACEHOLDER = /sbx-cs-[A-Za-z0-9]+/;
 /**
  * Lets one sandbox use the gateway: a network rule for it and, with a token, a sandbox-scoped custom
  * secret whose placeholder is all the VM sees. The token goes to sbx over stdin. Returns the
- * placeholder, or null without a token.
+ * placeholder, or null without a token. Both are scoped to the sandbox and `sbx rm` removes them
+ * with it (checked with sbx 0.54), so there is no separate cleanup.
  */
 export async function installGateway(run: SbxRunner, sandbox: string, gateway: Gateway): Promise<string | null> {
   await sbxOk(run, ["policy", "allow", "network", "--sandbox", sandbox, gateway.rule], `sbx policy allow ${gateway.rule}`);
@@ -68,11 +79,6 @@ export async function installGateway(run: SbxRunner, sandbox: string, gateway: G
   if (result.code !== 0) throw new HostSbxError("sbx secret set-custom", result);
   // sbx prints the generated placeholder on stdout or stderr depending on the terminal.
   const placeholder = PLACEHOLDER.exec(`${result.stdout}\n${result.stderr}`)?.[0];
-  if (!placeholder) throw new Error("sbx did not report the gateway secret's placeholder");
+  if (!placeholder) throw new Error(`sbx did not report the gateway secret's placeholder: ${`${result.stdout} ${result.stderr}`.trim()}`);
   return placeholder;
-}
-
-/** Removes the sandbox's gateway secret; the sandbox's own rules go with it. */
-export async function removeGatewaySecret(run: SbxRunner, sandbox: string, placeholder: string): Promise<void> {
-  await run(["secret", "rm", "--placeholder", placeholder, "--sandbox", sandbox, "-f"]);
 }

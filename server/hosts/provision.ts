@@ -4,13 +4,13 @@ import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
-import { installGateway, removeGatewaySecret, type Gateway } from "./gateway";
+import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance } from "./instance";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { ensurePaseoLink } from "./paseo-install";
 import type { HostPaths } from "./paths";
 import { hostName, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
-import { sbxOk, type SbxRunner } from "./sbx";
+import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 import { cloneStaging, inspectSource } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
@@ -74,11 +74,30 @@ async function waitOnline(hosts: HostsApi, registrationId: string, timeoutMs: nu
   throw new Error(`the sandbox host did not come online (${last})`);
 }
 
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Removes the VM; its sandbox-scoped network rule and gateway secret go with it. Gone is fine. */
+async function removeSandbox(run: SbxRunner, name: string): Promise<void> {
+  const removed = await run(["rm", "-f", name], { timeoutMs: 180_000 });
+  if (removed.code !== 0 && !/no such|not found/i.test(removed.stderr + removed.stdout)) {
+    throw new HostSbxError(`sbx rm ${name}`, removed);
+  }
+}
+
+/** Removes A's registration of a sandbox host if it is still there (the user may have removed it). */
+async function removeRegistration(hosts: HostsApi, registrationId: string): Promise<void> {
+  const directory = await hosts.list();
+  if (directory.hosts.some((host) => host.registrationId === registrationId)) await hosts.remove(registrationId);
+}
+
 /**
- * Creates a sandbox host for a repository: staging clone (tracked files only), a clone-mode VM in
+ * Creates a sandbox host for a repository: staging clone (tracked files and history), a clone-mode VM in
  * the deny-by-default instance with this daemon's Paseo install mounted read-only, the gateway
  * secret, B started with a fresh home and password, and B registered here. A failed step undoes the
- * earlier ones, record included.
+ * earlier ones and drops the record; if part of the undo fails, the record stays as failed so
+ * Remove can finish it.
  */
 export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateHostInput): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
@@ -104,17 +123,15 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
     error: null,
     createdAt: now(),
   });
-  const undo: Array<() => Promise<void>> = [async () => removeRecord(deps.paths, name)];
+  const undo: Array<() => Promise<void>> = [];
   try {
     undo.push(async () => rmSync(staging, { recursive: true, force: true }));
     await cloneStaging(source, branch, staging);
 
-    undo.push(async () => {
-      await deps.run(["rm", "-f", name], { timeoutMs: 180_000 });
-    });
+    undo.push(() => removeSandbox(deps.run, name));
     const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
     if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
-    if (input.cpus !== undefined) create.push("--cpus", String(input.cpus));
+    if (input.cpus) create.push("--cpus", String(input.cpus));
     create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoLink}:ro`);
     await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000 });
 
@@ -127,7 +144,6 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
     const gateway = deps.readGateway();
     if (gateway) {
       const placeholder = await installGateway(deps.run, name, gateway);
-      if (placeholder) undo.push(async () => removeGatewaySecret(deps.run, name, placeholder));
       record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayPlaceholder: placeholder });
     }
 
@@ -143,45 +159,70 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
       metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
       sourceKey: name,
     });
-    undo.push(async () => {
-      await hosts.remove(registration.registrationId).catch(() => undefined);
-    });
     record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
+    undo.push(async () => {
+      await removeRegistration(hosts, registration.registrationId);
+      updateRecord(deps.paths, name, { registrationId: null });
+    });
     const serverId = await waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000);
     record = updateRecord(deps.paths, name, { serverId, state: "active" });
     return { record, uncommitted: source.uncommitted };
   } catch (error) {
+    const left: string[] = [];
     for (const step of undo.reverse()) {
       await step().catch((cleanup: unknown) => {
-        console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${cleanup instanceof Error ? cleanup.message : cleanup}`);
+        left.push(message(cleanup));
+        console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
       });
     }
+    if (left.length === 0) removeRecord(deps.paths, name);
+    else updateRecord(deps.paths, name, { state: "failed", error: `${message(error)}; not undone: ${left.join("; ")}` });
     throw error;
   }
 }
 
-/** Removes a sandbox host: B, its registration, its gateway secret, the VM, the staging clone. */
+/**
+ * Removes a sandbox host: B, its registration, the VM (with its network rule and gateway secret),
+ * the staging clone. If the VM cannot be removed, the record stays as failed and Remove can run again.
+ */
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
   deps.daemons.stop(name);
-  if (record.registrationId) await hosts.remove(record.registrationId).catch(() => undefined);
-  if (record.gatewayPlaceholder) await removeGatewaySecret(deps.run, name, record.gatewayPlaceholder);
-  const removed = await deps.run(["rm", "-f", name], { timeoutMs: 180_000 });
-  if (removed.code !== 0 && !/no such|not found/i.test(removed.stderr + removed.stdout)) {
-    throw new Error(`sbx rm ${name} failed: ${(removed.stderr || removed.stdout).trim()}`);
+  try {
+    if (record.registrationId) {
+      await removeRegistration(hosts, record.registrationId);
+      updateRecord(deps.paths, name, { registrationId: null });
+    }
+    await removeSandbox(deps.run, name);
+  } catch (error) {
+    updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
+    throw error;
   }
   rmSync(record.staging, { recursive: true, force: true });
   removeRecord(deps.paths, name);
 }
 
-/** Starts a sandbox host's B (and its VM) and re-enables its registration. */
+/**
+ * Starts a sandbox host's B (and its VM) and re-enables its registration. Only a complete host
+ * starts: one whose creation or removal failed is removed and created again. If B does not come
+ * up, it is stopped (no restarts in the background) and the record keeps the error.
+ */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
-  deps.daemons.start(record);
-  await deps.waitHealthy(record.port);
-  if (record.registrationId) await hosts.update(record.registrationId, { enabled: true });
+  if ((record.state !== "active" && record.state !== "stopped") || !record.registrationId) {
+    throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
+  }
+  try {
+    deps.daemons.start(record);
+    await deps.waitHealthy(record.port);
+    await hosts.update(record.registrationId, { enabled: true });
+  } catch (error) {
+    deps.daemons.stop(name);
+    updateRecord(deps.paths, name, { state: "stopped", error: `starting it: ${message(error)}` });
+    throw error;
+  }
   return updateRecord(deps.paths, name, { state: "active", error: null });
 }
 

@@ -2,7 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
-/** Runs git; null on any failure. Repository config cannot start a command (fsmonitor off). */
+/**
+ * Runs git; null on any failure. fsmonitor is off, so the repository's config cannot start a
+ * hook through it; `status` still runs the clean filters the repository's config defines, as the
+ * user's own git does there.
+ */
 export function git(args: string[], timeoutMs = 120_000): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
@@ -46,9 +50,28 @@ export function isNetworkUrl(url: string): boolean {
 }
 
 /**
- * Clones the source into `dest` with tracked files only, on `branch`: untracked files such as
- * `.env` and uncommitted changes never reach the VM, which sees only this staging clone. The source's
- * network remotes are copied so sbx gives them to the clone in the VM; local-path remotes are not.
+ * A network remote's URL as the VM may see it: without a password, and without the user part of
+ * an http(s) URL, where it is usually a token (`https://<token>@github.com/...`). scp-like URLs
+ * (`git@host:path`) carry only a user name.
+ */
+export function remoteUrlForVm(url: string): string {
+  if (!url.includes("://")) return url;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`cannot read remote URL ${url.replace(/\/\/[^/@]*@/, "//***@")}`);
+  }
+  parsed.password = "";
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") parsed.username = "";
+  return parsed.toString();
+}
+
+/**
+ * Clones the source into `dest` on `branch`. The clone has the tracked files and the whole history
+ * of every branch; untracked files such as `.env` and uncommitted changes never reach the VM, which
+ * sees only this staging clone. The source's network remotes are copied, without credentials in
+ * their URLs, so sbx gives them to the clone in the VM; local-path remotes are not.
  */
 export async function cloneStaging(source: SourceInfo, branch: string, dest: string): Promise<void> {
   if (existsSync(dest)) throw new Error(`${dest} already exists`);
@@ -65,7 +88,8 @@ export async function cloneStaging(source: SourceInfo, branch: string, dest: str
       const space = line.indexOf(" ");
       return { name: line.slice("remote.".length, space - ".url".length), url: line.slice(space + 1).trim() };
     })
-    .filter((remote) => isNetworkUrl(remote.url));
+    .filter((remote) => isNetworkUrl(remote.url))
+    .map((remote) => ({ ...remote, url: remoteUrlForVm(remote.url) }));
   await git(["-C", dest, "remote", "remove", "origin"]);
   for (const remote of network) {
     if ((await git(["-C", dest, "remote", "add", remote.name, remote.url])) === null) {
