@@ -40,11 +40,16 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
  * for Remove to clean), and B daemons of active sandbox hosts start again.
  */
 export function startHostRuntime(deps: HostDeps): void {
-  const records = listRecords(deps.paths);
-  for (const record of records) {
-    if (record.state === "provisioning") {
-      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+  // One host's trouble stays with it: the rest of the plugin starts anyway.
+  for (const record of listRecords(deps.paths)) {
+    try {
+      if (record.state === "provisioning") {
+        updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+      } else {
+        resumeHosts(deps, [record]);
+      }
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }
   }
-  resumeHosts(deps, listRecords(deps.paths));
 }

@@ -69,33 +69,43 @@ export function remoteUrlForVm(url: string): string {
 
 /**
  * Clones the source into `dest` on `branch`. The clone has the tracked files and the history: only
- * `branch` has a ref, but the objects of the source's other branches stay in the clone's pack (a
+ * `branch` and the tags have refs, but the objects of the source's other branches stay in the clone's pack (a
  * determined agent can read them). Untracked files such as `.env` and uncommitted changes never reach the VM, which
- * sees only this staging clone. The source's network remotes are copied, without credentials in
- * their URLs, so sbx gives them to the clone in the VM; local-path remotes are not.
+ * sees only this staging clone. The source's network remotes are copied (their URLs and push URLs),
+ * without credentials in their URLs, so sbx gives them to the clone in the VM; local-path remotes
+ * are not.
  */
 export async function cloneStaging(source: SourceInfo, branch: string, dest: string): Promise<void> {
   if (existsSync(dest)) throw new Error(`${dest} already exists`);
   const cloned = await git(
-    ["clone", "--quiet", "--no-local", "--no-hardlinks", "--template=", "--branch", branch, "--", source.root, dest],
+    // `--origin` so a clone.defaultRemoteName of the user's cannot hide the source path from the removal below.
+    ["clone", "--quiet", "--no-local", "--no-hardlinks", "--template=", "--origin", "origin", "--branch", branch, "--", source.root, dest],
     600_000,
   );
   if (cloned === null) throw new Error(`cannot clone ${source.root} on branch ${branch}`);
-  const remotes = (await git(["-C", source.root, "config", "--get-regexp", "^remote\\..*\\.url$"])) ?? "";
+  const remotes = (await git(["-C", source.root, "config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"])) ?? "";
   const network = remotes
     .split("\n")
     .filter(Boolean)
     .map((line) => {
       const space = line.indexOf(" ");
-      return { name: line.slice("remote.".length, space - ".url".length), url: line.slice(space + 1).trim() };
+      const key = line.slice(0, space);
+      const push = key.endsWith(".pushurl");
+      return { name: key.slice("remote.".length, key.length - (push ? ".pushurl" : ".url").length), push, url: line.slice(space + 1).trim() };
     })
     .filter((remote) => isNetworkUrl(remote.url))
     .map((remote) => ({ ...remote, url: remoteUrlForVm(remote.url) }));
-  await git(["-C", dest, "remote", "remove", "origin"]);
-  // A remote may have several URLs (push to two places): the first adds it, the others join it.
+  if ((await git(["-C", dest, "remote", "remove", "origin"])) === null) throw new Error(`cannot drop the source path from the staging clone`);
+  // A remote may have several URLs and push URLs: URLs first (the first adds the remote, the others
+  // join it), then push URLs. A push URL whose remote has no network URL is dropped with it.
   const added = new Set<string>();
-  for (const remote of network) {
-    const args = added.has(remote.name) ? ["remote", "set-url", "--add", remote.name, remote.url] : ["remote", "add", remote.name, remote.url];
+  for (const remote of [...network.filter((r) => !r.push), ...network.filter((r) => r.push)]) {
+    if (remote.push && !added.has(remote.name)) continue;
+    const args = remote.push
+      ? ["remote", "set-url", "--add", "--push", remote.name, remote.url]
+      : added.has(remote.name)
+        ? ["remote", "set-url", "--add", remote.name, remote.url]
+        : ["remote", "add", remote.name, remote.url];
     if ((await git(["-C", dest, ...args])) === null) {
       throw new Error(`cannot copy remote ${remote.name} to the staging clone`);
     }

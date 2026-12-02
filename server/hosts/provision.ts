@@ -200,6 +200,9 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
   // A creation still running owns its pieces and undoes them itself if it fails. A creation the
   // plugin's previous process left behind is already failed (startHostRuntime).
   if (record.state === "provisioning") throw new Error(`sandbox host ${name} is still being created`);
+  // Failed before the first destructive step: if the plugin stops midway, its next start does not
+  // bring B back for a half-removed host, and another Remove finishes it.
+  updateRecord(deps.paths, name, { state: "failed", error: "removing it" });
   deps.daemons.stop(name);
   try {
     if (record.registrationId) {
@@ -207,18 +210,19 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
       updateRecord(deps.paths, name, { registrationId: null });
     }
     await removeSandbox(deps.run, name);
+    rmSync(record.staging, { recursive: true, force: true });
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;
   }
-  rmSync(record.staging, { recursive: true, force: true });
   removeRecord(deps.paths, name);
 }
 
 /**
  * Starts a sandbox host's B (and its VM) and re-enables its registration. Only a complete host
- * starts: one whose creation or removal failed is removed and created again. If B does not come
- * up, it is stopped (no restarts in the background) and the record keeps the error.
+ * starts: one whose creation or removal failed is removed and created again. If this Start brought
+ * B up and a step fails, B is stopped (no restarts in the background) and the record keeps the
+ * error; a B that was already running is left as it was.
  */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -226,13 +230,16 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   if ((record.state !== "active" && record.state !== "stopped") || !record.registrationId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
+  const wasRunning = deps.daemons.isRunning(name);
   try {
     deps.daemons.start(record);
     await deps.waitHealthy(record.port);
     await hosts.update(record.registrationId, { enabled: true });
   } catch (error) {
-    deps.daemons.stop(name);
-    updateRecord(deps.paths, name, { state: "stopped", error: `starting it: ${message(error)}` });
+    if (!wasRunning) {
+      deps.daemons.stop(name);
+      updateRecord(deps.paths, name, { state: "stopped", error: `starting it: ${message(error)}` });
+    }
     throw error;
   }
   return updateRecord(deps.paths, name, { state: "active", error: null });

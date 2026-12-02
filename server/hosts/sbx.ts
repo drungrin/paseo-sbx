@@ -39,13 +39,17 @@ export function hostSbxEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.e
 export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
   return (args, options = {}) =>
     new Promise((resolve) => {
+      const timeoutMs = options.timeoutMs ?? 60_000;
       const child = execFile(
         command,
         args,
-        { env: hostSbxEnv(paths), timeout: options.timeoutMs ?? 60_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+        { env: hostSbxEnv(paths), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
         (error, stdout, stderr) => {
           const code = error === null ? 0 : typeof error.code === "number" ? error.code : error.code ? 127 : 1;
-          resolve({ code, stdout: stdout ?? "", stderr: stderr || (error?.message ?? "") });
+          // Killed by the timeout: say so, or a partial "Pulling image..." reads like sbx's own error.
+          const timedOut = error !== null && error.killed && error.code == null;
+          const message = stderr || (error?.message ?? "");
+          resolve({ code, stdout: stdout ?? "", stderr: timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s; ${message}` : message });
         },
       );
       if (options.input !== undefined) {

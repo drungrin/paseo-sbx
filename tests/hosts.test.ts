@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +14,7 @@ import { ensurePaseoLink, findPaseoInstall } from "../server/hosts/paseo-install
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
-import { hostSbxEnv, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
+import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { cloneStaging, inspectSource, isNetworkUrl, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
@@ -71,6 +71,12 @@ describe("sbx environment", () => {
     expect(env.PASEO_PASSWORD).toBeUndefined();
     expect(env.GH_TOKEN).toBeUndefined();
     expect(env.PATH).toBe("/bin");
+  });
+
+  it("says when sbx was cut by the timeout", async () => {
+    const result = await sbxRunner(paths, "sleep")(["5"], { timeoutMs: 200 });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toMatch(/^timed out after 0 s/);
   });
 });
 
@@ -263,10 +269,12 @@ describe("staging clone", () => {
     gitRun(repo, "remote", "add", "bare", "https://tok456@github.com/me/other.git");
     gitRun(repo, "remote", "add", "ssh", "ssh://git:pw789@host.example/me/app.git");
     gitRun(repo, "remote", "set-url", "--add", "ssh", "git@mirror.example:me/app.git");
+    gitRun(repo, "remote", "set-url", "--add", "--push", "origin", "https://tokp@github.com/me/fork.git");
     const dest = join(root, "staging", "s");
     await cloneStaging(await inspectSource(repo), "main", dest);
     const remotes = gitRun(dest, "remote", "-v");
-    expect(remotes).not.toMatch(/tok123|tok456|pw789|user/);
+    expect(remotes).not.toMatch(/tok123|tok456|tokp|pw789|user/);
+    expect(gitRun(dest, "remote", "get-url", "--push", "origin")).toBe("https://github.com/me/fork.git");
     expect(remotes).toContain("https://github.com/me/app.git");
     expect(remotes).toContain("ssh://git@host.example/me/app.git");
     expect(gitRun(dest, "remote", "get-url", "--all", "ssh")).toBe("ssh://git@host.example/me/app.git\ngit@mirror.example:me/app.git");
@@ -598,6 +606,43 @@ describe("provisioning", () => {
     };
     await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/no sandbox host/);
     expect(hostsApi.removed).toEqual(["hst_1"]);
+  });
+
+  it("keeps a host failed, not active, when its staging clone cannot be deleted", async () => {
+    const staging = join(root, "locked");
+    mkdirSync(join(staging, "sub"), { recursive: true });
+    writeFileSync(join(staging, "sub", "f"), "");
+    writeRecord(paths, record({ staging }));
+    chmodSync(join(staging, "sub"), 0o500);
+    try {
+      await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow();
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("failed");
+    } finally {
+      chmodSync(join(staging, "sub"), 0o700);
+    }
+  });
+
+  it("leaves a B that was already running alone when Start fails", async () => {
+    writeRecord(paths, record({ registrationId: "hst_1" }));
+    daemons.isRunning = () => true;
+    hostsApi.update = async () => {
+      throw new Error("no such host");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no such host/);
+    expect(daemons.stop).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+  });
+
+  it("starts the other hosts when one record cannot be written at plugin start", () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning" }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active" }));
+    chmodSync(paths.recordsDir, 0o500);
+    try {
+      expect(() => startHostRuntime(deps)).not.toThrow();
+    } finally {
+      chmodSync(paths.recordsDir, 0o700);
+    }
+    expect(daemons.start.mock.calls.map((call) => call[0].name)).toEqual(["paseo-host-b-0000000b"]);
   });
 
   it("starts only complete hosts, and stops B when it does not come up", async () => {

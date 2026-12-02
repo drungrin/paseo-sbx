@@ -71,7 +71,7 @@ Each tab folds the notes on how to read it under **How this works**. The screens
 - Linux host. Developed on Ubuntu 26.04 with `sbx` 0.49; the sbx internals it reads were checked again in 0.54.
 - `sbx` installed and signed in (`sbx login`). The login token lives in the OS keyring: on a headless host, use a keyring without a password, or `sbx` stops answering (HTTP 503) once the keyring locks.
 - `python3` in the sandbox image (sbx's agent images have it). The agents' CLIs come from the sandbox's template, so none needs to be installed on the host.
-- Paseo 0.13.0 or later.
+- Paseo 0.18.0 or later.
 
 ## Install
 
