@@ -1,5 +1,15 @@
 This plugin runs each workspace's Claude and Codex agents inside its own Docker Sandboxes microVM. Agents keep working on the same files at the same paths, but every Docker container, network, port and test browser they start lives in that workspace's VM. Sessions stop interfering with each other: a Postgres on port 5432 in one workspace does not collide with another, and container churn in one workspace no longer breaks Chromium tests in another.
 
+**Not a security boundary.** This plugin keeps workspaces from colliding: ports, containers, Docker networks and test browsers. It does not keep an agent you don't trust away from your host or your other projects. Today an agent in a sandbox can:
+
+- reach Paseo's daemon on the host, which can run commands and read files there;
+- get host folders mounted, and host ports and network rules opened, in later sandboxes, by editing files in its workspace or its sandbox;
+- change the repository's git config and `paseo.json`, which run on the host when you commit, push or create a worktree from Paseo;
+- read and change what every sandbox shares, such as Codex's home and the shared sign-ins of additional CLIs;
+- reach any destination on the network (the default policy allows everything) and read the variables and Claude settings `env` forwarded to it.
+
+Run it only with agents and code you would run on the host itself. Hardening is tracked in [#2](https://github.com/drungrin/paseo-sbx/issues/2).
+
 ## How it works
 
 The plugin adds `claude-sbx` and `codex-sbx` providers that extend Paseo's own Claude and Codex integrations. Paseo itself stays on the host; the agent's CLI, from the sandbox's template, and the tools it runs move into the VM. The workspace is mounted at its host path, so the file explorer, diffs and git keep working unchanged. Agents sign in through sbx's secrets, which its proxy adds to their requests: the token never enters the VM.
@@ -67,4 +77,4 @@ Agents in a sandbox see the workspace, the mounted folders, the forwarded variab
 - Additional CLIs: x64 hosts only, where they were qualified. A session keeps the CLIs it started with; a change reaches the next one. Unlike the agents' sbx secrets, their credentials are inside the VM. GSD Path's CLI review panel accepts only the versions it qualified, so an **Update** can block it until GSD Path qualifies the new one.
 - Each open workspace keeps a VM running, about 1 GB of memory at idle plus its workload, and each VM has its own image cache on disk. A VM's disks are files on the host that grow as it writes and can keep space it has since freed: removing or recreating the sandbox gives it back. A stopped sandbox's filesystem counts on disk once it has run with this version.
 - Plugins and hooks are set per sandbox, inside it; those that call host-only binaries fail there. An `apiKeyHelper` in your Claude settings does not reach sandboxes: store the `anthropic` secret instead.
-- This is process isolation, not a security boundary: the default network policy allows everything and forwarded variables are visible to agents.
+- This is isolation between workspaces, not a security boundary: see the warning at the top.

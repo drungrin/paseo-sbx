@@ -2,6 +2,24 @@
 
 A Paseo plugin that runs each workspace's Claude Code and Codex agents inside its own [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVM. Agents work on the same files at the same paths, but every container, network, port and test browser they start lives in that workspace's VM. Workspaces stop colliding: a Postgres on port 5432 in one does not clash with another, and container churn in one no longer breaks browser tests in another.
 
+> [!WARNING]
+> **Not a security boundary.** This plugin keeps workspaces from colliding: ports, containers,
+> Docker networks and test browsers. It does not keep an agent you don't trust away from your
+> host or your other projects. Today an agent in a sandbox can:
+>
+> - reach Paseo's daemon on the host, which can run commands and read files there;
+> - get host folders mounted, and host ports and network rules opened, in later sandboxes, by
+>   editing files in its workspace or its sandbox;
+> - change the repository's git config and `paseo.json`, which run on the host when you commit,
+>   push or create a worktree from Paseo;
+> - read and change what every sandbox shares, such as Codex's home and the shared sign-ins of
+>   additional CLIs;
+> - reach any destination on the network (the default policy allows everything) and read the
+>   variables and Claude settings `env` forwarded to it.
+>
+> Run it only with agents and code you would run on the host itself. Hardening is tracked in
+> [#2](https://github.com/drungrin/paseo-sbx/issues/2).
+
 ![The workspace Sandbox dashboard: the sandbox's memory, CPUs and template, what needs you, and the agents running in it](docs/screenshots/panel-overview.png)
 
 Screenshots show made-up projects, agents and paths.
