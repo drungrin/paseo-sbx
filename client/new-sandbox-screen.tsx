@@ -1,5 +1,4 @@
 import { useProject, useProjects, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text } from "react-native";
 import type { HostRecord } from "../shared/hosts";
@@ -34,7 +33,9 @@ function ProjectChoice({ project, selected, onPick, theme }: { project: ProjectR
 /**
  * "New sandbox workspace": picks a repository on this host and a branch, creates a sandbox host
  * for it (a VM with its own Paseo), and opens the new workspace there. Creations run on the
- * server, so their steps survive leaving this screen.
+ * server, so their steps survive leaving this screen; the new workspace opens by itself only while
+ * the screen stays open (otherwise Open in the list below), so a creation never pulls the user
+ * away from what they went on to do.
  */
 export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScreenProps) {
   const projects = useProjects({ hosts: [host.id], where: (project) => project.kind === "git", orderBy: "displayName" });
@@ -50,12 +51,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const cancel = useCancelHost();
   const remove = useRemoveHost();
 
-  // The base branch follows the chosen repository's current branch until the user picks another.
-  useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root, branches.data?.current]);
+  // A newly chosen repository starts from its current branch; a refetch never undoes the user's pick.
+  useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
 
   const memoryGiB = parseCount(memory, 1);
   const cpuCount = parseCount(cpus, 1);
-  const ready = source !== null && branches.data && base !== null && memoryGiB !== "invalid" && cpuCount !== "invalid";
+  const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
+  const ready =
+    source !== null && branches.data && base !== null && !sameAsBase && memoryGiB !== "invalid" && cpuCount !== "invalid";
 
   function open(record: Pick<HostRecord, "serverId" | "workspaceId">) {
     if (record.serverId && record.workspaceId) {
@@ -79,184 +82,192 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   const hosts = records.data?.hosts ?? [];
   const inFlight = hosts.filter((record) => record.state === "provisioning" || record.state === "failed");
-  const recent = hosts
-    .filter((record) => record.state === "active" && record.workspaceId)
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, 5);
+  const existing = hosts
+    .filter((record) => record.state === "active" || record.state === "stopped")
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
 
   return (
-    <ScrollView>
-      <Frame
-        title="New sandbox workspace"
-        description="A workspace in its own Docker Sandboxes VM, served by a Paseo inside it. The VM gets a clone of the repository's committed files; your working copy is not touched."
-        notes={[
-          "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
-          "A new branch is created in the VM's clone only. Its commits come back with `git fetch sandbox-<name>` from the repository.",
-          "Network is closed except for the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
-        ]}
-        compact={layout.compact}
-        theme={theme}
-      >
-        <Section title="Repository" theme={theme}>
-          {projects.length === 0 ? <Note theme={theme}>No git project on this host yet: type a path below.</Note> : null}
-          {projects.map((project) => (
-            <ProjectChoice
-              key={`${project.hostId}:${project.id}`}
-              project={project}
-              selected={source}
-              onPick={(path) => {
-                setSource(path);
-                setOtherPath("");
-              }}
+    <Frame
+      title="New sandbox workspace"
+      description="A workspace in its own Docker Sandboxes VM, served by a Paseo inside it. The VM gets a clone of the repository's committed files; your working copy is not touched."
+      notes={[
+        "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
+        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone shown under the sandbox, then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
+        "Network is closed except for the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
+      ]}
+      compact={layout.compact}
+      theme={theme}
+    >
+      <Section title="Repository" theme={theme}>
+        {projects.length === 0 ? <Note theme={theme}>No git project on this host yet: type a path below.</Note> : null}
+        {projects.map((project) => (
+          <ProjectChoice
+            key={`${project.hostId}:${project.id}`}
+            project={project}
+            selected={source}
+            onPick={(path) => {
+              setSource(path);
+              setOtherPath("");
+            }}
+            theme={theme}
+          />
+        ))}
+        <Field
+          label="Other repository or worktree"
+          hint="An absolute path on this host."
+          value={otherPath}
+          onChangeText={setOtherPath}
+          onSubmit={() => otherPath.trim() && setSource(otherPath.trim())}
+          placeholder="/home/you/projects/app"
+          monospace
+          theme={theme}
+        />
+        {otherPath.trim() && otherPath.trim() !== source ? (
+          <Actions>
+            <Button label="Use this path" onPress={() => setSource(otherPath.trim())} theme={theme} small />
+          </Actions>
+        ) : null}
+        {branches.error ? <Note tone="danger" theme={theme}>{errorMessage(branches.error)}</Note> : null}
+      </Section>
+
+      {branches.data ? (
+        <Section title="Branch" overline={baseName(branches.data.root)} theme={theme}>
+          {branches.data.branches.map((branch) => (
+            <Choice
+              key={branch}
+              title={branch}
+              detail={branch === branches.data?.current ? "Checked out on this host" : null}
+              selected={base === branch}
+              onPress={() => setBase(branch)}
               theme={theme}
             />
           ))}
           <Field
-            label="Other repository or worktree"
-            hint="An absolute path on this host."
-            value={otherPath}
-            onChangeText={setOtherPath}
-            onSubmit={() => otherPath.trim() && setSource(otherPath.trim())}
-            placeholder="/home/you/projects/app"
+            label="New branch (optional)"
+            hint={`Cut from ${base ?? "the base branch"} in the sandbox's clone.`}
+            error={sameAsBase ? "That is the base branch: pick another name, or leave it empty." : null}
+            value={newBranch}
+            onChangeText={setNewBranch}
+            placeholder="feat/my-change"
             monospace
             theme={theme}
           />
-          {otherPath.trim() && otherPath.trim() !== source ? (
-            <Actions>
-              <Button label="Use this path" onPress={() => setSource(otherPath.trim())} theme={theme} small />
-            </Actions>
+          {branches.data.uncommitted > 0 ? (
+            <Note tone="warning" theme={theme}>
+              {branches.data.uncommitted === 1 ? "1 tracked file has" : `${branches.data.uncommitted} tracked files have`} uncommitted
+              changes here: the sandbox starts from the last commit.
+            </Note>
           ) : null}
-          {branches.error ? <Note tone="danger" theme={theme}>{errorMessage(branches.error)}</Note> : null}
         </Section>
+      ) : null}
 
-        {branches.data ? (
-          <Section title="Branch" overline={baseName(branches.data.root)} theme={theme}>
-            {branches.data.branches.map((branch) => (
-              <Choice
-                key={branch}
-                title={branch}
-                detail={branch === branches.data?.current ? "Checked out on this host" : null}
-                selected={base === branch}
-                onPress={() => setBase(branch)}
-                theme={theme}
-              />
-            ))}
-            <Field
-              label="New branch (optional)"
-              hint={`Cut from ${base ?? "the base branch"} in the sandbox's clone.`}
-              value={newBranch}
-              onChangeText={setNewBranch}
-              placeholder="feat/my-change"
-              monospace
+      <Section title="Resources" theme={theme}>
+        <Field
+          label="Memory (GiB)"
+          hint="Empty: sbx's default."
+          error={memoryGiB === "invalid" ? "A whole number, 1 or more." : null}
+          value={memory}
+          onChangeText={setMemory}
+          width={120}
+          theme={theme}
+        />
+        <Field
+          label="CPUs"
+          hint="Empty: sbx's default."
+          error={cpuCount === "invalid" ? "A whole number, 1 or more." : null}
+          value={cpus}
+          onChangeText={setCpus}
+          width={120}
+          theme={theme}
+        />
+      </Section>
+
+      <Actions>
+        <Button
+          label={create.isPending ? "Creating" : "Create sandbox workspace"}
+          kind="primary"
+          busy={create.isPending}
+          disabled={!ready}
+          onPress={submit}
+          theme={theme}
+        />
+      </Actions>
+      {create.error ? <Note tone="danger" theme={theme}>{errorMessage(create.error)}</Note> : null}
+      {create.data && create.data.uncommitted > 0 ? (
+        <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
+      ) : null}
+
+      {inFlight.length > 0 ? (
+        <Section title="In progress" theme={theme}>
+          {inFlight.map((record, index) => (
+            <ListRow
+              key={record.name}
+              first={index === 0}
+              title={`${baseName(record.source)}/${record.branch}`}
+              detail={
+                <Text style={text(theme, 12, "400", record.state !== "failed")}>
+                  {record.state === "failed"
+                    ? `Failed: ${record.error ?? "unknown error"}`
+                    : record.creating
+                      ? `${record.step ?? "Working"}…`
+                      : "Stopped before it finished: remove what is left."}
+                </Text>
+              }
+              aside={
+                record.creating ? (
+                  <Button label="Cancel" small busy={busy(cancel, record.name)} onPress={() => cancel.mutate(record.name)} theme={theme} />
+                ) : (
+                  <ConfirmButton
+                    label="Remove"
+                    confirmLabel="Remove what is left"
+                    small
+                    busy={busy(remove, record.name)}
+                    onConfirm={() => remove.mutate(record.name)}
+                    theme={theme}
+                  />
+                )
+              }
               theme={theme}
             />
-            {branches.data.uncommitted > 0 ? (
-              <Note tone="warning" theme={theme}>
-                {branches.data.uncommitted === 1 ? "1 tracked file has" : `${branches.data.uncommitted} tracked files have`} uncommitted
-                changes here: the sandbox starts from the last commit.
-              </Note>
-            ) : null}
-          </Section>
-        ) : null}
-
-        <Section title="Resources" theme={theme}>
-          <Field
-            label="Memory (GiB)"
-            hint="Empty: sbx's default."
-            error={memoryGiB === "invalid" ? "A whole number, 1 or more." : null}
-            value={memory}
-            onChangeText={setMemory}
-            width={120}
-            theme={theme}
-          />
-          <Field
-            label="CPUs"
-            hint="Empty: sbx's default."
-            error={cpuCount === "invalid" ? "A whole number, 1 or more." : null}
-            value={cpus}
-            onChangeText={setCpus}
-            width={120}
-            theme={theme}
-          />
+          ))}
+          {cancel.error ? <Note tone="danger" theme={theme}>{errorMessage(cancel.error)}</Note> : null}
         </Section>
+      ) : null}
 
-        <Actions>
-          <Button
-            label={create.isPending ? "Creating" : "Create sandbox workspace"}
-            kind="primary"
-            busy={create.isPending}
-            disabled={!ready}
-            onPress={submit}
-            theme={theme}
-          />
-        </Actions>
-        {create.error ? <Note tone="danger" theme={theme}>{errorMessage(create.error)}</Note> : null}
-        {create.data && create.data.uncommitted > 0 ? (
-          <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
-        ) : null}
-
-        {inFlight.length > 0 ? (
-          <Section title="In progress" theme={theme}>
-            {inFlight.map((record, index) => (
-              <ListRow
-                key={record.name}
-                first={index === 0}
-                title={`${baseName(record.source)}/${record.branch}`}
-                detail={
-                  <Text style={text(theme, 12, "400", record.state !== "failed")}>
-                    {record.state === "failed" ? `Failed: ${record.error ?? "unknown error"}` : `${record.step ?? "Working"}…`}
-                  </Text>
-                }
-                aside={
-                  record.state === "provisioning" ? (
-                    <Button label="Cancel" small busy={cancel.isPending} onPress={() => cancel.mutate(record.name)} theme={theme} />
-                  ) : (
-                    <ConfirmButton
-                      label="Remove"
-                      confirmLabel="Remove what is left"
-                      small
-                      busy={remove.isPending}
-                      onConfirm={() => remove.mutate(record.name)}
-                      theme={theme}
-                    />
-                  )
-                }
-                theme={theme}
-              />
-            ))}
-            {cancel.error ? <Note tone="danger" theme={theme}>{errorMessage(cancel.error)}</Note> : null}
-            {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
-          </Section>
-        ) : null}
-
-        {recent.length > 0 ? (
-          <Section title="Recently created" theme={theme}>
-            {recent.map((record, index) => (
-              <ListRow
-                key={record.name}
-                first={index === 0}
-                title={`${baseName(record.source)}/${record.branch}`}
-                detail={record.name}
-                aside={
-                  <>
+      {existing.length > 0 ? (
+        <Section title="Sandbox hosts" theme={theme}>
+          {existing.map((record, index) => (
+            <ListRow
+              key={record.name}
+              first={index === 0}
+              title={`${baseName(record.source)}/${record.branch}`}
+              detail={`${record.state === "stopped" ? "Stopped · " : ""}staging clone: ${record.staging}`}
+              aside={
+                <>
+                  {record.serverId && record.workspaceId ? (
                     <Button label="Open" small onPress={() => open(record)} theme={theme} />
-                    <ConfirmButton
-                      label="Remove"
-                      confirmLabel="Remove the VM and its work"
-                      small
-                      busy={remove.isPending && remove.variables === record.name}
-                      onConfirm={() => remove.mutate(record.name)}
-                      theme={theme}
-                    />
-                  </>
-                }
-                theme={theme}
-              />
-            ))}
-            <Note theme={theme}>Remove deletes the VM with its clone, agents and history; push or fetch what you want to keep first.</Note>
-          </Section>
-        ) : null}
-      </Frame>
-    </ScrollView>
+                  ) : null}
+                  <ConfirmButton
+                    label="Remove"
+                    confirmLabel="Remove the VM and its work"
+                    small
+                    busy={busy(remove, record.name)}
+                    onConfirm={() => remove.mutate(record.name)}
+                    theme={theme}
+                  />
+                </>
+              }
+              theme={theme}
+            />
+          ))}
+          <Note theme={theme}>
+            Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you want to keep
+            first (How this works, above).
+          </Note>
+        </Section>
+      ) : null}
+      {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
+    </Frame>
   );
 }

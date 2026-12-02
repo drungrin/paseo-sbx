@@ -26,7 +26,7 @@ export const hostRecordSchema = z.object({
   /** `ANTHROPIC_BASE_URL` given to B's agents. */
   gatewayBaseUrl: z.string().nullable(),
   state: z.enum(["provisioning", "active", "stopped", "failed"]),
-  /** What a creation is doing now; null once it ends. */
+  /** What a creation is doing now; only meaningful while provisioning. */
   step: z.string().nullable().default(null),
   /** The workspace the creation opened on B. */
   workspaceId: z.string().nullable().default(null),
@@ -64,7 +64,10 @@ export const createHostRpc = defineRpc({
 export const listHostsRpc = defineRpc({
   name: "hosts.list",
   input: z.object({}),
-  output: z.object({ hosts: z.array(hostRecordSchema) }),
+  output: z.object({
+    /** `creating`: a creation runs in this process now (Cancel applies; otherwise Remove does). */
+    hosts: z.array(hostRecordSchema.extend({ creating: z.boolean() })),
+  }),
 });
 
 export const startHostRpc = defineRpc({

@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc, startHostRpc } from "../../shared/hosts";
 import { runOperation } from "../operations";
-import { cancelCreation, createHost, prepareHost, removeHost, resumeHosts, startHost, type HostDeps } from "./provision";
+import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, updateRecord } from "./records";
 import { inspectSource, listBranches } from "./staging";
 
@@ -33,7 +33,9 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
     const info = await inspectSource(source);
     return { root: info.root, current: info.branch, branches: await listBranches(info.root), uncommitted: info.uncommitted };
   });
-  server.handle(listHostsRpc, async () => ({ hosts: listRecords(deps.paths) }));
+  server.handle(listHostsRpc, async () => ({
+    hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })),
+  }));
   server.handle(startHostRpc, async ({ name }, { paseo }) =>
     runOperation("start-host", checkedName(name), async () => {
       const record = await startHost(deps, paseo.hosts, name);

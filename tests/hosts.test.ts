@@ -253,6 +253,15 @@ describe("staging clone", () => {
     );
   });
 
+  it("stops cloning when cancelled", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const dest = join(root, "staging", "s");
+    const controller = new AbortController();
+    controller.abort();
+    await expect(cloneStaging(await inspectSource(repo), "main", dest, controller.signal)).rejects.toThrow(/cannot clone/);
+    expect(existsSync(dest)).toBe(false);
+  });
+
   it("lists local branches", async () => {
     const repo = makeRepo(join(root, "app"));
     gitRun(repo, "branch", "feature");
@@ -444,6 +453,7 @@ describe("provisioning", () => {
   let inspectMounts: object[];
   let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
+  let createHangs: boolean;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
 
@@ -454,8 +464,15 @@ describe("provisioning", () => {
     calls = [];
     inspectMounts = [];
     rmResult = ok();
-    const run: SbxRunner = async (args) => {
+    createHangs = false;
+    const run: SbxRunner = async (args, options) => {
       calls.push(args);
+      if (args[0] === "create" && createHangs) {
+        // Like a real sbx create: it ends only when the signal kills it.
+        return new Promise((resolve) =>
+          options?.signal?.addEventListener("abort", () => resolve({ code: 127, stdout: "", stderr: "killed" })),
+        );
+      }
       if (args[0] === "policy" && args[1] === "ls") {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
@@ -624,6 +641,25 @@ describe("provisioning", () => {
     expect(daemons.stop).toHaveBeenCalledWith(name);
     expect(readRecord(paths, name)).toBeNull();
     expect(cancelCreation(name)).toBe(false);
+  });
+
+  it("kills sbx create on Cancel", async () => {
+    createHangs = true;
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(calls.some((args) => args[0] === "create")).toBe(true));
+    const name = nameOf();
+    expect(readRecord(paths, name)?.step).toBe("Creating the VM");
+    cancelCreation(name);
+    await expect(creation).rejects.toThrow("Cancelled: everything created for it was removed");
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+    expect(readRecord(paths, name)).toBeNull();
+  });
+
+  it("refuses a new branch named like its base before creating anything", async () => {
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "main" })).rejects.toThrow(/is the base branch/);
+    expect(calls).toEqual([]);
+    expect(listRecords(paths)).toEqual([]);
   });
 
   it("removes a provisioning record no creation owns", async () => {

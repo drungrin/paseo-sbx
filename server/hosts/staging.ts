@@ -7,12 +7,12 @@ import { isAbsolute } from "node:path";
  * hook through it; `status` still runs the clean filters the repository's config defines, as the
  * user's own git does there.
  */
-export function git(args: string[], timeoutMs = 120_000): Promise<string | null> {
+export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
-      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, signal },
       (error, stdout) => resolve(error ? null : stdout.trim()),
     );
   });
@@ -95,12 +95,13 @@ export function remoteUrlForVm(url: string): string {
  * without credentials in their URLs, so sbx gives them to the clone in the VM; local-path remotes
  * are not.
  */
-export async function cloneStaging(source: SourceInfo, branch: string, dest: string): Promise<void> {
+export async function cloneStaging(source: SourceInfo, branch: string, dest: string, signal?: AbortSignal): Promise<void> {
   if (existsSync(dest)) throw new Error(`${dest} already exists`);
   const cloned = await git(
     // `--origin` so a clone.defaultRemoteName of the user's cannot hide the source path from the removal below.
     ["clone", "--quiet", "--no-local", "--no-hardlinks", "--template=", "--origin", "origin", "--branch", branch, "--", source.root, dest],
     600_000,
+    signal,
   );
   if (cloned === null) throw new Error(`cannot clone ${source.root} on branch ${branch}`);
   const remotes = (await git(["-C", source.root, "config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"])) ?? "";

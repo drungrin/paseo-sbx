@@ -84,7 +84,13 @@ export interface PreparedHost {
 /** Reads the source and names the sandbox, so the caller knows the name before creation starts. */
 export async function prepareHost(input: CreateHostInput): Promise<PreparedHost> {
   const source = await inspectSource(input.source);
-  if (input.newBranch) await checkBranchName(input.newBranch);
+  if (input.newBranch) {
+    await checkBranchName(input.newBranch);
+    // The clone has the base as its only local branch: a new branch of the same name cannot be cut.
+    if (input.newBranch === (input.branch ?? source.branch)) {
+      throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
+    }
+  }
   return { source, name: hostName(source.root) };
 }
 
@@ -194,8 +200,13 @@ export async function createHost(
     };
     const undo: Array<() => Promise<void>> = [];
     try {
-      undo.push(async () => rmSync(hostDir, { recursive: true, force: true }));
-      await abortable(signal, cloneStaging(source, base, staging));
+      // Cancel kills git; the folder is removed only once git has let go of it.
+      const clone = cloneStaging(source, base, staging, signal);
+      undo.push(async () => {
+        await clone.catch(() => undefined);
+        rmSync(hostDir, { recursive: true, force: true });
+      });
+      await abortable(signal, clone);
       if (input.newBranch) await startBranch(staging, input.newBranch);
 
       step("Creating the VM");
@@ -258,7 +269,10 @@ export async function createHost(
       record = updateRecord(deps.paths, name, { workspaceId, state: "active", step: null });
       return { record, uncommitted: source.uncommitted };
     } catch (caught) {
-      const error = signal.aborted ? new Error("Cancelled: the sandbox and everything created for it were removed") : caught;
+      if (signal.aborted && !(caught instanceof Cancelled)) {
+        // A step that cannot be interrupted may have failed on its own: keep its cause in the log.
+        console.warn(`[paseo-sbx] ${name}: failed while being cancelled: ${message(caught)}`);
+      }
       const left: string[] = [];
       for (const undoStep of undo.reverse()) {
         await undoStep().catch((cleanup: unknown) => {
@@ -266,6 +280,9 @@ export async function createHost(
           console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
         });
       }
+      const error = signal.aborted
+        ? new Error(left.length === 0 ? "Cancelled: everything created for it was removed" : "Cancelled")
+        : caught;
       try {
         if (left.length === 0) removeRecord(deps.paths, name);
         else updateRecord(deps.paths, name, { state: "failed", step: null, error: `${message(error)}; not undone: ${left.join("; ")}` });
