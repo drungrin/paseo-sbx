@@ -78,10 +78,14 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Removes the VM; its sandbox-scoped network rule and gateway secret go with it. Gone is fine. */
-async function removeSandbox(run: SbxRunner, name: string): Promise<void> {
+/**
+ * Removes the VM; its sandbox-scoped network rule and gateway secret go with it. Gone is fine: sbx
+ * 0.54 then exits 1 with `sandbox '<name>' not found`, matched with the name so that no other
+ * "not found" passes for it.
+ */
+export async function removeSandbox(run: SbxRunner, name: string): Promise<void> {
   const removed = await run(["rm", "-f", name], { timeoutMs: 180_000 });
-  if (removed.code !== 0 && !/no such|not found/i.test(removed.stderr + removed.stdout)) {
+  if (removed.code !== 0 && !`${removed.stderr}\n${removed.stdout}`.includes(`sandbox '${name}' not found`)) {
     throw new HostSbxError(`sbx rm ${name}`, removed);
   }
 }
@@ -159,11 +163,11 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
       metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
       sourceKey: name,
     });
-    record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
     undo.push(async () => {
       await removeRegistration(hosts, registration.registrationId);
       updateRecord(deps.paths, name, { registrationId: null });
     });
+    record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
     const serverId = await waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000);
     record = updateRecord(deps.paths, name, { serverId, state: "active" });
     return { record, uncommitted: source.uncommitted };
@@ -175,8 +179,13 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
         console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
       });
     }
-    if (left.length === 0) removeRecord(deps.paths, name);
-    else updateRecord(deps.paths, name, { state: "failed", error: `${message(error)}; not undone: ${left.join("; ")}` });
+    try {
+      if (left.length === 0) removeRecord(deps.paths, name);
+      else updateRecord(deps.paths, name, { state: "failed", error: `${message(error)}; not undone: ${left.join("; ")}` });
+    } catch (recording) {
+      // The creation's own error is what the user needs; this one only goes to the log.
+      console.warn(`[paseo-sbx] ${name}: recording a failed creation: ${message(recording)}`);
+    }
     throw error;
   }
 }
@@ -188,6 +197,9 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
+  // A creation still running owns its pieces and undoes them itself if it fails. A creation the
+  // plugin's previous process left behind is already failed (startHostRuntime).
+  if (record.state === "provisioning") throw new Error(`sandbox host ${name} is still being created`);
   deps.daemons.stop(name);
   try {
     if (record.registrationId) {

@@ -48,7 +48,11 @@ export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
           resolve({ code, stdout: stdout ?? "", stderr: stderr || (error?.message ?? "") });
         },
       );
-      if (options.input !== undefined) child.stdin?.end(options.input);
+      if (options.input !== undefined) {
+        // sbx may exit (or never start) before reading stdin; its exit code comes in the callback.
+        child.stdin?.on("error", () => undefined);
+        child.stdin?.end(options.input);
+      }
     });
 }
 

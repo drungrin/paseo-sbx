@@ -68,8 +68,9 @@ export function remoteUrlForVm(url: string): string {
 }
 
 /**
- * Clones the source into `dest` on `branch`. The clone has the tracked files and the whole history
- * of every branch; untracked files such as `.env` and uncommitted changes never reach the VM, which
+ * Clones the source into `dest` on `branch`. The clone has the tracked files and the history: only
+ * `branch` has a ref, but the objects of the source's other branches stay in the clone's pack (a
+ * determined agent can read them). Untracked files such as `.env` and uncommitted changes never reach the VM, which
  * sees only this staging clone. The source's network remotes are copied, without credentials in
  * their URLs, so sbx gives them to the clone in the VM; local-path remotes are not.
  */
@@ -91,9 +92,13 @@ export async function cloneStaging(source: SourceInfo, branch: string, dest: str
     .filter((remote) => isNetworkUrl(remote.url))
     .map((remote) => ({ ...remote, url: remoteUrlForVm(remote.url) }));
   await git(["-C", dest, "remote", "remove", "origin"]);
+  // A remote may have several URLs (push to two places): the first adds it, the others join it.
+  const added = new Set<string>();
   for (const remote of network) {
-    if ((await git(["-C", dest, "remote", "add", remote.name, remote.url])) === null) {
+    const args = added.has(remote.name) ? ["remote", "set-url", "--add", remote.name, remote.url] : ["remote", "add", remote.name, remote.url];
+    if ((await git(["-C", dest, ...args])) === null) {
       throw new Error(`cannot copy remote ${remote.name} to the staging clone`);
     }
+    added.add(remote.name);
   }
 }

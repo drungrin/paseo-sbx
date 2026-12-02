@@ -7,7 +7,9 @@ export const PASEO_CLI = join("lib", "node_modules", "@getpaseo", "cli", "bin", 
 
 /**
  * This daemon's Paseo install: the node prefix whose `bin/node` runs it and that holds
- * `@getpaseo/cli`. Every VM mounts it read-only, so B always runs A's exact version. A daemon run
+ * `@getpaseo/cli`. Every VM mounts it read-only through `paths.paseoLink`, which is pointed at the
+ * current install when a sandbox host is created; Start and plugin start do not re-point it yet,
+ * so after a node switch an existing B runs the install it was created with. A daemon run
  * by the desktop app's bundled runtime has no such prefix; it needs `npm install -g @getpaseo/cli`.
  */
 export function findPaseoInstall(execPath: string = process.execPath): string {

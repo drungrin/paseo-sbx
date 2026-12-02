@@ -12,7 +12,7 @@ import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/
 import { mountProblems } from "../server/hosts/mounts";
 import { ensurePaseoLink, findPaseoInstall } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { createHost, hostConnection, hostLabel, removeHost, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { cloneStaging, inspectSource, isNetworkUrl, remoteUrlForVm } from "../server/hosts/staging";
@@ -187,6 +187,10 @@ describe("gateway", () => {
     expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "not a url" }), root)).toThrow(/not a URL/);
   });
 
+  it("refuses a base URL with credentials", () => {
+    expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "https://me:s3cret@gw.example:8443/" }), root)).toThrow(/ANTHROPIC_AUTH_TOKEN/);
+  });
+
   it("reads the placeholder from sbx 0.54's real output", async () => {
     // Captured from sbx 0.54 with a dummy value.
     const stdout =
@@ -258,12 +262,14 @@ describe("staging clone", () => {
     gitRun(repo, "remote", "add", "origin", "https://user:tok123@github.com/me/app.git");
     gitRun(repo, "remote", "add", "bare", "https://tok456@github.com/me/other.git");
     gitRun(repo, "remote", "add", "ssh", "ssh://git:pw789@host.example/me/app.git");
+    gitRun(repo, "remote", "set-url", "--add", "ssh", "git@mirror.example:me/app.git");
     const dest = join(root, "staging", "s");
     await cloneStaging(await inspectSource(repo), "main", dest);
     const remotes = gitRun(dest, "remote", "-v");
     expect(remotes).not.toMatch(/tok123|tok456|pw789|user/);
     expect(remotes).toContain("https://github.com/me/app.git");
     expect(remotes).toContain("ssh://git@host.example/me/app.git");
+    expect(gitRun(dest, "remote", "get-url", "--all", "ssh")).toBe("ssh://git@host.example/me/app.git\ngit@mirror.example:me/app.git");
     expect(remoteUrlForVm("git@github.com:me/app.git")).toBe("git@github.com:me/app.git");
   });
 
@@ -568,9 +574,37 @@ describe("provisioning", () => {
     expect(listRecords(paths)).toEqual([]);
   });
 
+  it("leaves a creation still running alone", async () => {
+    writeRecord(paths, record({ state: "provisioning" }));
+    await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/still being created/);
+    expect(calls).toEqual([]);
+    expect(daemons.stop).not.toHaveBeenCalled();
+  });
+
+  it("takes only sbx's own 'not found' for a VM already gone", async () => {
+    rmResult = { code: 1, stdout: "", stderr: "error: sandbox 'paseo-host-app-0123abcd' not found\n  try: sbx ls\n" };
+    await expect(removeSandbox(deps.run, "paseo-host-app-0123abcd")).resolves.toBeUndefined();
+    rmResult = { code: 1, stdout: "", stderr: "error: docker socket not found\n" };
+    await expect(removeSandbox(deps.run, "paseo-host-app-0123abcd")).rejects.toThrow(/docker socket not found/);
+  });
+
+  it("removes the registration when the record cannot take it", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    const add = hostsApi.add.bind(hostsApi);
+    hostsApi.add = async (input) => {
+      const added = await add(input);
+      rmSync(paths.recordsDir, { recursive: true, force: true });
+      return added;
+    };
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/no sandbox host/);
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+  });
+
   it("starts only complete hosts, and stops B when it does not come up", async () => {
-    writeRecord(paths, record({ state: "failed" }));
-    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/remove it and create it again/);
+    for (const state of ["failed", "provisioning"] as const) {
+      writeRecord(paths, record({ state, registrationId: "hst_1" }));
+      await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/remove it and create it again/);
+    }
     expect(daemons.start).not.toHaveBeenCalled();
     writeRecord(paths, record({ state: "stopped", registrationId: "hst_1" }));
     deps.waitHealthy = async () => {

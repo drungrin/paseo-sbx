@@ -48,6 +48,10 @@ export function readGateway(env: NodeJS.ProcessEnv = process.env, home = homedir
   } catch {
     throw new Error(`env.ANTHROPIC_BASE_URL in ${file} is not a URL`);
   }
+  // The URL is given to the VM as is: a credential in it would reach the agent.
+  if (url.username || url.password) {
+    throw new Error(`env.ANTHROPIC_BASE_URL in ${file} carries a credential: put the token in env.ANTHROPIC_AUTH_TOKEN`);
+  }
   const port = url.port || (url.protocol === "https:" ? "443" : "80");
   const loopback = LOOPBACK.has(url.hostname);
   if (loopback) url.hostname = "host.docker.internal";
