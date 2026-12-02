@@ -24,7 +24,7 @@ Other MCP servers reach agents through each sandbox's sbx MCP gateway. Register 
 
 ## Setup
 
-Requires a Linux host with the Docker Sandboxes CLI (`sbx`) installed and signed in, and Paseo 0.13 or later. The `sbx` login lives in the OS keyring, which must be unlocked; on a headless host use a keyring without a password. From sbx 0.51 on, its bundled model server can download an inference runtime by itself; the plugin does not use it, and `sbx settings set model.server.enabled false` then `sbx daemon restart` turn it off (a setting of your user, shared with your own `sbx`).
+Requires a Linux host with the Docker Sandboxes CLI (`sbx`) installed and signed in, and Paseo 0.18 or later. The `sbx` login lives in the OS keyring, which must be unlocked; on a headless host use a keyring without a password. From sbx 0.51 on, its bundled model server can download an inference runtime by itself; the plugin does not use it, and `sbx settings set model.server.enabled false` then `sbx daemon restart` turn it off (a setting of your user, shared with your own `sbx`).
 
 Turn on the agents you want under **Agents** in the plugin settings, then open **Docker Sandboxes** in the sidebar and press **Configure** for each in its **Agents** tab, allowing the download of sbx's kit image when it asks. Store the agent's login once with `XDG_STATE_HOME=~/.local/state/paseo-sbx/sbx sbx secret set <service>` (`openai`, with `--oauth` for a ChatGPT login; `anthropic` if your Claude does not already sign in through its own settings) and press **Update**. Then pick **Claude (sandbox)** or **Codex (sandbox)** when creating an agent, or turn on **Run new Claude agents in sandboxes**.
 

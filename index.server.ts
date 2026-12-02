@@ -14,6 +14,13 @@ import { installBinFiles, pluginPaths } from "./server/paths";
 import { migrateSettings } from "./server/settings-migration";
 import { syncStarship } from "./server/starship";
 import { reconcileRecreatingMarkers } from "./server/state";
+import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
+import { readGateway } from "./server/hosts/gateway";
+import { registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
+import { findPaseoInstall } from "./server/hosts/paseo-install";
+import { hostPaths } from "./server/hosts/paths";
+import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
+import { sbxRunner } from "./server/hosts/sbx";
 
 export default function contribute(server: PluginServerContext) {
   const paths = pluginPaths();
@@ -62,6 +69,20 @@ export default function contribute(server: PluginServerContext) {
   registerCliHandlers(server, deps);
   const releaseHolds = registerHolds(server, deps);
 
+  // Sandbox hosts: each VM runs its own Paseo daemon, registered here as a connected host.
+  const hosts = hostPaths();
+  const hostDeps: HostDeps = {
+    paths: hosts,
+    run: sbxRunner(hosts),
+    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoLink),
+    paseoInstall: () => findPaseoInstall(),
+    readGateway: () => readGateway(),
+    freePort: freeLoopbackPort,
+    waitHealthy: (port) => waitHealthy(port),
+  };
+  registerHostHandlers(server, hostDeps);
+  startHostRuntime(hostDeps);
+
   // A changed MCP choice reaches the existing sandboxes at once, one change after another. The
   // choices at startup are only recorded: launches bring each sandbox to them (the wrapper).
   let mcpKey: string | null = null;
@@ -96,5 +117,6 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     releaseHolds();
     cancelAllSignIns();
+    hostDeps.daemons.stopAll();
   };
 }
