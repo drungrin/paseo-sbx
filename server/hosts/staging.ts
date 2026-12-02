@@ -40,6 +40,26 @@ export async function inspectSource(source: string): Promise<SourceInfo> {
   return { root, branch, uncommitted: status === "" ? 0 : status.split("\n").length };
 }
 
+/** Local branches of a repository, most recently committed first. */
+export async function listBranches(root: string): Promise<string[]> {
+  const out = await git(["-C", root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads/"]);
+  return out ? out.split("\n").filter(Boolean) : [];
+}
+
+/** Throws unless `name` is a valid new branch name. */
+export async function checkBranchName(name: string): Promise<void> {
+  if (name.startsWith("-") || (await git(["check-ref-format", "--branch", name])) === null) {
+    throw new Error(`${name} is not a valid branch name`);
+  }
+}
+
+/** Cuts `name` from the staging clone's current branch and checks it out. */
+export async function startBranch(dest: string, name: string): Promise<void> {
+  if ((await git(["-C", dest, "checkout", "-q", "-b", name])) === null) {
+    throw new Error(`cannot create branch ${name} in the sandbox's clone`);
+  }
+}
+
 /** A remote URL git reaches over the network, as opposed to a local path. */
 export function isNetworkUrl(url: string): boolean {
   if (url.startsWith("file://")) return false;

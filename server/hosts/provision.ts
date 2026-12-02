@@ -11,7 +11,7 @@ import { ensurePaseoLink } from "./paseo-install";
 import type { HostPaths } from "./paths";
 import { hostName, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
-import { cloneStaging, inspectSource } from "./staging";
+import { checkBranchName, cloneStaging, inspectSource, startBranch, type SourceInfo } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
 
@@ -32,14 +32,60 @@ export interface HostDeps {
 export interface CreateHostInput {
   source: string;
   branch?: string;
+  newBranch?: string;
   memoryMiB?: number;
   cpus?: number;
+}
+
+/** Creations running in this process, by sandbox name; Cancel aborts one. */
+const creating = new Map<string, AbortController>();
+
+export function isCreating(name: string): boolean {
+  return creating.has(name);
+}
+
+/** Aborts a running creation; false when none runs under that name. */
+export function cancelCreation(name: string): boolean {
+  const controller = creating.get(name);
+  if (!controller) return false;
+  controller.abort();
+  return true;
+}
+
+class Cancelled extends Error {
+  constructor() {
+    super("cancelled");
+    this.name = "Cancelled";
+  }
+}
+
+/** Rejects as soon as `signal` aborts, whatever `work` is still doing. */
+function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Cancelled());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Cancelled());
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 export interface CreatedHost {
   record: HostRecord;
   /** Tracked files with uncommitted changes in the source, left out of the sandbox. */
   uncommitted: number;
+}
+
+/** What a creation needs to know before it starts: the source and the sandbox's name. */
+export interface PreparedHost {
+  source: SourceInfo;
+  name: string;
+}
+
+/** Reads the source and names the sandbox, so the caller knows the name before creation starts. */
+export async function prepareHost(input: CreateHostInput): Promise<PreparedHost> {
+  const source = await inspectSource(input.source);
+  if (input.newBranch) await checkBranchName(input.newBranch);
+  return { source, name: hostName(source.root) };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -97,96 +143,140 @@ async function removeRegistration(hosts: HostsApi, registrationId: string): Prom
 }
 
 /**
- * Creates a sandbox host for a repository: staging clone (tracked files and history), a clone-mode VM in
- * the deny-by-default instance with this daemon's Paseo install mounted read-only, the gateway
- * secret, B started with a fresh home and password, and B registered here. A failed step undoes the
- * earlier ones and drops the record; if part of the undo fails, the record stays as failed so
- * Remove can finish it.
+ * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
+ * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with this
+ * daemon's Paseo install mounted read-only, the gateway secret, B started with a fresh home and
+ * password, B registered here, and a workspace opened on B for the clone. The record shows the
+ * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
+ * of the undo fails, the record stays as failed so Remove can finish it.
  */
-export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateHostInput): Promise<CreatedHost> {
+export async function createHost(
+  deps: HostDeps,
+  hosts: HostsApi,
+  input: CreateHostInput,
+  prepared?: PreparedHost,
+): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const source = await inspectSource(input.source);
-  const branch = input.branch ?? source.branch;
-  if (!branch) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
-  await ensureInstance(deps.run);
-  const paseoLink = ensurePaseoLink(deps.paths, deps.paseoInstall());
-  const name = hostName(source.root);
-  const staging = join(deps.paths.stagingDir, name);
-  const port = await deps.freePort();
-  let record = writeRecord(deps.paths, {
-    name,
-    source: source.root,
-    branch,
-    staging,
-    port,
-    registrationId: null,
-    serverId: null,
-    gatewayPlaceholder: null,
-    gatewayBaseUrl: null,
-    state: "provisioning",
-    error: null,
-    createdAt: now(),
-  });
-  const undo: Array<() => Promise<void>> = [];
+  const { source, name } = prepared ?? (await prepareHost(input));
+  const base = input.branch ?? source.branch;
+  if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
+  const branch = input.newBranch ?? base;
+  if (creating.has(name)) throw new Error(`${name} is already being created`);
+  const controller = new AbortController();
+  const signal = controller.signal;
+  creating.set(name, controller);
   try {
-    undo.push(async () => rmSync(staging, { recursive: true, force: true }));
-    await cloneStaging(source, branch, staging);
-
-    undo.push(() => removeSandbox(deps.run, name));
-    const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
-    if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
-    if (input.cpus) create.push("--cpus", String(input.cpus));
-    create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoLink}:ro`);
-    await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000 });
-
-    const problems = mountProblems(
-      inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-      [{ path: paseoLink, readOnly: true }],
-    );
-    if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
-
-    const gateway = deps.readGateway();
-    if (gateway) {
-      const placeholder = await installGateway(deps.run, name, gateway);
-      record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayPlaceholder: placeholder });
-    }
-
-    await prepareGuest(deps.run, name);
-    undo.push(async () => deps.daemons.stop(name));
-    deps.daemons.start(record);
-    await deps.waitHealthy(port);
-
-    const password = await readGuestPassword(deps.run, name);
-    const registration = await hosts.add({
-      connection: hostConnection(port, password),
-      label: hostLabel(source.root, branch),
-      metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
-      sourceKey: name,
+    await ensureInstance(deps.run);
+    const paseoLink = ensurePaseoLink(deps.paths, deps.paseoInstall());
+    // The clone keeps the repository's name, which B shows as the project's.
+    const hostDir = join(deps.paths.stagingDir, name);
+    const staging = join(hostDir, basename(source.root));
+    const port = await deps.freePort();
+    let record = writeRecord(deps.paths, {
+      name,
+      source: source.root,
+      branch,
+      staging,
+      port,
+      registrationId: null,
+      serverId: null,
+      gatewayPlaceholder: null,
+      gatewayBaseUrl: null,
+      state: "provisioning",
+      step: "Cloning the repository",
+      workspaceId: null,
+      error: null,
+      createdAt: now(),
     });
-    undo.push(async () => {
-      await removeRegistration(hosts, registration.registrationId);
-      updateRecord(deps.paths, name, { registrationId: null });
-    });
-    record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
-    const serverId = await waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000);
-    record = updateRecord(deps.paths, name, { serverId, state: "active" });
-    return { record, uncommitted: source.uncommitted };
-  } catch (error) {
-    const left: string[] = [];
-    for (const step of undo.reverse()) {
-      await step().catch((cleanup: unknown) => {
-        left.push(message(cleanup));
-        console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
-      });
-    }
+    const step = (label: string) => {
+      if (signal.aborted) throw new Cancelled();
+      record = updateRecord(deps.paths, name, { step: label });
+    };
+    const undo: Array<() => Promise<void>> = [];
     try {
-      if (left.length === 0) removeRecord(deps.paths, name);
-      else updateRecord(deps.paths, name, { state: "failed", error: `${message(error)}; not undone: ${left.join("; ")}` });
-    } catch (recording) {
-      // The creation's own error is what the user needs; this one only goes to the log.
-      console.warn(`[paseo-sbx] ${name}: recording a failed creation: ${message(recording)}`);
+      undo.push(async () => rmSync(hostDir, { recursive: true, force: true }));
+      await abortable(signal, cloneStaging(source, base, staging));
+      if (input.newBranch) await startBranch(staging, input.newBranch);
+
+      step("Creating the VM");
+      undo.push(() => removeSandbox(deps.run, name));
+      const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
+      if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
+      if (input.cpus) create.push("--cpus", String(input.cpus));
+      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoLink}:ro`);
+      await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
+
+      step("Checking the VM's mounts");
+      const problems = mountProblems(
+        inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
+        [{ path: paseoLink, readOnly: true }],
+      );
+      if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
+
+      const gateway = deps.readGateway();
+      if (gateway) {
+        step("Letting the VM reach the Claude gateway");
+        const placeholder = await installGateway(deps.run, name, gateway);
+        record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayPlaceholder: placeholder });
+      }
+
+      step("Starting Paseo in the VM");
+      await prepareGuest(deps.run, name);
+      undo.push(async () => deps.daemons.stop(name));
+      deps.daemons.start(record);
+      await abortable(signal, deps.waitHealthy(port));
+
+      step("Connecting it to this Paseo");
+      const password = await readGuestPassword(deps.run, name);
+      const registration = await hosts.add({
+        connection: hostConnection(port, password),
+        label: hostLabel(source.root, branch),
+        metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
+        sourceKey: name,
+      });
+      undo.push(async () => {
+        await removeRegistration(hosts, registration.registrationId);
+        updateRecord(deps.paths, name, { registrationId: null });
+      });
+      record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
+      const serverId = await abortable(signal, waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000));
+      record = updateRecord(deps.paths, name, { serverId });
+
+      step("Opening the workspace");
+      const b = await hosts.client(serverId);
+      let workspaceId: string;
+      try {
+        const workspace = await abortable(
+          signal,
+          b.workspaces.create({ source: { kind: "directory", path: staging }, title: `${basename(source.root)}/${branch}` }),
+        );
+        workspaceId = workspace.id;
+      } finally {
+        await b.dispose().catch(() => undefined);
+      }
+      if (signal.aborted) throw new Cancelled();
+      record = updateRecord(deps.paths, name, { workspaceId, state: "active", step: null });
+      return { record, uncommitted: source.uncommitted };
+    } catch (caught) {
+      const error = signal.aborted ? new Error("Cancelled: the sandbox and everything created for it were removed") : caught;
+      const left: string[] = [];
+      for (const undoStep of undo.reverse()) {
+        await undoStep().catch((cleanup: unknown) => {
+          left.push(message(cleanup));
+          console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
+        });
+      }
+      try {
+        if (left.length === 0) removeRecord(deps.paths, name);
+        else updateRecord(deps.paths, name, { state: "failed", step: null, error: `${message(error)}; not undone: ${left.join("; ")}` });
+      } catch (recording) {
+        // The creation's own error is what the user needs; this one only goes to the log.
+        console.warn(`[paseo-sbx] ${name}: recording a failed creation: ${message(recording)}`);
+      }
+      throw error;
     }
-    throw error;
+  } finally {
+    creating.delete(name);
   }
 }
 
@@ -197,9 +287,10 @@ export async function createHost(deps: HostDeps, hosts: HostsApi, input: CreateH
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
-  // A creation still running owns its pieces and undoes them itself if it fails. A creation the
-  // plugin's previous process left behind is already failed (startHostRuntime).
-  if (record.state === "provisioning") throw new Error(`sandbox host ${name} is still being created`);
+  // A creation still running owns its pieces and undoes them itself if it fails or is cancelled.
+  // A provisioning record no creation owns (one whose failure could not be recorded, or left by
+  // the plugin's previous process) is removed like a failed one.
+  if (isCreating(name)) throw new Error(`sandbox host ${name} is still being created: cancel it first`);
   // Failed before the first destructive step: if the plugin stops midway, its next start does not
   // bring B back for a half-removed host, and another Remove finishes it.
   updateRecord(deps.paths, name, { state: "failed", error: "removing it" });
@@ -210,7 +301,9 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
       updateRecord(deps.paths, name, { registrationId: null });
     }
     await removeSandbox(deps.run, name);
-    rmSync(record.staging, { recursive: true, force: true });
+    // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
+    // before the clone kept the repository's name).
+    rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;

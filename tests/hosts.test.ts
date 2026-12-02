@@ -12,10 +12,10 @@ import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/
 import { mountProblems } from "../server/hosts/mounts";
 import { ensurePaseoLink, findPaseoInstall } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
-import { cloneStaging, inspectSource, isNetworkUrl, remoteUrlForVm } from "../server/hosts/staging";
+import { cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
 let paths: HostPaths;
@@ -56,6 +56,8 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
     state: "active",
+    step: null,
+    workspaceId: null,
     error: null,
     createdAt: 1,
     ...overrides,
@@ -251,6 +253,12 @@ describe("staging clone", () => {
     );
   });
 
+  it("lists local branches", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "branch", "feature");
+    expect((await listBranches(repo)).sort()).toEqual(["feature", "main"]);
+  });
+
   it("starts a worktree's clone on its branch", async () => {
     const repo = makeRepo(join(root, "app"));
     const worktree = join(root, "wt");
@@ -321,6 +329,8 @@ describe("B", () => {
     expect(args[5]).toBe("paseo-host-app-0123abcd");
     expect(args.at(-1)).toContain('export PATH="/l/paseo-runtime/bin:');
     expect(args.at(-1)).toContain("PASEO_RELAY_ENABLED=false");
+    // A B left running in the VM is replaced, not raced: it would hold ~/.paseo.
+    expect(args.at(-1)).toMatch(/paseo daemon stop .*exec paseo daemon run$/s);
     expect(args.join(" ")).not.toContain("leak-me");
   });
 
@@ -432,7 +442,7 @@ describe("provisioning", () => {
   let repo: string;
   let calls: string[][];
   let inspectMounts: object[];
-  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean };
+  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
@@ -476,6 +486,18 @@ describe("provisioning", () => {
       async update() {
         return {};
       },
+      workspaceCreates: [] as unknown[],
+      async client() {
+        return {
+          workspaces: {
+            async create(input: unknown) {
+              fakeHosts.workspaceCreates.push(input);
+              return { id: "ws_1" };
+            },
+          },
+          async dispose() {},
+        };
+      },
     };
     hostsApi = fakeHosts as unknown as typeof hostsApi;
     daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false };
@@ -503,7 +525,7 @@ describe("provisioning", () => {
     expect(create).toEqual(
       expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
     );
-    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name), `${paths.paseoLink}:ro`]);
+    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoLink}:ro`]);
     expect(calls.flat()).not.toContain("sk-real");
     expect(hostsApi.added).toEqual([
       {
@@ -519,7 +541,12 @@ describe("provisioning", () => {
       serverId: "srv_b",
       registrationId: "hst_1",
       gatewayPlaceholder: "sbx-cs-PH1",
+      workspaceId: "ws_1",
+      step: null,
     });
+    expect(hostsApi.workspaceCreates).toEqual([
+      { source: { kind: "directory", path: join(paths.stagingDir, name, "app") }, title: "app/main" },
+    ]);
     expect(readRecord(paths, name)?.state).toBe("active");
     expect(daemons.start).toHaveBeenCalledOnce();
   });
@@ -582,11 +609,38 @@ describe("provisioning", () => {
     expect(listRecords(paths)).toEqual([]);
   });
 
-  it("leaves a creation still running alone", async () => {
+  it("leaves a running creation to Cancel, which undoes it", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    const name = nameOf();
+    expect(readRecord(paths, name)).toMatchObject({ state: "provisioning", step: "Starting Paseo in the VM" });
+    await expect(removeHost(deps, hostsApi, name)).rejects.toThrow(/still being created/);
+    expect(cancelCreation(name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(daemons.stop).toHaveBeenCalledWith(name);
+    expect(readRecord(paths, name)).toBeNull();
+    expect(cancelCreation(name)).toBe(false);
+  });
+
+  it("removes a provisioning record no creation owns", async () => {
     writeRecord(paths, record({ state: "provisioning" }));
-    await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/still being created/);
-    expect(calls).toEqual([]);
-    expect(daemons.stop).not.toHaveBeenCalled();
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["rm", "-f", "paseo-host-app-0123abcd"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("cuts a new branch in the clone only, and names the host after it", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo, newBranch: "feat/try" });
+    expect(created.record.branch).toBe("feat/try");
+    expect(gitRun(created.record.staging, "branch", "--show-current")).toBe("feat/try");
+    expect(gitRun(repo, "branch", "--list", "feat/try")).toBe("");
+    expect(hostsApi.added).toMatchObject([{ label: "sbx · app/feat/try" }]);
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "bad..name" })).rejects.toThrow(/not a valid branch name/);
   });
 
   it("takes only sbx's own 'not found' for a VM already gone", async () => {
@@ -609,7 +663,7 @@ describe("provisioning", () => {
   });
 
   it("keeps a host failed, not active, when its staging clone cannot be deleted", async () => {
-    const staging = join(root, "locked");
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd", "app");
     mkdirSync(join(staging, "sub"), { recursive: true });
     writeFileSync(join(staging, "sub", "f"), "");
     writeRecord(paths, record({ staging }));
@@ -672,7 +726,7 @@ describe("provisioning", () => {
   it("registers its RPCs", () => {
     const handled: string[] = [];
     registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps);
-    expect(handled).toEqual(["hosts.create", "hosts.list", "hosts.start", "hosts.remove"]);
+    expect(handled).toEqual(["hosts.create", "hosts.cancel", "hosts.branches", "hosts.list", "hosts.start", "hosts.remove"]);
   });
 });
 

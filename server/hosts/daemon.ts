@@ -56,6 +56,9 @@ export function daemonArgs(record: HostRecord, paseoLink: string): string[] {
   if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
   const script = [
     `export PATH="${paseoLink}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
+    // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
+    // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
+    "paseo daemon stop >/dev/null 2>&1 || true",
     `PASEO_PASSWORD="$(cat "${PASSWORD_FILE}")"`,
     "export PASEO_PASSWORD",
     "exec paseo daemon run",
@@ -94,8 +97,9 @@ export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
 
 /**
  * Keeps one B daemon per sandbox running while it is wanted: `sbx exec` sessions cannot detach, so
- * the plugin process holds them and restarts one that exits, with backoff. Stopping the plugin
- * stops them; it starts them again from the records.
+ * the plugin process holds them and restarts one that exits, with backoff. Stopping one ends its
+ * `sbx exec` session but not B inside the VM, which keeps serving until the VM stops or a new
+ * launch replaces it (`daemonArgs`); the plugin's next start launches them again from the records.
  */
 export class HostDaemons {
   private readonly wanted = new Map<string, { record: HostRecord; child: ChildProcess | null; failures: number; timer: NodeJS.Timeout | null }>();

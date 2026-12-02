@@ -11,6 +11,8 @@ export interface RunOptions {
   timeoutMs?: number;
   /** Goes to stdin: values that must not appear on a command line. */
   input?: string;
+  /** Kills sbx when aborted (a cancelled creation). */
+  signal?: AbortSignal;
 }
 
 /** Runs sbx against the sandbox-host instance. Never throws for a non-zero exit. */
@@ -43,7 +45,7 @@ export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
       const child = execFile(
         command,
         args,
-        { env: hostSbxEnv(paths), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+        { env: hostSbxEnv(paths), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", signal: options.signal },
         (error, stdout, stderr) => {
           const code = error === null ? 0 : typeof error.code === "number" ? error.code : error.code ? 127 : 1;
           // Killed by the timeout: say so, or a partial "Pulling image..." reads like sbx's own error.

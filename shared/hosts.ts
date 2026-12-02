@@ -11,7 +11,7 @@ export const hostRecordSchema = z.object({
   name: z.string(),
   /** The repository or worktree the user picked, on the host. */
   source: z.string(),
-  /** Branch the clone starts on. */
+  /** Branch the clone is on: the new branch when one was asked for, else the base branch. */
   branch: z.string(),
   /** Host-side staging clone given to `sbx create --clone` (tracked files and history). */
   staging: z.string(),
@@ -26,6 +26,10 @@ export const hostRecordSchema = z.object({
   /** `ANTHROPIC_BASE_URL` given to B's agents. */
   gatewayBaseUrl: z.string().nullable(),
   state: z.enum(["provisioning", "active", "stopped", "failed"]),
+  /** What a creation is doing now; null once it ends. */
+  step: z.string().nullable().default(null),
+  /** The workspace the creation opened on B. */
+  workspaceId: z.string().nullable().default(null),
   error: z.string().nullable(),
   createdAt: z.number(),
 });
@@ -48,6 +52,8 @@ export const createHostRpc = defineRpc({
     source: z.string().min(1),
     /** Branch to start from; the source's current branch when omitted. */
     branch: z.string().min(1).optional(),
+    /** A new branch cut from `branch` in the sandbox's clone; the source repository is not touched. */
+    newBranch: z.string().min(1).optional(),
     memoryMiB: z.number().int().min(512).optional(),
     /** 0 or omitted: sbx's default. */
     cpus: z.number().int().min(0).optional(),
@@ -65,6 +71,26 @@ export const startHostRpc = defineRpc({
   name: "hosts.start",
   input: z.object({ name: z.string() }),
   output: operationViewSchema,
+});
+
+/** Stops a creation that is still running; it undoes what it did, as a failed one does. */
+export const cancelHostRpc = defineRpc({
+  name: "hosts.cancel",
+  input: z.object({ name: z.string() }),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
+/** The branches a sandbox host can start from in a repository on this host. */
+export const hostBranchesRpc = defineRpc({
+  name: "hosts.branches",
+  input: z.object({ source: z.string().min(1) }),
+  output: z.object({
+    root: z.string(),
+    current: z.string().nullable(),
+    branches: z.array(z.string()),
+    /** Tracked files with uncommitted changes: they stay out of the sandbox. */
+    uncommitted: z.number(),
+  }),
 });
 
 export const removeHostRpc = defineRpc({

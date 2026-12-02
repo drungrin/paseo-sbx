@@ -1,8 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createHostRpc, listHostsRpc, removeHostRpc, startHostRpc } from "../../shared/hosts";
+import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc, startHostRpc } from "../../shared/hosts";
 import { runOperation } from "../operations";
-import { createHost, removeHost, resumeHosts, startHost, type HostDeps } from "./provision";
+import { cancelCreation, createHost, prepareHost, removeHost, resumeHosts, startHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, updateRecord } from "./records";
+import { inspectSource, listBranches } from "./staging";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -11,15 +12,27 @@ function checkedName(name: string): string {
 
 /**
  * Sandbox-host RPCs. Creation can outlast a plugin RPC (first image download), so it runs as an
- * operation the client polls with `operation.get`.
+ * operation the client polls with `operation.get`; the operation's target is the sandbox's name,
+ * and its record shows the current step.
  */
 export function registerHostHandlers(server: PluginServerContext, deps: HostDeps): void {
-  server.handle(createHostRpc, async (input, { paseo }) =>
-    runOperation("create-host", `create:${input.source}`, async () => {
-      const created = await createHost(deps, paseo.hosts, input);
-      return { name: created.record.name, serverId: created.record.serverId, uncommitted: created.uncommitted };
-    }),
-  );
+  server.handle(createHostRpc, async (input, { paseo }) => {
+    const prepared = await prepareHost(input);
+    return runOperation("create-host", prepared.name, async () => {
+      const created = await createHost(deps, paseo.hosts, input, prepared);
+      return {
+        name: created.record.name,
+        serverId: created.record.serverId,
+        workspaceId: created.record.workspaceId,
+        uncommitted: created.uncommitted,
+      };
+    });
+  });
+  server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
+  server.handle(hostBranchesRpc, async ({ source }) => {
+    const info = await inspectSource(source);
+    return { root: info.root, current: info.branch, branches: await listBranches(info.root), uncommitted: info.uncommitted };
+  });
   server.handle(listHostsRpc, async () => ({ hosts: listRecords(deps.paths) }));
   server.handle(startHostRpc, async ({ name }, { paseo }) =>
     runOperation("start-host", checkedName(name), async () => {
