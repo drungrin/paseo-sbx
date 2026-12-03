@@ -173,7 +173,10 @@ export async function createHost(
   const signal = controller.signal;
   creating.set(name, controller);
   try {
-    await ensureInstance(deps.run);
+    await ensureInstance(deps.run, {
+      pendingFile: join(deps.paths.root, "instance-restart-pending"),
+      othersCreating: () => creating.size > 1,
+    });
     const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
