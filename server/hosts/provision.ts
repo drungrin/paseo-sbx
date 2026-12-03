@@ -167,7 +167,8 @@ export async function createHost(
   const base = input.branch ?? source.branch;
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
-  if (creating.has(name)) throw new Error(`${name} is already being created`);
+  // Each creation gets a new name (random suffix): two of the same repository, on the same branch
+  // or not, are two sandboxes, by design.
   const controller = new AbortController();
   const signal = controller.signal;
   creating.set(name, controller);

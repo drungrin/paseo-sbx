@@ -656,6 +656,49 @@ describe("provisioning", () => {
     expect(readRecord(paths, name)).toBeNull();
   });
 
+  it("removes the staging folder only once git, killed by Cancel, has let go of it", async () => {
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    // A clone that runs until killed and, like git checking out, writes into the folder once more
+    // after the signal. Everything else goes to the real git.
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/bash
+for a in "$@"; do
+  if [ "$a" = clone ]; then
+    dest="\${@: -1}"
+    mkdir -p "$dest"
+    trap 'sleep 0.3; mkdir -p "$dest/late"; exit 1' TERM
+    while :; do sleep 0.05; done
+  fi
+done
+exec /usr/bin/git "$@"
+`,
+      { mode: 0o755 },
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const creation = createHost(deps, hostsApi, { source: repo });
+      let name = "";
+      await vi.waitFor(() => {
+        name = listRecords(paths)[0]?.name ?? "";
+        expect(name).not.toBe("");
+        expect(existsSync(join(paths.stagingDir, name, "app"))).toBe(true);
+      });
+      expect(readRecord(paths, name)?.step).toBe("Cloning the repository");
+      cancelCreation(name);
+      await expect(creation).rejects.toThrow(/Cancelled/);
+      // Longer than the fake git's last write: removing the folder before git exits shows up here.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+      expect(readRecord(paths, name)).toBeNull();
+      expect(calls.filter((args) => args[0] !== "policy")).toEqual([]);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
   it("refuses a new branch named like its base before creating anything", async () => {
     await expect(createHost(deps, hostsApi, { source: repo, newBranch: "main" })).rejects.toThrow(/is the base branch/);
     expect(calls).toEqual([]);

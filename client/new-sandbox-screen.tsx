@@ -57,8 +57,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const memoryGiB = parseCount(memory, 1);
   const cpuCount = parseCount(cpus, 1);
   const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
+  // A typed path that is not the chosen repository yet: Create would use the old one.
+  const pendingPath = otherPath.trim() !== "" && otherPath.trim() !== source;
   const ready =
-    source !== null && branches.data && base !== null && !sameAsBase && memoryGiB !== "invalid" && cpuCount !== "invalid";
+    source !== null &&
+    !pendingPath &&
+    branches.data &&
+    base !== null &&
+    !sameAsBase &&
+    memoryGiB !== "invalid" &&
+    cpuCount !== "invalid";
 
   function open(record: Pick<HostRecord, "serverId" | "workspaceId">) {
     if (record.serverId && record.workspaceId) {
@@ -193,7 +201,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           theme={theme}
         />
       </Actions>
-      {create.error ? <Note tone="danger" theme={theme}>{errorMessage(create.error)}</Note> : null}
+      {create.error ? (
+        // A clean Cancel is not a failure.
+        <Note tone={errorMessage(create.error).startsWith("Cancelled: everything") ? undefined : "danger"} theme={theme}>
+          {errorMessage(create.error)}
+        </Note>
+      ) : null}
       {create.data && create.data.uncommitted > 0 ? (
         <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
       ) : null}
@@ -263,7 +276,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           ))}
           <Note theme={theme}>
             Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you want to keep
-            first (How this works, above).
+            first (How this works, at the bottom of this screen).
           </Note>
         </Section>
       ) : null}

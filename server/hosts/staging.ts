@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { killOnAbort } from "./sbx";
 
 /**
  * Runs git; null on any failure. fsmonitor is off, so the repository's config cannot start a
@@ -9,12 +10,17 @@ import { isAbsolute } from "node:path";
  */
 export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
-      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, signal },
-      (error, stdout) => resolve(error ? null : stdout.trim()),
+      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout) => {
+        release();
+        resolve(error ? null : stdout.trim());
+      },
     );
+    // Calls back once git has exited, so a cancelled clone has let go of its folder.
+    const release = killOnAbort(child, signal);
   });
 }
 
