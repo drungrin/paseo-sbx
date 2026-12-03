@@ -42,7 +42,7 @@ export function HostNetworkSection({ record, theme, onClose }: { record: ListedH
     >
       <Note theme={theme}>
         Everything is blocked except the rules below. Repository rules apply to every sandbox host of{" "}
-        {repositoryRoot(record.repository)}, from any of its worktrees.
+        {record.repository ? repositoryRoot(record.repository) : record.source}, from any of its worktrees.
       </Note>
 
       {applyError ? (

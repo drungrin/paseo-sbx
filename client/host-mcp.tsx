@@ -40,7 +40,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: ListedHost;
       <Note theme={theme}>
         Agents in the sandbox reach these servers through sbx's MCP gateway, which runs on this host: sign-ins and API keys
         never enter the VM, and the agents cannot add servers of their own. A server turned on here applies to every sandbox
-        host of {repositoryRoot(record.repository)}, from any of its worktrees.
+        host of {record.repository ? repositoryRoot(record.repository) : record.source}, from any of its worktrees.
       </Note>
       {applyError ? (
         <Note tone="danger" theme={theme}>

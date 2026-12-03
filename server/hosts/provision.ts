@@ -471,6 +471,7 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     }
   } catch (caught) {
     console.warn(`[paseo-sbx] ${name}: publishing its ports again: ${message(caught)}`);
+    error = `ports not checked after Start: ${message(caught)}`;
   }
   return updateRecord(deps.paths, name, { state: "active", workspaceId, error });
 }
@@ -515,10 +516,11 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
     throw new Error(`sandbox host ${name} is ${record.state}: only a running one stops`);
   }
   // What is published now (here, or with sbx by hand) is kept for it while stopped. A list sbx
-  // cannot give leaves the record's as it was.
+  // cannot give (or a VM already down, which lists none) leaves the record's as it was.
   if (record.state === "active") {
     try {
-      updateRecord(deps.paths, name, { ports: await publishedPorts(deps.run, record) });
+      const ports = await publishedPorts(deps.run, record);
+      if (ports) updateRecord(deps.paths, name, { ports });
     } catch (error) {
       console.warn(`[paseo-sbx] ${name}: listing its published ports: ${message(error)}`);
     }

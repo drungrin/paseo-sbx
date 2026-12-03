@@ -126,16 +126,18 @@ export function reservedPorts(records: readonly HostRecord[], except?: string): 
   return reserved;
 }
 
-/** The VM's ports published now, B's own left out (`sbx ls`); a stopped VM lists none. */
-export async function publishedPorts(run: SbxRunner, record: HostRecord): Promise<KeptPort[]> {
+/**
+ * The VM's ports published now, B's own left out (`sbx ls`); null when the VM is not running or
+ * sbx does not list it, since a stopped VM lists none even though sbx keeps them.
+ */
+export async function publishedPorts(run: SbxRunner, record: HostRecord): Promise<KeptPort[] | null> {
   const entries = parse(await sbxOk(run, ["ls", "--json"], "sbx ls", { timeoutMs: DETAILS_TIMEOUT_MS }), "sbx ls --json");
   if (!Array.isArray(entries)) throw new Error("sbx ls --json did not print a list");
   const entry = (entries as ListedSandbox[]).find((item) => item?.name === record.name);
-  return entry
-    ? portsOf(entry, record)
-        .filter((port) => !port.paseo)
-        .map(({ hostPort, sandboxPort }) => ({ hostPort, sandboxPort }))
-    : [];
+  if (!entry || entry.status !== "running") return null;
+  return portsOf(entry, record)
+    .filter((port) => !port.paseo)
+    .map(({ hostPort, sandboxPort }) => ({ hostPort, sandboxPort }));
 }
 
 /** `ports` with `port` added (once) or removed. */
@@ -151,6 +153,7 @@ export function withPort(ports: readonly KeptPort[], port: KeptPort, keep: boole
 export async function restorePorts(run: SbxRunner, record: HostRecord): Promise<{ lost: KeptPort[]; problems: string[] }> {
   if (record.ports.length === 0) return { lost: [], problems: [] };
   const listed = await publishedPorts(run, record);
+  if (!listed) throw new Error("sbx does not list its VM as running");
   const lost: KeptPort[] = [];
   const problems: string[] = [];
   for (const kept of record.ports) {

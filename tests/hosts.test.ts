@@ -1692,6 +1692,46 @@ exec "${realGit}" "$@"
     expect(started.error).toMatch(/46892.*already in use/);
   });
 
+  it("keeps a host's ports when its VM is already down at Stop, and says so when Start cannot check them", async () => {
+    const name = "paseo-host-app-0123abcd";
+    const kept = [{ hostPort: 46891, sandboxPort: 3000 }];
+    const base = deps.run;
+    let listing: SbxResult = ok(JSON.stringify([{ name, status: "stopped", ports: [] }]));
+    deps.run = async (args, options) => (args[0] === "ls" && args[1] === "--json" ? listing : base(args, options));
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", ports: kept }));
+    expect((await stopHost(deps, hostsApi, name)).ports).toEqual(kept);
+    listing = ok("[]");
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", ports: kept }));
+    expect((await stopHost(deps, hostsApi, name)).ports).toEqual(kept);
+
+    listing = { code: 1, stdout: "", stderr: "timed out after 20 s" };
+    const started = await startHost(deps, hostsApi, name);
+    expect(started).toMatchObject({ state: "active", ports: kept });
+    expect(started.error).toMatch(/ports not checked after Start: .*timed out/);
+  });
+
+  it("skips a host from before the repository key while git cannot tell, and applies its rules once it can", async () => {
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeRecord(paths, record({ source: repo }));
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
+    };
+    const rules = (repository: string) => (repository === repoKey() ? ["shared.example"] : []);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      await reconcileNetwork(deps, rules);
+    } finally {
+      process.env.PATH = path;
+    }
+    expect(calls).toEqual([]);
+    await reconcileNetwork(deps, rules);
+    expect(calls.filter((args) => args[1] === "allow").map((args) => args[5])).toEqual(["shared.example"]);
+  });
+
   it("never gives a new host a port another host holds, even a stopped one", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     writeRecord(paths, record({ name: "paseo-host-old-0000000a", port: 41001, state: "stopped", ports: [{ hostPort: 41002, sandboxPort: 3000 }] }));

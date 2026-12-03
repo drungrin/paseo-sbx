@@ -177,7 +177,7 @@ export function useRepositoryRules(repository: string | null) {
   const rules = settings.status === "ready" && repository ? (settings.values.hostNetwork[repository] ?? []) : [];
   const save = useMutation({
     mutationFn: async (next: string[]) => {
-      if (settings.status !== "ready" || !repository) throw new Error("settings are not loaded");
+      if (settings.status !== "ready" || !repository) throw new Error("settings or the repository are not known yet: try again");
       const hostNetwork = { ...settings.values.hostNetwork, [repository]: [...new Set(next)] };
       if (hostNetwork[repository].length === 0) delete hostNetwork[repository];
       await saveSettings(settings, { ...settings.values, hostNetwork });
@@ -251,7 +251,7 @@ export function useRepositoryMcp(repository: string | null) {
     // Applied to the settings of the latest render, not the ones of the click: a change saved
     // meanwhile (another server turned off while one is being registered) stays.
     mutationFn: async (change: (current: string[]) => string[]) => {
-      if (settings.status !== "ready" || !repository) throw new Error("settings are not loaded");
+      if (settings.status !== "ready" || !repository) throw new Error("settings or the repository are not known yet: try again");
       const next = change(settings.values.hostMcp[repository] ?? []);
       const hostMcp = { ...settings.values.hostMcp, [repository]: [...new Set(next)].sort() };
       if (hostMcp[repository].length === 0) delete hostMcp[repository];

@@ -100,9 +100,10 @@ export const createHostRpc = defineRpc({
 
 /**
  * A host as `hosts.list` gives it: `creating`, a creation runs in this process now (Cancel applies;
- * otherwise Remove does); `repository`, its repository key, worked out when the record has none.
+ * otherwise Remove does); `repository`, its repository key, worked out when the record has none
+ * (null while git cannot tell).
  */
-const listedHostSchema = hostRecordSchema.extend({ creating: z.boolean(), repository: z.string() });
+const listedHostSchema = hostRecordSchema.extend({ creating: z.boolean(), repository: z.string().nullable() });
 export type ListedHost = z.infer<typeof listedHostSchema>;
 
 export const listHostsRpc = defineRpc({

@@ -107,7 +107,12 @@ export function registerHostHandlers(
     const records = listRecords(deps.paths);
     return {
       hosts: await Promise.all(
-        records.map(async (record) => ({ ...record, creating: isCreating(record.name), repository: await repositoryOf(record) })),
+        records.map(async (record) => ({
+          ...record,
+          creating: isCreating(record.name),
+          // Null while git cannot tell (a host from before the key was recorded): asked again next poll.
+          repository: await repositoryOf(record).catch(() => null),
+        })),
       ),
     };
   });
