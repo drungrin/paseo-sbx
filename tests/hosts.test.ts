@@ -26,6 +26,7 @@ import {
   setInstanceReady,
 } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
+import { hostDetails, isPaseoPort, publishHostPort, unpublishHostPort } from "../server/hosts/dashboard";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
@@ -892,6 +893,103 @@ describe("secrets", () => {
   it("removes a sandbox's own secret only", async () => {
     await removeHostSecret(run, "s", "openai");
     expect(calls).toEqual([["secret", "rm", "openai", "--sandbox", "s", "-f"]]);
+  });
+});
+
+describe("dashboard", () => {
+  const name = "paseo-host-app-0123abcd";
+  // As sbx 0.54 prints them for a running sandbox host.
+  const listed = (status = "running", ports: unknown[] | null = [
+    { host_ip: "127.0.0.1", host_port: 40123, sandbox_port: 6767, protocol: "tcp4" },
+    { host_ip: "127.0.0.1", host_port: 46891, sandbox_port: 3000, protocol: "tcp4" },
+  ]) =>
+    JSON.stringify([
+      { name: "other", status: "running", cpus: 8, memory_mib: 1, ports: [] },
+      { name, status, cpus: 2, memory: "2048m", memory_mib: 2048, ...(ports ? { ports } : {}) },
+    ]);
+  const inspected = JSON.stringify({ name, state: "running", image: "sandbox-kit-assembled:1d95", cpus: 2 });
+  const df = JSON.stringify({
+    containers: [
+      { name: "other", size: 1 },
+      { name, size: 40636416, state: "running" },
+    ],
+    volumes: [{ name: `${name}-docker`, size: 5529600 }],
+    images: [{ size: 1606370269 }],
+  });
+  let calls: string[][];
+  let outputs: Record<string, SbxResult>;
+  const run: SbxRunner = async (args) => {
+    calls.push(args);
+    return outputs[args[0]] ?? ok("[]");
+  };
+  beforeEach(() => {
+    calls = [];
+    outputs = { ls: ok(listed()), inspect: ok(inspected), df: ok(df), port: ok("[]") };
+  });
+
+  it("shows status, resources, image, disk and ports, Paseo's own first, without starting the VM", async () => {
+    const details = await hostDetails(run, record());
+    expect(details).toEqual({
+      exists: true,
+      status: "running",
+      cpus: 2,
+      memoryMiB: 2048,
+      image: "sandbox-kit-assembled:1d95",
+      disk: { filesystemBytes: 40636416, dockerBytes: 5529600 },
+      ports: [
+        { hostIp: "127.0.0.1", hostPort: 40123, sandboxPort: 6767, protocol: "tcp4", paseo: true },
+        { hostIp: "127.0.0.1", hostPort: 46891, sandboxPort: 3000, protocol: "tcp4", paseo: false },
+      ],
+      problems: [],
+    });
+    // Only listing commands: none of them starts a stopped VM.
+    expect(calls.map((args) => args[0]).sort()).toEqual(["df", "inspect", "ls"]);
+  });
+
+  it("keeps the rest when one sbx call fails, and tells a sandbox sbx no longer has", async () => {
+    outputs.df = { code: 1, stdout: "", stderr: "error: sandboxd is not answering" };
+    // sbx lists no ports for a stopped VM.
+    outputs.ls = ok(listed("stopped", null));
+    const stopped = await hostDetails(run, record({ state: "stopped" }));
+    expect(stopped).toMatchObject({ exists: true, status: "stopped", memoryMiB: 2048, disk: null, ports: [] });
+    expect(stopped.problems).toEqual([expect.stringMatching(/sbx df failed.*not answering/)]);
+
+    outputs.ls = ok("[]");
+    outputs.inspect = { code: 1, stdout: "", stderr: "sandbox not found" };
+    const gone = await hostDetails(run, record());
+    expect(gone).toMatchObject({ exists: false, status: null, image: null, ports: [] });
+    outputs.ls = ok("not json");
+    expect((await hostDetails(run, record())).exists).toBeNull();
+  });
+
+  it("publishes a port on 127.0.0.1 only, on an active host only, and never Paseo's own", async () => {
+    outputs.port = ok(JSON.stringify([{ action: "published", host_ip: "127.0.0.1", host_port: 3100, sandbox_port: 3000, protocol: "tcp4" }]));
+    expect(await publishHostPort(run, record(), 3000, 3100)).toEqual({
+      hostIp: "127.0.0.1",
+      hostPort: 3100,
+      sandboxPort: 3000,
+      protocol: "tcp4",
+      paseo: false,
+    });
+    expect(calls).toEqual([["port", "publish", name, "127.0.0.1:3100:3000", "--json"]]);
+    calls = [];
+    // sbx would start the stopped VM to publish.
+    await expect(publishHostPort(run, record({ state: "stopped" }), 3000, 3100)).rejects.toThrow(/Start the sandbox host first/);
+    await expect(publishHostPort(run, record(), 6767, 3100)).rejects.toThrow(/Paseo's own/);
+    await expect(publishHostPort(run, record(), 3000, 40123)).rejects.toThrow(/Paseo's own/);
+    await expect(publishHostPort(run, record(), 0, 3100)).rejects.toThrow(/1 to 65535/);
+    expect(calls).toEqual([]);
+    outputs.port = { code: 1, stdout: "", stderr: "error: address already in use" };
+    await expect(publishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/already in use/);
+  });
+
+  it("unpublishes the one publication asked for, never Paseo's own", async () => {
+    await unpublishHostPort(run, record(), 3000, 3100);
+    expect(calls).toEqual([["port", "unpublish", name, "127.0.0.1:3100:3000"]]);
+    await expect(unpublishHostPort(run, record(), 6767, 40123)).rejects.toThrow(/Paseo's own/);
+    await expect(unpublishHostPort(run, record({ state: "archived" }), 3000, 3100)).rejects.toThrow(/not running/);
+    expect(isPaseoPort(record(), 40123, 6767)).toBe(true);
+    expect(isPaseoPort(record(), 3100, 3000)).toBe(false);
   });
 });
 
@@ -2130,6 +2228,9 @@ exec "${realGit}" "$@"
       "hosts.start",
       "hosts.stop",
       "hosts.network",
+      "hosts.details",
+      "hosts.port-publish",
+      "hosts.port-unpublish",
       "hosts.check-access",
       "hosts.mcp",
       "hosts.mcp-add",

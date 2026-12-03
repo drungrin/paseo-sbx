@@ -9,16 +9,19 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostDetailsRpc,
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
   listHostsRpc,
+  publishHostPortRpc,
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
   setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
+  unpublishHostPortRpc,
 } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { saveSettings, useAwaitOperation } from "./queries";
@@ -250,5 +253,43 @@ export function useRemoveHostSecret() {
   return useMutation({
     mutationFn: (input: Parameters<typeof remove>[0]) => remove(input),
     onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
+}
+
+/** A sandbox host as sbx sees it (status, resources, image, disk, ports), while its detail is shown. */
+export function useHostDetails(name: string | null) {
+  const get = useRpc(hostDetailsRpc);
+  return useQuery({
+    queryKey: ["host-details", name],
+    queryFn: () => get({ name: name! }),
+    enabled: name !== null,
+    // Three quick sbx calls (ls, inspect, df); changes made here refresh it at once.
+    refetchInterval: 15_000,
+  });
+}
+
+export interface PortInput {
+  name: string;
+  sandboxPort: number;
+  hostPort: number;
+}
+
+export function usePublishHostPort() {
+  const publish = useRpc(publishHostPortRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: PortInput) => awaitOperation(await publish(input)),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
+  });
+}
+
+export function useUnpublishHostPort() {
+  const unpublish = useRpc(unpublishHostPortRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: PortInput) => awaitOperation(await unpublish(input)),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
   });
 }

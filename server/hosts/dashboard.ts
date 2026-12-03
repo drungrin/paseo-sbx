@@ -1,0 +1,139 @@
+import type { HostDetails, HostPort } from "../../shared/hosts";
+import type { HostRecord } from "../../shared/hosts";
+import { GUEST_PORT } from "./daemon";
+import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+
+/**
+ * What the dashboard shows of a sandbox host beyond its record, as sbx 0.54 reports it: `sbx ls`
+ * (status, resources, published ports: a stopped VM lists none), `sbx inspect` (image) and
+ * `sbx df --verbose` (the VM's filesystem changes and its Docker volume, kept while stopped). None of
+ * them starts a stopped VM. One that fails leaves its part empty and says why in `problems`.
+ */
+
+interface ListedSandbox {
+  name?: unknown;
+  status?: unknown;
+  cpus?: unknown;
+  memory_mib?: unknown;
+  ports?: unknown;
+}
+
+interface ListedPort {
+  host_ip?: unknown;
+  host_port?: unknown;
+  sandbox_port?: unknown;
+  protocol?: unknown;
+}
+
+const number = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+const string = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+
+function parse(stdout: string, what: string): unknown {
+  try {
+    return JSON.parse(stdout) as unknown;
+  } catch {
+    throw new Error(`${what} did not print JSON`);
+  }
+}
+
+function portsOf(entry: ListedSandbox, record: HostRecord): HostPort[] {
+  if (!Array.isArray(entry.ports)) return [];
+  const ports: HostPort[] = [];
+  for (const port of entry.ports as ListedPort[]) {
+    const hostPort = number(port.host_port);
+    const sandboxPort = number(port.sandbox_port);
+    if (hostPort === null || sandboxPort === null) continue;
+    ports.push({
+      hostIp: string(port.host_ip) ?? "",
+      hostPort,
+      sandboxPort,
+      protocol: string(port.protocol) ?? "tcp",
+      paseo: isPaseoPort(record, hostPort, sandboxPort),
+    });
+  }
+  return ports.sort((a, b) => Number(b.paseo) - Number(a.paseo) || a.sandboxPort - b.sandboxPort || a.hostPort - b.hostPort);
+}
+
+/** B's own publication: this daemon reaches the host through it, so the dashboard never removes it. */
+export function isPaseoPort(record: HostRecord, hostPort: number, sandboxPort: number): boolean {
+  return sandboxPort === GUEST_PORT || hostPort === record.port;
+}
+
+export async function hostDetails(run: SbxRunner, record: HostRecord): Promise<HostDetails> {
+  const problems: string[] = [];
+  const failed = (error: unknown) => {
+    problems.push(error instanceof Error ? error.message : String(error));
+    return null;
+  };
+  const [listed, inspected, disk] = await Promise.all([
+    sbxOk(run, ["ls", "--json"], "sbx ls").then((stdout) => {
+      const entries = parse(stdout, "sbx ls --json");
+      if (!Array.isArray(entries)) throw new Error("sbx ls --json did not print a list");
+      return { entry: (entries as ListedSandbox[]).find((entry) => entry?.name === record.name) ?? null };
+    }).catch(failed),
+    sbxOk(run, ["inspect", record.name, "--json"], "sbx inspect").then((stdout) => {
+      const parsed = parse(stdout, "sbx inspect --json") as { image?: unknown } | null;
+      return { image: string(parsed?.image) };
+    }).catch(failed),
+    sbxOk(run, ["df", "--verbose", "--json"], "sbx df").then((stdout) => {
+      const parsed = parse(stdout, "sbx df --json") as { containers?: unknown; volumes?: unknown } | null;
+      const find = (list: unknown, name: string) =>
+        Array.isArray(list) ? ((list as Array<{ name?: unknown; size?: unknown }>).find((item) => item?.name === name) ?? null) : null;
+      const container = find(parsed?.containers, record.name);
+      const volume = find(parsed?.volumes, `${record.name}-docker`);
+      return { filesystemBytes: number(container?.size), dockerBytes: number(volume?.size) };
+    }).catch(failed),
+  ]);
+  const entry = listed?.entry ?? null;
+  return {
+    // A sandbox sbx does not list (removed by hand, or not created yet) shows as such.
+    exists: listed === null ? null : entry !== null,
+    status: string(entry?.status),
+    cpus: number(entry?.cpus),
+    memoryMiB: number(entry?.memory_mib),
+    image: inspected?.image ?? null,
+    disk: disk && (disk.filesystemBytes !== null || disk.dockerBytes !== null) ? disk : null,
+    ports: entry ? portsOf(entry, record) : [],
+    problems,
+  };
+}
+
+function checkPort(value: number, what: string): void {
+  if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error(`${what} must be a whole number from 1 to 65535`);
+}
+
+/**
+ * Publishes a port of the VM on this host's loopback (`127.0.0.1:hostPort`), for a web app running
+ * in it. Only on an active host: sbx starts a stopped VM to publish, which would leave a VM running
+ * behind a host the plugin counts as stopped. B's own port is not offered twice.
+ */
+export async function publishHostPort(run: SbxRunner, record: HostRecord, sandboxPort: number, hostPort: number): Promise<HostPort> {
+  checkPort(sandboxPort, "The VM's port");
+  checkPort(hostPort, "The host port");
+  if (record.state !== "active") throw new Error("Start the sandbox host first: ports are published while its VM runs");
+  if (isPaseoPort(record, hostPort, sandboxPort)) throw new Error(`Port ${sandboxPort === GUEST_PORT ? sandboxPort : hostPort} is Paseo's own connection to this host`);
+  const stdout = await sbxOk(
+    run,
+    ["port", "publish", record.name, `127.0.0.1:${hostPort}:${sandboxPort}`, "--json"],
+    `sbx port publish ${record.name}`,
+  );
+  const published = parse(stdout || "[]", "sbx port publish --json");
+  const entry = Array.isArray(published) ? (published as ListedPort[]).find((item) => number(item?.sandbox_port) === sandboxPort) : undefined;
+  return {
+    hostIp: string(entry?.host_ip) ?? "127.0.0.1",
+    hostPort: number(entry?.host_port) ?? hostPort,
+    sandboxPort,
+    protocol: string(entry?.protocol) ?? "tcp",
+    paseo: false,
+  };
+}
+
+/** Stops publishing one of the VM's ports on this host; never B's own. */
+export async function unpublishHostPort(run: SbxRunner, record: HostRecord, sandboxPort: number, hostPort: number): Promise<void> {
+  checkPort(sandboxPort, "The VM's port");
+  checkPort(hostPort, "The host port");
+  if (record.state !== "active") throw new Error("The sandbox host is not running: its VM publishes nothing now");
+  if (isPaseoPort(record, hostPort, sandboxPort)) throw new Error("That is Paseo's own connection to this host: it stays");
+  const result = await run(["port", "unpublish", record.name, `127.0.0.1:${hostPort}:${sandboxPort}`]);
+  if (result.code !== 0) throw new HostSbxError(`sbx port unpublish ${record.name}`, result);
+}

@@ -10,9 +10,11 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostDetailsRpc,
   hostMcpRpc,
   hostSecretsRpc,
   listHostsRpc,
+  publishHostPortRpc,
   reconcileHostsRpc,
   removeHostMcpRpc,
   removeHostRpc,
@@ -20,9 +22,11 @@ import {
   setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
+  unpublishHostPortRpc,
   type DockerSignInView,
 } from "../../shared/hosts";
 import { runOperation } from "../operations";
+import { hostDetails, publishHostPort, unpublishHostPort } from "./dashboard";
 import { gatewayRuleOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
@@ -125,6 +129,19 @@ export function registerHostHandlers(
     ]);
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
+  server.handle(hostDetailsRpc, async ({ name }) => hostDetails(deps.run, existingRecord(deps, name)));
+  // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
+  server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
+    runOperation("publish-port", checkedName(name), async () =>
+      publishHostPort(deps.run, existingRecord(deps, name), sandboxPort, hostPort),
+    ),
+  );
+  server.handle(unpublishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
+    runOperation("unpublish-port", checkedName(name), async () => {
+      await unpublishHostPort(deps.run, existingRecord(deps, name), sandboxPort, hostPort);
+      return { name };
+    }),
+  );
   server.handle(checkHostAccessRpc, async ({ name, target }) => {
     existingRecord(deps, name);
     return checkAccess(deps.run, name, target.trim());

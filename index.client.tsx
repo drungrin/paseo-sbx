@@ -5,6 +5,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
 import { reconcileHostsRpc } from "./shared/hosts";
 import { sandboxTerminalRpc } from "./shared/rpc";
+import { SandboxHostsScreen } from "./client/hosts-screen";
 import { NewSandboxScreen } from "./client/new-sandbox-screen";
 import { SandboxesScreen } from "./client/sandboxes-screen";
 import { SettingsScreen } from "./client/settings-screen";
@@ -46,6 +47,18 @@ function NewSandboxItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   );
 }
 
+/** The sandbox hosts of this daemon: their status, disk and ports, network, MCP servers and secrets. */
+function SandboxHostsItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return (
+    <SidebarRow
+      icon="Server"
+      label="Sandbox hosts"
+      active={currentScreen?.screenId === "sandbox-hosts"}
+      onPress={() => openScreen({ screenId: "sandbox-hosts" })}
+    />
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   function Screen(props: PluginScreenProps) {
     return <SandboxesScreen {...props} openSettings={() => client.openSettings("defaults")} />;
@@ -54,6 +67,8 @@ export default function contribute(client: PluginClientContext) {
   client.addSidebarHeaderItem({ id: "sandboxes", title: "Docker Sandboxes", Component: SandboxesItem });
   client.addScreen({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxScreen });
   client.addSidebarHeaderItem({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxItem });
+  client.addScreen({ id: "sandbox-hosts", title: "Sandbox hosts", Component: SandboxHostsScreen });
+  client.addSidebarHeaderItem({ id: "sandbox-hosts", title: "Sandbox hosts", Component: SandboxHostsItem });
   client.addWorkspacePanel({
     id: "sandbox",
     title: "Sandbox dashboard",
