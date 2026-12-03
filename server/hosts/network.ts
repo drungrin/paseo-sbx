@@ -56,16 +56,17 @@ export async function reconcileSandboxRules(
   const repository = current.filter((rule) => rule.source === "repository").map((rule) => rule.resource);
   const added = [...new Set(wanted)].filter((resource) => !present.has(resource));
   const removed = repository.filter((resource) => !wanted.includes(resource));
-  for (const resource of added) {
-    if (!NETWORK_RULE.test(resource)) throw new Error(`not a network rule: ${JSON.stringify(resource)}`);
-    await sbxOk(run, ["policy", "allow", "network", "--sandbox", sandbox, resource], `sbx policy allow ${resource}`);
-  }
+  // Removals first: an allow sbx refuses must not keep a dropped rule open.
   for (const resource of removed) {
     const result = await run(["policy", "rm", "network", "--sandbox", sandbox, "--resource", resource, "-f"]);
     // Already gone is what was wanted.
     if (result.code !== 0 && !/not found/i.test(result.stderr + result.stdout)) {
       throw new HostSbxError(`sbx policy rm ${resource}`, result);
     }
+  }
+  for (const resource of added) {
+    if (!NETWORK_RULE.test(resource)) throw new Error(`not a network rule: ${JSON.stringify(resource)}`);
+    await sbxOk(run, ["policy", "allow", "network", "--sandbox", sandbox, resource], `sbx policy allow ${resource}`);
   }
   return { added, removed };
 }

@@ -419,12 +419,24 @@ describe("network", () => {
     expect(changed).toEqual({ added: ["*.npmjs.org"], removed: ["old.example"] });
     expect(calls).toEqual([
       "policy ls s --json",
-      "policy allow network --sandbox s *.npmjs.org",
       "policy rm network --sandbox s --resource old.example -f",
+      "policy allow network --sandbox s *.npmjs.org",
     ]);
     await expect(reconcileSandboxRules(run, "s", ["a b"], null)).rejects.toThrow(/not a network rule/);
     // sbx would read it as an option.
     await expect(reconcileSandboxRules(run, "s", ["--sandbox=other"], null)).rejects.toThrow(/not a network rule/);
+  });
+
+  it("removes the dropped rules even when sbx refuses a new one", async () => {
+    const calls: string[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      if (args[1] === "ls") return ok(listed([added("old.example")]));
+      if (args[1] === "allow") return { code: 1, stdout: "", stderr: "error: invalid resource" };
+      return ok();
+    };
+    await expect(reconcileSandboxRules(run, "s", ["refused.example"], null)).rejects.toThrow(/invalid resource/);
+    expect(calls).toContain("policy rm network --sandbox s --resource old.example -f");
   });
 
   it("reports a removal sbx refuses for another reason", async () => {
