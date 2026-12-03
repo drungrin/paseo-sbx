@@ -7,8 +7,11 @@ import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
  * What the dashboard shows of a sandbox host beyond its record, as sbx 0.54 reports it: `sbx ls`
  * (status, resources, published ports: a stopped VM lists none), `sbx inspect` (image) and
  * `sbx df --verbose` (the VM's filesystem changes and its Docker volume, kept while stopped). None of
- * them starts a stopped VM. One that fails leaves its part empty and says why in `problems`.
+ * them starts a stopped VM. One that fails leaves its part empty and says why in `problems`; each
+ * gives up before the daemon's 30 s limit on a plugin RPC, so a slow one never takes the others down.
  */
+
+const DETAILS_TIMEOUT_MS = 20_000;
 
 interface ListedSandbox {
   name?: unknown;
@@ -66,16 +69,16 @@ export async function hostDetails(run: SbxRunner, record: HostRecord): Promise<H
     return null;
   };
   const [listed, inspected, disk] = await Promise.all([
-    sbxOk(run, ["ls", "--json"], "sbx ls").then((stdout) => {
+    sbxOk(run, ["ls", "--json"], "sbx ls", { timeoutMs: DETAILS_TIMEOUT_MS }).then((stdout) => {
       const entries = parse(stdout, "sbx ls --json");
       if (!Array.isArray(entries)) throw new Error("sbx ls --json did not print a list");
       return { entry: (entries as ListedSandbox[]).find((entry) => entry?.name === record.name) ?? null };
     }).catch(failed),
-    sbxOk(run, ["inspect", record.name, "--json"], "sbx inspect").then((stdout) => {
+    sbxOk(run, ["inspect", record.name, "--json"], "sbx inspect", { timeoutMs: DETAILS_TIMEOUT_MS }).then((stdout) => {
       const parsed = parse(stdout, "sbx inspect --json") as { image?: unknown } | null;
       return { image: string(parsed?.image) };
     }).catch(failed),
-    sbxOk(run, ["df", "--verbose", "--json"], "sbx df").then((stdout) => {
+    sbxOk(run, ["df", "--verbose", "--json"], "sbx df", { timeoutMs: DETAILS_TIMEOUT_MS }).then((stdout) => {
       const parsed = parse(stdout, "sbx df --json") as { containers?: unknown; volumes?: unknown } | null;
       const find = (list: unknown, name: string) =>
         Array.isArray(list) ? ((list as Array<{ name?: unknown; size?: unknown }>).find((item) => item?.name === name) ?? null) : null;

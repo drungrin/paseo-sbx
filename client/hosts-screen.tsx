@@ -112,7 +112,8 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
   const loopbackPort = parsePort(hostPort);
   const running = record.state === "active";
   const ready = running && vmPort !== null && loopbackPort !== null && !publish.isPending;
-  const ports = details.data?.ports ?? [];
+  // A stopped VM lists no ports: the last list may still be there until the next refresh.
+  const ports = running ? (details.data?.ports ?? []) : [];
 
   function submit() {
     if (!ready || vmPort === null || loopbackPort === null) return;

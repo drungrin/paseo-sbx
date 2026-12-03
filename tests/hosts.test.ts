@@ -917,13 +917,16 @@ describe("dashboard", () => {
     images: [{ size: 1606370269 }],
   });
   let calls: string[][];
+  let timeouts: Array<number | undefined>;
   let outputs: Record<string, SbxResult>;
-  const run: SbxRunner = async (args) => {
+  const run: SbxRunner = async (args, options) => {
     calls.push(args);
+    timeouts.push(options?.timeoutMs);
     return outputs[args[0]] ?? ok("[]");
   };
   beforeEach(() => {
     calls = [];
+    timeouts = [];
     outputs = { ls: ok(listed()), inspect: ok(inspected), df: ok(df), port: ok("[]") };
   });
 
@@ -944,6 +947,8 @@ describe("dashboard", () => {
     });
     // Only listing commands: none of them starts a stopped VM.
     expect(calls.map((args) => args[0]).sort()).toEqual(["df", "inspect", "ls"]);
+    // Each gives up before the daemon drops the RPC (30 s), so a slow one only empties its part.
+    expect(timeouts).toEqual([20_000, 20_000, 20_000]);
   });
 
   it("keeps the rest when one sbx call fails, and tells a sandbox sbx no longer has", async () => {
@@ -2207,6 +2212,37 @@ exec "${realGit}" "$@"
     deps.daemons.stopAll();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(daemons.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses to publish on another host's connection port, through the RPC", async () => {
+    const publishes: string[][] = [];
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "port") {
+        publishes.push(args);
+        return ok("[]");
+      }
+      return base(args, options);
+    };
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", port: 41001 }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", port: 41002, state: "stopped" }));
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+      async () => ({}),
+    );
+    const publish = handlers.get("hosts.port-publish")!;
+    const refused = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 41002 }, {})) as { status: string; error: string };
+    expect(refused).toMatchObject({ status: "failed", error: expect.stringMatching(/another sandbox host/) });
+    expect(publishes).toEqual([]);
+    const done = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 3100 }, {})) as { status: string };
+    expect(done.status).toBe("done");
+    expect(publishes).toEqual([["port", "publish", "paseo-host-a-0000000a", "127.0.0.1:3100:3000", "--json"]]);
   });
 
   it("registers its RPCs", () => {
