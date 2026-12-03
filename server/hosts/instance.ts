@@ -99,15 +99,18 @@ async function runningSandboxes(run: SbxRunner): Promise<string[]> {
 export const INSTANCE_ENVIRONMENT = "secrets=file;state=link";
 
 /**
- * Brings the instance's settings to `INSTANCE_SETTINGS`, at plugin start, before any B is launched
- * and before creations and Starts may run (they wait for it). sandboxd reads its settings when it
- * starts while `settings get` reads the stored value, so a change takes a restart: the instance's
- * running VMs are stopped first (they keep their disks; plugin start launches the B of active hosts
- * again only if this succeeds), then the settings are written and sandboxd restarts. `pendingFile` exists from the first write
- * until the restart succeeds: if anything fails or the process dies in between, the next plugin
- * start sees it and restarts again even though the stored values already match. `stampFile`, when
- * given, holds the `INSTANCE_ENVIRONMENT` the running sandboxd was started with; written after the
- * restart. Returns whether it restarted sandboxd.
+ * Brings the instance's settings to `INSTANCE_SETTINGS` and its sandboxd to `INSTANCE_ENVIRONMENT`.
+ * Run whenever the instance is secured (plugin start, the end of a Docker sign-in, and the retry of
+ * a creation or Start after a failure), before any B is launched. sandboxd reads its settings when
+ * it starts while `settings get` reads the stored value, so a change takes a restart: the instance's
+ * running VMs are stopped first (they keep their disks; their B is launched again once the instance
+ * is secured), then the settings are written and sandboxd restarts. Listing the running VMs takes
+ * the instance's Docker sign-in, so a restart that is due throws `DockerSignInNeeded` without one,
+ * before anything is stopped. `pendingFile` exists from the first write until the restart succeeds:
+ * if anything fails or the process dies in between, the next run sees it and restarts again even
+ * though the stored values already match. `stampFile`, when given, holds the
+ * `INSTANCE_ENVIRONMENT` the running sandboxd was started with; written after the restart. Returns
+ * whether it restarted sandboxd.
  */
 export async function applyInstanceSettings(run: SbxRunner, pendingFile: string, stampFile?: string): Promise<boolean> {
   const differing: string[] = [];

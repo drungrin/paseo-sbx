@@ -19,10 +19,20 @@ const URL_LINE = /Open this URL to sign in:\s*(https:\/\/\S+)/;
 
 export type LoginSpawner = () => ChildProcess;
 
+/** Names that would let sbx open a browser on this host instead of printing the page and code. */
+const BROWSER_NAMES = ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"];
+
+/** `hostSbxEnv` without a display or browser, and sbx told not to open one. */
+export function loginEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = hostSbxEnv(paths, base);
+  for (const name of BROWSER_NAMES) delete env[name];
+  return { ...env, SBX_NO_BROWSER_OPEN: "1" };
+}
+
 export function sbxLoginSpawner(paths: HostPaths, command = "sbx"): LoginSpawner {
   return () => {
     ensureSbxStateLink(paths);
-    return spawn(command, ["login"], { env: hostSbxEnv(paths), stdio: ["ignore", "pipe", "pipe"] });
+    return spawn(command, ["login"], { env: loginEnv(paths), stdio: ["ignore", "pipe", "pipe"] });
   };
 }
 
@@ -32,6 +42,7 @@ interface Flow {
   timer: NodeJS.Timeout | null;
   /** Settles `startDockerSignIn`'s promise, once. */
   show: () => void;
+  ended: (state: DockerSignInView["state"]) => void;
 }
 
 let current: Flow | null = null;
@@ -44,9 +55,12 @@ export function dockerSignInView(): DockerSignInView | null {
 
 /**
  * Starts `sbx login`, or returns the one still waiting. Resolves once sbx has shown its page and
- * code (or ended without them). `onSignedIn` runs when sbx reports success.
+ * code (or ended without them). `onEnded` runs once, with how it ended.
  */
-export function startDockerSignIn(spawnLogin: LoginSpawner, onSignedIn: () => void): Promise<DockerSignInView> {
+export function startDockerSignIn(
+  spawnLogin: LoginSpawner,
+  onEnded: (state: DockerSignInView["state"]) => void,
+): Promise<DockerSignInView> {
   if (current?.view.state === "waiting") return Promise.resolve({ ...current.view });
   sequence += 1;
   const flow: Flow = {
@@ -54,6 +68,7 @@ export function startDockerSignIn(spawnLogin: LoginSpawner, onSignedIn: () => vo
     child: null,
     timer: null,
     show: () => undefined,
+    ended: onEnded,
   };
   current = flow;
   return new Promise((resolve) => {
@@ -72,7 +87,7 @@ export function startDockerSignIn(spawnLogin: LoginSpawner, onSignedIn: () => vo
       flow.timer = null;
       flow.child = null;
       show();
-      if (state === "done") onSignedIn();
+      onEnded(state);
     };
     let child: ChildProcess;
     try {
@@ -118,6 +133,7 @@ export function cancelDockerSignIn(): boolean {
   flow.child = null;
   child?.kill();
   flow.show();
+  flow.ended("cancelled");
   return true;
 }
 

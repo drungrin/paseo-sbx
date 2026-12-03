@@ -19,7 +19,8 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
   // What was copied, for which sign-in: a new code never shows as copied already.
   const [copiedFor, setCopied] = useState<{ id: string; what: "link" | "code" } | null>(null);
   const flow = status.data?.signIn ?? null;
-  const waiting = flow?.state === "waiting";
+  // The server waits from the click on; the status may not have said so yet.
+  const waiting = flow?.state === "waiting" || start.isPending;
   const copied = copiedFor && copiedFor.id === flow?.id ? copiedFor.what : null;
   if (!waiting && status.data?.signedIn !== false) {
     return status.data?.problem ? (
@@ -42,7 +43,7 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
         Sandbox VMs run in an sbx instance of their own, apart from your sbx and your keyring, so your global sbx secrets
         never reach them. It needs its own Docker sign-in, once; the token stays in that instance's files.
       </Text>
-      {waiting && flow.url && flow.code ? (
+      {waiting && flow?.url && flow.code ? (
         <>
           <Step number={1} title="Open Docker's sign-in page, here or on another device" theme={theme}>
             <Text selectable numberOfLines={2} style={mono(theme, 12, true)}>

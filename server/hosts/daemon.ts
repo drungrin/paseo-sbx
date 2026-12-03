@@ -186,6 +186,7 @@ export class HostDaemons {
       }, delay);
     };
     child.on("error", (error) => end(`could not run (${error.message})`));
-    child.on("exit", (code) => end(`exited (code ${code ?? "signal"})`));
+    // `close`, not `exit`: the last of B's stderr (why it ended) may still be on its way.
+    child.on("close", (code) => end(`exited (code ${code ?? "signal"})`));
   }
 }

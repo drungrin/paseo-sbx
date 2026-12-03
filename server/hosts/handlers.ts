@@ -14,6 +14,7 @@ import {
   removeHostRpc,
   startHostRpc,
   stopHostRpc,
+  type DockerSignInView,
 } from "../../shared/hosts";
 import { runOperation } from "../operations";
 import { gatewayRuleOf } from "./gateway";
@@ -51,10 +52,16 @@ export function registerHostHandlers(
       return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn };
     }
   });
-  // Signed in, the instance is secured again and the hosts it held back start.
+  // Signed in, the instance is secured again and the hosts it held back start. A sign-in confirmed
+  // on Docker's page and then cancelled here may have gone through too: sbx tells.
+  const afterSignIn = async (state: DockerSignInView["state"]) => {
+    if (state === "done" || (await dockerSignedIn(deps.run))) await bringUpHosts(deps, true);
+  };
   server.handle(dockerSignInRpc, async () =>
-    startDockerSignIn(spawnLogin, () => {
-      void bringUpHosts(deps).catch((error) => console.warn(`[paseo-sbx] after the Docker sign-in: ${error instanceof Error ? error.message : error}`));
+    startDockerSignIn(spawnLogin, (state) => {
+      void afterSignIn(state).catch((error) =>
+        console.warn(`[paseo-sbx] after the Docker sign-in: ${error instanceof Error ? error.message : error}`),
+      );
     }),
   );
   server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
@@ -178,22 +185,28 @@ let securing: Promise<boolean> | null = null;
 
 /**
  * Applies the instance's settings and checks its Docker sign-in; whether it restarted sandboxd. One
- * at a time: a call while one runs (the end of a sign-in during a Start's retry) shares it, so no
- * two of them stop the VMs and restart sandboxd together.
+ * at a time: a call while one runs (a Start's retry during plugin start) shares it, so no two of
+ * them stop the VMs and restart sandboxd together. A `fresh` call (the end of a sign-in) waits for
+ * the one under way and then runs again: the one under way may have checked before the sign-in.
  */
-function secureInstance(deps: HostDeps): Promise<boolean> {
-  securing ??= (async () => {
-    const restarted = await applyInstanceSettings(
-      deps.run,
-      join(deps.paths.root, "instance-restart-pending"),
-      join(deps.paths.root, "instance-environment"),
-    );
-    await requireDockerSignIn(deps.run);
-    return restarted;
-  })().finally(() => {
-    securing = null;
-  });
-  return securing;
+function secureInstance(deps: HostDeps, fresh = false): Promise<boolean> {
+  if (securing && !fresh) return securing;
+  const before = securing?.catch(() => undefined) ?? Promise.resolve();
+  const mine: Promise<boolean> = before
+    .then(async () => {
+      const restarted = await applyInstanceSettings(
+        deps.run,
+        join(deps.paths.root, "instance-restart-pending"),
+        join(deps.paths.root, "instance-environment"),
+      );
+      await requireDockerSignIn(deps.run);
+      return restarted;
+    })
+    .finally(() => {
+      if (securing === mine) securing = null;
+    });
+  securing = mine;
+  return mine;
 }
 
 /**
@@ -203,11 +216,10 @@ function secureInstance(deps: HostDeps): Promise<boolean> {
  * switch reaches every B as it starts again); and B daemons of active sandbox hosts start. Runs at
  * plugin start and again once the instance is signed in. A failure stays with its host.
  */
-export async function bringUpHosts(deps: HostDeps): Promise<void> {
+export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise<void> {
   // The instance first: no B may run on a sandboxd that forwards the user's SSH agent.
-  const secure = () => secureInstance(deps);
-  const secured = secure();
-  setInstanceReady(secured, secure);
+  const secured = secureInstance(deps, afterSignIn);
+  setInstanceReady(secured, () => secureInstance(deps));
   try {
     if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
   } catch (error) {
