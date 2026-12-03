@@ -34,7 +34,7 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
   return (
     <Section
       theme={theme}
-      tone={flow?.state === "failed" ? "danger" : "accent"}
+      tone={!waiting && flow?.state === "failed" ? "danger" : "accent"}
       overline="Docker"
       title="Sign the sandbox instance in to Docker"
       aside={waiting ? <StatusChip theme={theme} label="Waiting for you" tone="accent" moving /> : undefined}
@@ -43,7 +43,7 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
         Sandbox VMs run in an sbx instance of their own, apart from your sbx and your keyring, so your global sbx secrets
         never reach them. It needs its own Docker sign-in, once; the token stays in that instance's files.
       </Text>
-      {waiting && flow?.url && flow.code ? (
+      {flow?.state === "waiting" && flow.url && flow.code ? (
         <>
           <Step number={1} title="Open Docker's sign-in page, here or on another device" theme={theme}>
             <Text selectable numberOfLines={2} style={mono(theme, 12, true)}>

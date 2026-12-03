@@ -100,6 +100,8 @@ export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
       // supervisor logs before trying again.
       const why = `the sandbox instance's state link: ${error instanceof Error ? error.message : error}\n`;
       return spawn(process.execPath, ["-e", "process.stderr.write(process.argv[1]); process.exit(1)", why], {
+        // Inside Paseo's desktop app, its binary runs as node only when told to.
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
         stdio: ["ignore", "ignore", "pipe"],
       });
     }
@@ -168,8 +170,8 @@ export class HostDaemons {
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2000);
     });
-    // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'exit'; a process that ran
-    // emits 'exit' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be
+    // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'close'; a process that ran
+    // emits 'close' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be
     // thrown and take the plugin's process down.
     let ended = false;
     const end = (reason: string) => {

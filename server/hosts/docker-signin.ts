@@ -121,8 +121,11 @@ export function startDockerSignIn(
   });
 }
 
-/** Stops the sign-in under way, if any. */
-export function cancelDockerSignIn(): boolean {
+/**
+ * Stops the sign-in under way, if any. The plugin's unload passes `notify` false: its hosts are
+ * being stopped, and nothing may bring them up again.
+ */
+export function cancelDockerSignIn(notify = true): boolean {
   const flow = current;
   if (!flow || flow.view.state !== "waiting") return false;
   // Cancelled first: the exit that the kill brings is then not taken for a failure.
@@ -133,7 +136,7 @@ export function cancelDockerSignIn(): boolean {
   flow.child = null;
   child?.kill();
   flow.show();
-  flow.ended("cancelled");
+  if (notify) flow.ended("cancelled");
   return true;
 }
 

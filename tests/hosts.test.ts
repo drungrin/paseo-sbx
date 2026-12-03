@@ -9,7 +9,7 @@ import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword,
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
-import { cancelDockerSignIn, dockerSignInView, loginEnv, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
+import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
 import {
   applyInstanceSettings,
   DockerSignInNeeded,
@@ -1663,7 +1663,7 @@ exec "${realGit}" "$@"
     expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: null, problem: expect.stringMatching(/connection refused/) });
   });
 
-  it("secures the instance once when a sign-in ends during a Start's retry", async () => {
+  it("shares one securing between two bring-ups at once (one stop, one sandboxd restart)", async () => {
     let releaseStop!: () => void;
     const stopping = new Promise<void>((resolve) => (releaseStop = resolve));
     const base = deps.run;
@@ -1730,6 +1730,26 @@ exec "${realGit}" "$@"
     signedIn = true;
     expect(await handlers.get("hosts.docker-sign-in-cancel")!({}, {})).toEqual({ cancelled: true });
     await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
+  });
+
+  it("brings nothing up when the plugin unloads during a sign-in", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    const login = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => login as never,
+    );
+    void handlers.get("hosts.docker-sign-in")!({}, {});
+    // What the plugin's unload does.
+    expect(cancelDockerSignIn(false)).toBe(true);
+    deps.daemons.stopAll();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(daemons.start).not.toHaveBeenCalled();
   });
 
   it("registers its RPCs", () => {
@@ -1803,6 +1823,33 @@ describe("Docker sign-in", () => {
     expect(env.BROWSER).toBeUndefined();
     expect(env.SBX_NO_BROWSER_OPEN).toBe("1");
     expect(env.XDG_STATE_HOME).toBe(paths.sbxStateLink);
+  });
+
+  it("runs sbx login itself without a display, through the state link", async () => {
+    const script = join(root, "fake-sbx");
+    const out = join(root, "login-env");
+    writeFileSync(
+      script,
+      `#!/bin/sh\necho "args=$*|display=\${DISPLAY-unset}|nobrowser=$SBX_NO_BROWSER_OPEN|state=$XDG_STATE_HOME" > "${out}"\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("DISPLAY", ":0");
+    try {
+      const child = sbxLoginSpawner(paths, script)();
+      await new Promise((resolve) => child.on("close", resolve));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(readFileSync(out, "utf8").trim()).toBe(`args=login|display=unset|nobrowser=1|state=${paths.sbxStateLink}`);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+
+    // A refused link ends the sign-in at once, with why.
+    rmSync(paths.sbxStateLink);
+    writeFileSync(paths.sbxStateLink, "");
+    expect(await startDockerSignIn(sbxLoginSpawner(paths, script), vi.fn())).toMatchObject({
+      state: "failed",
+      error: expect.stringMatching(/is not the sandbox instance's state link/),
+    });
   });
 
   it("reports sbx's error, a Cancel, and a code nobody confirms", async () => {

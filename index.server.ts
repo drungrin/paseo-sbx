@@ -141,7 +141,7 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     releaseHolds();
     cancelAllSignIns();
-    cancelDockerSignIn();
+    cancelDockerSignIn(false);
     hostObserver.stop();
     hostDeps.daemons.stopAll();
   };
