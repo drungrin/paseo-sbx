@@ -20,8 +20,11 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
   const loaded = new Set(mcp.data?.loaded ?? []);
   const applyError = mcp.data?.applyError ?? null;
   const registered = new Set((mcp.data?.servers ?? []).map((server) => server.name));
-  const turn = (name: string, wanted: boolean) =>
+  const turn = (name: string, wanted: boolean) => {
+    // A refused Remove's reason is about the choice being changed now.
+    remove.reset();
     repository.save.mutate(wanted ? [...on, name] : on.filter((entry) => entry !== name));
+  };
 
   function state(name: string): string {
     if (on.includes(name)) return loaded.has(name) ? "On" : applyError ? `On · not applied: ${applyError}` : "On · loading…";
