@@ -247,3 +247,49 @@ export const removeHostMcpRpc = defineRpc({
   input: z.object({ name: z.string() }),
   output: z.object({ removed: z.boolean() }),
 });
+
+/** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */
+export const SECRET_SERVICES = [
+  "anthropic",
+  "copilot",
+  "cursor",
+  "devin",
+  "droid",
+  "github",
+  "google",
+  "groq",
+  "mistral",
+  "nebius",
+  "openai",
+  "openrouter",
+  "xai",
+] as const;
+
+const secretServiceSchema = z.enum(SECRET_SERVICES);
+
+/**
+ * The service secrets that apply to a sandbox host: the ones scoped to it, and the global ones of
+ * the sandbox-host instance's secret store. Names only: sbx never shows a value.
+ */
+export const hostSecretsRpc = defineRpc({
+  name: "hosts.secrets",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    sandbox: z.array(z.string()),
+    global: z.array(z.string()),
+  }),
+});
+
+/** Stores a service secret for one sandbox host only; the value goes to sbx through stdin. */
+export const setHostSecretRpc = defineRpc({
+  name: "hosts.secret-set",
+  input: z.object({ name: z.string(), service: secretServiceSchema, value: z.string().min(1) }),
+  output: z.object({ stored: z.boolean() }),
+});
+
+/** Removes a service secret scoped to one sandbox host. */
+export const removeHostSecretRpc = defineRpc({
+  name: "hosts.secret-remove",
+  input: z.object({ name: z.string(), service: secretServiceSchema }),
+  output: z.object({ removed: z.boolean() }),
+});

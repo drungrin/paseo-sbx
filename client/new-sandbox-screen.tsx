@@ -9,6 +9,7 @@ import { Actions, Button, Choice, ConfirmButton, Field, ListRow, Note, Section, 
 import { DockerSignInSection } from "./docker-signin";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
+import { HostSecretsSection } from "./host-secrets";
 import { useCancelHost, useCreateHost, useDockerStatus, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
@@ -50,8 +51,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
   // The sandbox host whose Network or MCP section is open.
-  const [panel, setPanel] = useState<{ name: string; kind: "network" | "mcp" } | null>(null);
-  const togglePanel = (name: string, kind: "network" | "mcp") =>
+  const [panel, setPanel] = useState<{ name: string; kind: "network" | "mcp" | "secrets" } | null>(null);
+  const togglePanel = (name: string, kind: "network" | "mcp" | "secrets") =>
     setPanel(panel?.name === name && panel.kind === kind ? null : { name, kind });
   const create = useCreateHost();
   const records = useHostRecords(create.isPending);
@@ -327,6 +328,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                     onPress={() => togglePanel(record.name, "mcp")}
                     theme={theme}
                   />
+                  <Button
+                    label="Secrets"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "secrets")}
+                    theme={theme}
+                  />
                   <ConfirmButton
                     label="Remove"
                     confirmLabel="Remove the VM and its work"
@@ -353,6 +361,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       ) : null}
       {panelRecord && panel?.kind === "mcp" ? (
         <HostMcpSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
+      ) : null}
+      {panelRecord && panel?.kind === "secrets" ? (
+        <HostSecretsSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
       ) : null}
 
       {archived.length > 0 ? (
@@ -385,6 +396,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                     small
                     kind={panel?.name === record.name && panel.kind === "mcp" ? "primary" : "secondary"}
                     onPress={() => togglePanel(record.name, "mcp")}
+                    theme={theme}
+                  />
+                  <Button
+                    label="Secrets"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "secrets")}
                     theme={theme}
                   />
                   <ConfirmButton

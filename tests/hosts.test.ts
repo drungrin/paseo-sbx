@@ -10,6 +10,7 @@ import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gate
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
+import { listHostSecrets, removeHostSecret, setHostSecret } from "../server/hosts/secrets";
 import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, staticMcp } from "../server/hosts/mcp";
 import {
   applyInstanceSettings,
@@ -724,6 +725,47 @@ describe("MCP", () => {
     expect(instanceEnv(paths)).toBe(
       `XDG_STATE_HOME=${paths.sbxState} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache}`,
     );
+  });
+});
+
+describe("secrets", () => {
+  let calls: string[][];
+  let result: SbxResult;
+  const run: SbxRunner = async (args, options) => {
+    calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+    return result;
+  };
+  beforeEach(() => {
+    calls = [];
+    result = ok();
+  });
+
+  it("lists the service secrets that apply to a sandbox, by scope, without MCP keys or other sandboxes'", async () => {
+    result = ok(JSON.stringify({
+      secrets: [
+        { scope: "global", type: "service", name: "github" },
+        { scope: "global", type: "service", name: "mcp:exa:api-key" },
+        { scope: "s", type: "service", name: "openai" },
+        { scope: "t", type: "service", name: "anthropic" },
+      ],
+      custom_secrets: [{ scope: "s", env: "ANTHROPIC_AUTH_TOKEN" }],
+    }));
+    expect(await listHostSecrets(run, "s")).toEqual({ sandbox: ["openai"], global: ["github"] });
+    result = ok("{}");
+    await expect(listHostSecrets(run, "s")).rejects.toThrow(/no secrets list/);
+  });
+
+  it("stores a secret for one sandbox through stdin, and refuses a multi-line one", async () => {
+    await setHostSecret(run, "s", "github", "  tok-value  ");
+    expect(calls).toEqual([["secret", "set", "--sandbox", "s", "-f", "github", "<stdin:9>"]]);
+    await expect(setHostSecret(run, "s", "github", "a\nb")).rejects.toThrow(/one line/);
+    result = { code: 1, stdout: "", stderr: "error: unknown service" };
+    await expect(setHostSecret(run, "s", "github", "v")).rejects.toThrow(/unknown service/);
+  });
+
+  it("removes a sandbox's own secret only", async () => {
+    await removeHostSecret(run, "s", "openai");
+    expect(calls).toEqual([["secret", "rm", "openai", "--sandbox", "s", "-f"]]);
   });
 });
 
@@ -1935,6 +1977,9 @@ exec "${realGit}" "$@"
       "hosts.mcp",
       "hosts.mcp-add",
       "hosts.mcp-remove",
+      "hosts.secrets",
+      "hosts.secret-set",
+      "hosts.secret-remove",
       "hosts.remove",
     ]);
   });

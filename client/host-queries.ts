@@ -11,9 +11,12 @@ import {
   hostBranchesRpc,
   hostMcpRpc,
   hostNetworkRpc,
+  hostSecretsRpc,
   listHostsRpc,
   removeHostMcpRpc,
   removeHostRpc,
+  removeHostSecretRpc,
+  setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
 } from "../shared/hosts";
@@ -220,4 +223,28 @@ export function useRepositoryMcp(source: string | null) {
     onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
   });
   return { ready: settings.status === "ready", servers, save };
+}
+
+/** The service secrets that apply to a sandbox host, while its Secrets section is open. */
+export function useHostSecrets(name: string | null) {
+  const get = useRpc(hostSecretsRpc);
+  return useQuery({ queryKey: ["host-secrets", name], queryFn: () => get({ name: name! }), enabled: name !== null });
+}
+
+export function useSetHostSecret() {
+  const set = useRpc(setHostSecretRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof set>[0]) => set(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
+}
+
+export function useRemoveHostSecret() {
+  const remove = useRpc(removeHostSecretRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof remove>[0]) => remove(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
 }

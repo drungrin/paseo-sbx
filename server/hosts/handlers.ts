@@ -11,10 +11,13 @@ import {
   dockerStatusRpc,
   hostBranchesRpc,
   hostMcpRpc,
+  hostSecretsRpc,
   listHostsRpc,
   reconcileHostsRpc,
   removeHostMcpRpc,
   removeHostRpc,
+  removeHostSecretRpc,
+  setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
   type DockerSignInView,
@@ -26,6 +29,7 @@ import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } fr
 import type { HostObserver } from "./observer";
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
+import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
@@ -139,6 +143,20 @@ export function registerHostHandlers(
   server.handle(addHostMcpRpc, async (input) => addHostMcp(deps.run, input));
   server.handle(removeHostMcpRpc, async ({ name }) => {
     await removeHostMcp(deps, name, await mcpChoices());
+    return { removed: true };
+  });
+  server.handle(hostSecretsRpc, async ({ name }) => {
+    existingRecord(deps, name);
+    return listHostSecrets(deps.run, name);
+  });
+  server.handle(setHostSecretRpc, async ({ name, service, value }) => {
+    existingRecord(deps, name);
+    await setHostSecret(deps.run, name, service, value);
+    return { stored: true };
+  });
+  server.handle(removeHostSecretRpc, async ({ name, service }) => {
+    existingRecord(deps, name);
+    await removeHostSecret(deps.run, name, service);
     return { removed: true };
   });
   server.handle(removeHostRpc, async ({ name }, { paseo }) => {
