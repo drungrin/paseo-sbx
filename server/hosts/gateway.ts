@@ -64,6 +64,19 @@ export function readGateway(env: NodeJS.ProcessEnv = process.env, home = homedir
   };
 }
 
+/**
+ * The gateway's network rule of a host recorded before `gatewayRule` was: guessed from the base URL,
+ * where a loopback gateway is `host.docker.internal` (`localhost` in sbx's policy).
+ */
+export function gatewayRuleOf(record: { gatewayRule?: string | null; gatewayBaseUrl: string | null }): string | null {
+  if (record.gatewayRule) return record.gatewayRule;
+  const baseUrl = record.gatewayBaseUrl;
+  if (!baseUrl) return null;
+  const url = new URL(baseUrl);
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return `${url.hostname === "host.docker.internal" ? "localhost" : url.hostname}:${port}`;
+}
+
 const PLACEHOLDER = /sbx-cs-[A-Za-z0-9]+/;
 
 /**

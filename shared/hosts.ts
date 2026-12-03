@@ -28,6 +28,8 @@ export const hostRecordSchema = z.object({
   gatewayPlaceholder: z.string().nullable(),
   /** `ANTHROPIC_BASE_URL` given to B's agents. */
   gatewayBaseUrl: z.string().nullable(),
+  /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
+  gatewayRule: z.string().nullable().default(null),
   /**
    * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
    * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
@@ -122,6 +124,32 @@ export const hostBranchesRpc = defineRpc({
     /** Tracked files with uncommitted changes: they stay out of the sandbox. */
     uncommitted: z.number(),
   }),
+});
+
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "repository"]) });
+
+/**
+ * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to
+ * reach and was refused. The repository's rules themselves live in the plugin settings
+ * (`hostNetwork`, keyed by `source`); changing them there reaches its sandboxes.
+ */
+export const hostNetworkRpc = defineRpc({
+  name: "hosts.network",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    source: z.string(),
+    rules: z.array(ruleSchema),
+    blocked: z.array(z.object({ host: z.string(), count: z.number(), lastSeen: z.string().nullable(), reason: z.string() })),
+    /** Why the repository's rules could not be applied to this host last time, until they are. */
+    applyError: z.string().nullable(),
+  }),
+});
+
+/** Whether a sandbox host may reach a destination now, as sbx's policy decides. */
+export const checkHostAccessRpc = defineRpc({
+  name: "hosts.check-access",
+  input: z.object({ name: z.string(), target: z.string().min(1) }),
+  output: z.object({ target: z.string(), allowed: z.boolean(), reason: z.string() }),
 });
 
 export const removeHostRpc = defineRpc({

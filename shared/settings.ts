@@ -3,6 +3,13 @@ import { z } from "zod";
 import { AGENT_IDS } from "./agents";
 import { CLI_IDS, CLI_SCOPES } from "./cli-tools";
 
+/**
+ * A network rule or destination as sbx takes it: one host pattern, `host:port` or URL, with no
+ * spaces or commas (a comma would split it into several rules), and not starting with `-` (sbx
+ * would read it as an option).
+ */
+export const NETWORK_RULE = /^[^\s,-][^\s,]*$/;
+
 export const ISOLATION_MODES = ["workspace", "directory"] as const;
 export type IsolationMode = (typeof ISOLATION_MODES)[number];
 
@@ -159,6 +166,12 @@ export const sandboxSettingsSchema = z.object({
    * count); then it stops and Start brings it back. 0 keeps it running.
    */
   hostKeepAliveMinutes: z.number().int().min(0).default(30),
+  /**
+   * Sandbox hosts: network destinations each repository's sandboxes may reach, keyed by the
+   * repository or worktree path they were created from, beyond the kit's own rules and the Claude
+   * gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
+   */
+  hostNetwork: z.record(z.string(), z.array(z.string().regex(NETWORK_RULE))).default({}),
   memoryAlert: memoryAlertSchema.default({ psiPercent: 10, availablePercent: 15 }),
   diskAlert: diskAlertSchema.default({ availablePercent: 10 }),
 });
