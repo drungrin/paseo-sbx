@@ -19,7 +19,7 @@ function prune(): void {
 /**
  * Runs a sandbox operation in the plugin process and waits up to `waitMs` for it. The daemon
  * fails a plugin RPC after 30 s while its handler keeps running, and a sandbox host's creation
- * (image pull, clone) or a Migrate can take longer: a slower operation returns as
+ * (image pull, clone) can take longer: a slower operation returns as
  * running and the client polls `operation.get`. One operation per target at a time.
  */
 export async function runOperation(
@@ -56,10 +56,4 @@ export async function runOperation(
 export function getOperation(id: string): OperationView | null {
   prune();
   return operations.get(id)?.view ?? null;
-}
-
-/** Operations on these targets that are running or finished within the last ten minutes. */
-export function operationsFor(targets: readonly string[]): OperationView[] {
-  prune();
-  return [...operations.values()].map((operation) => operation.view).filter((view) => targets.includes(view.target));
 }

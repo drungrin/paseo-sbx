@@ -34,7 +34,6 @@ A second sidebar item, for every sandbox host of this daemon.
   - **Network**: the destinations the VM may reach, by where each comes from (the agent kit, the Claude gateway, the repository), **Allow a destination**, **Test access**, and what the VM tried to reach and was blocked, with **Allow**.
   - **MCP**: the MCP servers registered for sandbox hosts, each on or off for the repository, whether it is loaded, and **Register a server**.
   - **Secrets**: the secrets that apply to the host (its own and the instance's global ones, by name), and a form to store one for this sandbox only.
-- **Sandboxes of the old model**: after an upgrade from a version before sandbox hosts, each old sandbox with **Migrate** and **Remove** (see [Upgrading from the old model](#upgrading-from-the-old-model)).
 
 ### Settings
 
@@ -68,7 +67,7 @@ Then:
 | Piece | Where | Role |
 | --- | --- | --- |
 | Plugin server | Your Paseo daemon (host A) | Creates, starts, stops and removes sandbox hosts; keeps one B daemon per running sandbox host under supervision; applies each repository's network rules and MCP servers; RPCs for the screens |
-| Plugin client | The app | **New sandbox workspace**, **Sandbox hosts** and the settings screen; the sidebar item also hands the plugin this daemon's API (`hosts.reconcile`), which the idle observer and the old model's retirement need |
+| Plugin client | The app | **New sandbox workspace**, **Sandbox hosts** and the settings screen; the sidebar item also hands the plugin this daemon's API (`hosts.reconcile`), which the idle observer needs |
 | Sandbox-host sbx instance | This host, `~/.local/state/paseo-sbx/hosts/sbx/` | The plugin's own sbx: its sandboxes, images, settings, network policy, secrets and Docker sign-in, apart from your own `sbx` |
 | B, the sandbox's Paseo daemon | Inside each VM | Runs from the read-only copy of your daemon's Paseo install, as the VM's user, listening on port 6767 of the VM, published on `127.0.0.1:<port>` of this host |
 
@@ -138,13 +137,18 @@ There are no other mounts: your home, your Claude config and your other projects
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts ran each agent through providers of their own (**Claude (sandbox)** and **Codex (sandbox)**) on your daemon, in sandboxes of another sbx instance. That model is gone; nothing of it runs any more.
+Versions before sandbox hosts (0.3.x) ran each agent through providers of their own (**Claude (sandbox)** and **Codex (sandbox)**) on your daemon, in sandboxes of another sbx instance. That model is gone, and the upgrade neither carries nor cleans up anything of it: old sandboxes, their conversations and their agents are not migrated.
 
-- **On the first request after the upgrade** (when the sidebar loads), the plugin archives the agents of the old providers on this daemon, turns those providers off, removes the **Sandbox terminal** profile and stops the old VMs. The **Sandboxes of the old model** section says how many agents were archived. A step that fails is tried again on the next request.
-- **Settings** move to version 4, which keeps the Kubernetes and additional-CLI settings (for when sandbox hosts get them) and the sandbox hosts' own. The old model's other settings go: routing, resources, mounts, forwarded variables, templates, MCP choices, alerts, GSD Path and **Keep idle agents' VMs running** (hours), which is not converted: the sandbox hosts' keep-alive starts at 30 minutes.
-- **Migrate**, for each old sandbox under **Sandboxes of the old model**: creates a sandbox host for its workspace, from the branch checked out there, then copies each of its Claude conversations into the VM with its folder moved to the clone, imports it into B and checks that it opens. A conversation that fails is listed with why; **Retry failed** tries those again into the same host, and never imports one twice. The old sandbox is left as it is.
-- **Remove** deletes an old sandbox: its VM, its Claude config folder (its conversations) and its record. Removing the last one also removes the old instance (`~/.local/state/paseo-sbx/sbx`), its remaining VMs and the old model's other folders. `cli-auth/` (the additional CLIs' shared sign-ins) stays.
-- **Not carried over**: Codex threads import only into a host that has Codex, and sandbox hosts are created from sbx's Claude kit, so they are listed as failed for now. GSD Path's `daemon.json` may still list the old sandboxes' session folders, which the plugin no longer edits.
+**Before upgrading**, if you still use the old model: fetch what you want to keep from each old sandbox, archive its agents, and remove its sandbox from the old **Docker Sandboxes** screen.
+
+**What an upgrade leaves behind** if you did not, and how to clean it by hand (with `XDG_STATE_HOME` set, read it instead of `~/.local/state`):
+
+- **The old providers and the Sandbox terminal** in Paseo's `config.json` (`~/.paseo/config.json`, or under `PASEO_HOME`): the `claude-sbx` and `codex-sbx` entries under `providers`, and the profile with id `paseo-sbx-terminal` under `terminalProfiles`. They stay enabled, and the plugin no longer maintains the launchers they call (in `bin/`, below). Archive the agents of those providers (in the app, or `paseo archive <id>`), then delete the entries and run `paseo reload`, before you delete the folders. If you ran a version of `main` that retired the old model, they are already off and the profile is gone: delete what is left.
+- **The old VMs**, in the old instance: list them with `XDG_STATE_HOME=~/.local/state/paseo-sbx/sbx sbx ls` (named `paseo-<workspace>-<8 hex>`), and remove each one with `XDG_STATE_HOME=~/.local/state/paseo-sbx/sbx sbx rm <name>`, which also removes its sandbox secrets and network rules. Then stop that instance's sandboxd with `XDG_STATE_HOME=~/.local/state/paseo-sbx/sbx sbx daemon stop`.
+- **The old model's folders** in `~/.local/state/paseo-sbx`: everything there except `hosts/`, which is the sandbox hosts' own, and `cli-auth/`, the additional CLIs' shared sign-ins, which their kept settings will need when sandbox hosts get them (delete it too if you do not want them: you would sign in again). The rest: `sbx/` is the old instance, `claude/` the old sandboxes' Claude config folders with their conversations, `homes/` the agents' shared homes, and `sandboxes/`, `catalog/`, `bin/`, `agents/`, `workspaces/`, `locks/`, `run/` and a few JSON files. Delete them once the old VMs are removed and that sandboxd is stopped.
+- **GSD Path**: if you used it, its `daemon.json` (`~/.gsd-path/daemon.json`) may still list old sandboxes' session folders under `session_dirs`; `~/.local/state/paseo-sbx/gsd-session-dirs.json` lists the ones the old plugin added. Remove those entries.
+
+**Settings** move to version 4, which keeps the Kubernetes and additional-CLI settings (for when sandbox hosts get them) and the sandbox hosts' own. The old model's other settings go: routing, resources, mounts, forwarded variables, templates, MCP choices, alerts, GSD Path and **Keep idle agents' VMs running** (hours), which is not converted: the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Troubleshooting
 
@@ -164,7 +168,6 @@ Versions before sandbox hosts ran each agent through providers of their own (**C
 - Kubernetes contexts and additional agent CLIs are not available in sandbox hosts yet; their settings are kept for when they are.
 - Network rules are keyed by the path a host was created from: two worktrees of one repository have separate lists.
 - A port you published on a host that then stopped is not reserved: another host can take it, and the first host then comes back without it.
-- A plugin restart in the middle of a Migrate leaves the new host unrecorded for that old sandbox; Migrate again creates a second host, and the first one stays listed under **Sandbox hosts** for **Remove**.
 - Removed and stopped sandbox hosts stay in the app as offline hosts with a History banner until you remove them there, and a host keeps the label it had when the app first saw it ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Each running sandbox host is a VM with its own memory, and its disks are files on this host that grow as it writes: **Remove** gives the space back. **Details** shows what each takes.
 - Linux only.

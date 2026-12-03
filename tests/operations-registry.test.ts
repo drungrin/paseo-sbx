@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getOperation, operationsFor, runOperation } from "../server/operations";
+import { getOperation, runOperation } from "../server/operations";
 
 describe("operations", () => {
   it("returns a fast operation's result directly", async () => {
@@ -11,7 +11,6 @@ describe("operations", () => {
     let finish: (value: unknown) => void = () => {};
     const view = await runOperation("recreate", "paseo-a-00000002", () => new Promise((resolve) => (finish = resolve)), 10);
     expect(view.status).toBe("running");
-    expect(operationsFor(["paseo-a-00000002"]).map((entry) => entry.status)).toEqual(["running"]);
     await expect(runOperation("stop", "paseo-a-00000002", async () => null)).rejects.toThrow("busy: recreate is still running");
     finish(null);
     await new Promise((resolve) => setTimeout(resolve, 0));
