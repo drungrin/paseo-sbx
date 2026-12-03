@@ -6,8 +6,9 @@ import type { HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, ConfirmButton, Field, ListRow, Note, Section, text, type Theme } from "./kit";
+import { DockerSignInSection } from "./docker-signin";
 import { HostNetworkSection } from "./host-network";
-import { useCancelHost, useCreateHost, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
+import { useCancelHost, useCreateHost, useDockerStatus, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
 function parseCount(value: string, min: number): number | null | "invalid" {
@@ -56,6 +57,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const remove = useRemoveHost();
   const start = useStartHost();
   const stop = useStopHost();
+  // Without its own Docker sign-in, the sandbox instance refuses to create anything.
+  const docker = useDockerStatus();
 
   // A newly chosen repository starts from its current branch; a refetch never undoes the user's pick.
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
@@ -66,6 +69,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // A typed path that is not the chosen repository yet: Create would use the old one.
   const pendingPath = otherPath.trim() !== "" && otherPath.trim() !== source;
   const ready =
+    docker.data?.signedIn !== false &&
     source !== null &&
     !pendingPath &&
     branches.data &&
@@ -120,6 +124,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       compact={layout.compact}
       theme={theme}
     >
+      <DockerSignInSection theme={theme} />
       <Section title="Repository" theme={theme}>
         {projects.length === 0 ? <Note theme={theme}>No git project on this host yet: type a path below.</Note> : null}
         <View role="radiogroup" accessibilityLabel="Repository" style={{ gap: 6 }}>

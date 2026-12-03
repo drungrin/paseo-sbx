@@ -16,6 +16,7 @@ import { syncStarship } from "./server/starship";
 import { reconcileRecreatingMarkers } from "./server/state";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
+import { cancelDockerSignIn, sbxLoginSpawner } from "./server/hosts/docker-signin";
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
 import { instanceReady, instanceSecured } from "./server/hosts/instance";
 import { changedKeys } from "./server/hosts/network";
@@ -86,7 +87,7 @@ export default function contribute(server: PluginServerContext) {
     networkRules: async (source) => (await readSettings()).hostNetwork[source] ?? [],
   };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
-  registerHostHandlers(server, hostDeps, hostObserver);
+  registerHostHandlers(server, hostDeps, hostObserver, sbxLoginSpawner(hosts));
   void startHostRuntime(hostDeps);
 
   // A repository's network rules reach its sandbox hosts as soon as they change (and once at start,
@@ -140,6 +141,7 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     releaseHolds();
     cancelAllSignIns();
+    cancelDockerSignIn(false);
     hostObserver.stop();
     hostDeps.daemons.stopAll();
   };

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 
@@ -41,8 +41,41 @@ export const INSTANCE_SETTINGS: Readonly<Record<string, string>> = {
 /** Statuses `sbx ls` gives a sandbox that is not running (`client/format.ts` shows both as Stopped). */
 const NOT_RUNNING = new Set(["stopped", "exited"]);
 
+const NOT_SIGNED_IN = /not signed in to Docker/i;
+
+/** Why sbx refused: the instance has no Docker sign-in of its own (`hosts.docker-sign-in`). */
+export class DockerSignInNeeded extends Error {
+  constructor() {
+    super("the sandbox instance is not signed in to Docker: sign it in on the New sandbox workspace screen");
+  }
+}
+
+/** `sbx ls --json`, which needs the instance's Docker sign-in; its raw output. */
+async function listSandboxes(run: SbxRunner): Promise<string> {
+  const result = await run(["ls", "--json"], { timeoutMs: 60_000 });
+  if (result.code === 0) return result.stdout;
+  if (NOT_SIGNED_IN.test(result.stderr + result.stdout)) throw new DockerSignInNeeded();
+  throw new HostSbxError("sbx ls", result);
+}
+
+/** Refuses with `DockerSignInNeeded` while the instance is not signed in to Docker. */
+export async function requireDockerSignIn(run: SbxRunner): Promise<void> {
+  await listSandboxes(run);
+}
+
+/** Whether the instance is signed in to Docker; throws when sbx cannot tell. */
+export async function dockerSignedIn(run: SbxRunner): Promise<boolean> {
+  try {
+    await listSandboxes(run);
+    return true;
+  } catch (error) {
+    if (error instanceof DockerSignInNeeded) return false;
+    throw error;
+  }
+}
+
 async function runningSandboxes(run: SbxRunner): Promise<string[]> {
-  const stdout = await sbxOk(run, ["ls", "--json"], "sbx ls");
+  const stdout = await listSandboxes(run);
   let listed: unknown;
   try {
     listed = JSON.parse(stdout || "[]");
@@ -59,22 +92,34 @@ async function runningSandboxes(run: SbxRunner): Promise<string[]> {
 }
 
 /**
- * Brings the instance's settings to `INSTANCE_SETTINGS`, at plugin start, before any B is launched
- * and before creations and Starts may run (they wait for it). sandboxd reads its settings when it
- * starts while `settings get` reads the stored value, so a change takes a restart: the instance's
- * running VMs are stopped first (they keep their disks; plugin start launches the B of active hosts
- * again only if this succeeds), then the settings are written and sandboxd restarts. `pendingFile` exists from the first write
- * until the restart succeeds: if anything fails or the process dies in between, the next plugin
- * start sees it and restarts again even though the stored values already match. Returns whether it
- * restarted sandboxd.
+ * How the plugin runs sbx for this instance (`hostSbxEnv`): its own secret store, through the
+ * short state link. A sandboxd started before (with the user's keyring, or its sockets through
+ * `~/.sbx/run/d`) keeps what it started with, so a different stamp restarts it like a setting.
  */
-export async function applyInstanceSettings(run: SbxRunner, pendingFile: string): Promise<boolean> {
+export const INSTANCE_ENVIRONMENT = "secrets=file;state=link";
+
+/**
+ * Brings the instance's settings to `INSTANCE_SETTINGS` and its sandboxd to `INSTANCE_ENVIRONMENT`.
+ * Run whenever the instance is secured (plugin start, the end of a Docker sign-in, and the retry of
+ * a creation or Start after a failure), before any B is launched. sandboxd reads its settings when
+ * it starts while `settings get` reads the stored value, so a change takes a restart: the instance's
+ * running VMs are stopped first (they keep their disks; their B is launched again once the instance
+ * is secured), then the settings are written and sandboxd restarts. Listing the running VMs takes
+ * the instance's Docker sign-in, so a restart that is due throws `DockerSignInNeeded` without one,
+ * before anything is stopped. `pendingFile` exists from the first write until the restart succeeds:
+ * if anything fails or the process dies in between, the next run sees it and restarts again even
+ * though the stored values already match. `stampFile`, when given, holds the
+ * `INSTANCE_ENVIRONMENT` the running sandboxd was started with; written after the restart. Returns
+ * whether it restarted sandboxd.
+ */
+export async function applyInstanceSettings(run: SbxRunner, pendingFile: string, stampFile?: string): Promise<boolean> {
   const differing: string[] = [];
   for (const [key, value] of Object.entries(INSTANCE_SETTINGS)) {
     const current = (await sbxOk(run, ["settings", "get", key], `sbx settings get ${key}`)).trim();
     if (current !== value) differing.push(key);
   }
-  if (differing.length === 0 && !existsSync(pendingFile)) return false;
+  const stale = stampFile !== undefined && readStamp(stampFile) !== INSTANCE_ENVIRONMENT;
+  if (differing.length === 0 && !existsSync(pendingFile) && !stale) return false;
   for (const name of await runningSandboxes(run)) {
     await sbxOk(run, ["stop", name], `sbx stop ${name}`, { timeoutMs: 120_000 });
   }
@@ -82,8 +127,17 @@ export async function applyInstanceSettings(run: SbxRunner, pendingFile: string)
   writeFileSync(pendingFile, "");
   for (const key of differing) await sbxOk(run, ["settings", "set", key, INSTANCE_SETTINGS[key]], `sbx settings set ${key}`);
   await sbxOk(run, ["daemon", "restart"], "sbx daemon restart", { timeoutMs: 120_000 });
+  if (stampFile !== undefined) writeFileSync(stampFile, INSTANCE_ENVIRONMENT);
   rmSync(pendingFile, { force: true });
   return true;
+}
+
+function readStamp(file: string): string | null {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 let ready: Promise<void> = Promise.resolve();
@@ -91,35 +145,43 @@ let secured = true;
 let retry: (() => Promise<unknown>) | null = null;
 let failed = false;
 
-/** True once the instance's settings are known to be applied: B may be launched. */
+/**
+ * True once the instance is secured: its settings applied and its own Docker sign-in there. B may
+ * be launched.
+ */
 export function instanceSecured(): boolean {
   return secured;
 }
 
 /**
- * Settles once the instance's settings are applied; rejects with why they could not be. After a
- * failure, the next call tries again (a passing glitch, such as a keyring not yet unlocked at boot,
- * does not lock creations out until Paseo restarts).
+ * Settles once the instance is secured; rejects with why it could not be. After a failure, the next
+ * call tries again (a Docker sign-in the user has since completed, or a passing glitch, does not
+ * lock creations out until Paseo restarts).
  */
 export function instanceReady(): Promise<void> {
   if (failed && retry) setInstanceReady(retry(), retry);
   return ready;
 }
 
-/** Plugin start hands over its settings work, and how to run it again after a failure. */
+/**
+ * Plugin start (and the end of a Docker sign-in) hands over the securing work, and how to run it
+ * again after a failure. Only the latest work counts: one handed over earlier that ends later does
+ * not change the outcome.
+ */
 export function setInstanceReady(work: Promise<unknown>, again: (() => Promise<unknown>) | null = null): void {
   secured = false;
   failed = false;
   retry = again;
-  ready = work.then(
+  const mine: Promise<void> = work.then(
     () => {
-      secured = true;
+      if (ready === mine) secured = true;
     },
     (error: unknown) => {
-      failed = true;
+      if (ready === mine) failed = true;
       throw new Error(`the sandbox instance could not be secured (${error instanceof Error ? error.message : error})`);
     },
   );
+  ready = mine;
   // A rejection is reported where it is awaited; keep it from counting as unhandled here.
   ready.catch(() => undefined);
 }

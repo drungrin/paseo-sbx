@@ -1,5 +1,5 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import type { HostPaths } from "./paths";
+import { ensureSbxStateLink, type HostPaths } from "./paths";
 
 export interface SbxResult {
   code: number;
@@ -26,7 +26,9 @@ const AGENT_NAMES = new Set(["SSH_AUTH_SOCK", "SSH_AGENT_PID"]);
 /**
  * The daemon's environment without credentials, pointed at the sandbox-host instance. Nothing in it
  * reaches a VM: sbx starts guests with their own environment, and B gets only what the launcher
- * passes with `-e`.
+ * passes with `-e`. The session bus is replaced by an address with nothing behind it, so sbx (and
+ * the sandboxd it starts) never reaches the user's OS keyring: the user's global secrets and Docker
+ * sign-in stay out, and the instance keeps its own in files under its config folder.
  */
 export function hostSbxEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -35,9 +37,10 @@ export function hostSbxEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.e
   }
   return {
     ...env,
-    XDG_STATE_HOME: paths.sbxState,
+    XDG_STATE_HOME: paths.sbxStateLink,
     XDG_CONFIG_HOME: paths.sbxConfig,
     XDG_CACHE_HOME: paths.sbxCache,
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${paths.noBus}`,
   };
 }
 
@@ -59,6 +62,12 @@ export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
   return (args, options = {}) =>
     new Promise((resolve) => {
       const timeoutMs = options.timeoutMs ?? 60_000;
+      try {
+        ensureSbxStateLink(paths);
+      } catch (error) {
+        resolve({ code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) });
+        return;
+      }
       const child = execFile(
         command,
         args,

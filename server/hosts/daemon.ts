@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
-import type { HostPaths } from "./paths";
+import { ensureSbxStateLink, type HostPaths } from "./paths";
 
 /** Port B listens on inside the VM; published on a host loopback port. */
 export const GUEST_PORT = 6767;
@@ -92,7 +92,21 @@ export async function waitHealthy(port: number, timeoutMs = 60_000, fetchFn: Fet
 export type Spawner = (args: string[]) => ChildProcess;
 
 export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
-  return (args) => spawn(command, args, { env: hostSbxEnv(paths), stdio: ["ignore", "ignore", "pipe"] });
+  return (args) => {
+    try {
+      ensureSbxStateLink(paths);
+    } catch (error) {
+      // sbx is not run on a state path refused: a process that fails at once with why, which the
+      // supervisor logs before trying again.
+      const why = `the sandbox instance's state link: ${error instanceof Error ? error.message : error}\n`;
+      return spawn(process.execPath, ["-e", "process.stderr.write(process.argv[1]); process.exit(1)", why], {
+        // Inside Paseo's desktop app, its binary runs as node only when told to.
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+    }
+    return spawn(command, args, { env: hostSbxEnv(paths), stdio: ["ignore", "ignore", "pipe"] });
+  };
 }
 
 /**
@@ -156,8 +170,8 @@ export class HostDaemons {
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2000);
     });
-    // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'exit'; a process that ran
-    // emits 'exit' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be
+    // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'close'; a process that ran
+    // emits 'close' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be
     // thrown and take the plugin's process down.
     let ended = false;
     const end = (reason: string) => {
@@ -174,6 +188,7 @@ export class HostDaemons {
       }, delay);
     };
     child.on("error", (error) => end(`could not run (${error.message})`));
-    child.on("exit", (code) => end(`exited (code ${code ?? "signal"})`));
+    // `close`, not `exit`: the last of B's stderr (why it ended) may still be on its way.
+    child.on("close", (code) => end(`exited (code ${code ?? "signal"})`));
   }
 }
