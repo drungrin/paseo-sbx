@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { repositoryRoot } from "../../shared/hosts";
+import { repositoryOf } from "./repository";
 import type { HostMcpServer, HostRecord } from "../../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN } from "../../shared/mcp";
 import type { HostPaths } from "./paths";
@@ -238,20 +240,22 @@ async function applyNow(
 const WITH_SANDBOX = new Set<HostRecord["state"]>(["active", "stopped", "archived"]);
 
 /**
- * Brings the sandbox hosts of the given repositories (all when `sources` is omitted), and every host
- * whose last attempt failed, to their repository's servers. One host's failure is logged and kept
- * for the next round; the others go on. A creation still running catches up once its record is active.
+ * Brings the sandbox hosts of the given repositories (repository keys; all when `repositories` is
+ * omitted), and every host whose last attempt failed, to their repository's servers. One host's
+ * failure is logged and kept for the next round; the others go on. A creation still running catches
+ * up once its record is active.
  */
 export async function reconcileMcp(
   deps: { paths: HostPaths; run: SbxRunner },
-  servers: (source: string) => readonly string[],
-  sources?: ReadonlySet<string>,
+  servers: (repository: string) => readonly string[],
+  repositories?: ReadonlySet<string>,
 ): Promise<void> {
   for (const record of listRecords(deps.paths)) {
     if (!WITH_SANDBOX.has(record.state)) continue;
-    if (sources && !sources.has(record.source) && !mcpApplyError(record.name)) continue;
     try {
-      const changed = await applyHostMcp(deps.run, deps.paths, record.name, servers(record.source));
+      const repository = await repositoryOf(deps.paths, record);
+      if (repositories && !repositories.has(repository) && !mcpApplyError(record.name)) continue;
+      const changed = await applyHostMcp(deps.run, deps.paths, record.name, servers(repository));
       if (changed.loaded.length + changed.unloaded.length > 0) {
         console.warn(`[paseo-sbx] ${record.name}: MCP servers +[${changed.loaded.join(", ")}] -[${changed.unloaded.join(", ")}]`);
       }
@@ -273,14 +277,14 @@ export async function removeHostMcp(
   choices: Record<string, readonly string[]>,
 ): Promise<void> {
   if (!(await registered(deps.run)).some((entry) => entry.name === name)) throw new Error(`${name} is not registered`);
-  const users = Object.entries(choices).filter(([, names]) => names.includes(name)).map(([source]) => source);
+  const users = Object.entries(choices).filter(([, names]) => names.includes(name)).map(([key]) => repositoryRoot(key));
   if (users.length > 0) throw new Error(`${name} is still turned on for ${users.join(", ")}: turn it off there first`);
   // A sandbox that still has it (an unload that failed earlier) gets its repository's set first:
   // removed from sbx while loaded, it would stay in that sandbox's gateway.
   for (const record of listRecords(deps.paths)) {
     if (WITH_SANDBOX.has(record.state) && record.mcp.includes(name)) {
       try {
-        await applyHostMcp(deps.run, deps.paths, record.name, choices[record.source] ?? []);
+        await applyHostMcp(deps.run, deps.paths, record.name, choices[await repositoryOf(deps.paths, record)] ?? []);
       } catch (error) {
         // Only a failure that left it loaded keeps it registered; another server's is the host's own.
         if (readRecord(deps.paths, record.name)?.mcp.includes(name)) throw error;
