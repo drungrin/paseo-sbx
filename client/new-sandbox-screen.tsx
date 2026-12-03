@@ -36,7 +36,7 @@ function ProjectChoice({ project, selected, onPick, theme }: { project: ProjectR
  * "New sandbox workspace": picks a repository on this host and a branch, creates a sandbox host
  * for it (a VM with its own Paseo), and opens the new workspace there. Creations run on the
  * server, so their steps survive leaving this screen; the new workspace opens by itself only while
- * the screen stays open (otherwise Open in the list below), so a creation never pulls the user
+ * the screen stays open (otherwise Open on the Sandbox hosts screen), so a creation never pulls the user
  * away from what they went on to do.
  */
 export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScreenProps) {
@@ -99,7 +99,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       description="A workspace in its own Docker Sandboxes VM, served by a Paseo inside it. The VM gets a clone of the repository's committed files; your working copy is not touched."
       notes={[
         "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
-        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone shown under the sandbox, then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
+        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone (shown in the host's Details on the Sandbox hosts screen), then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
         "Network is closed except for the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
       ]}
       compact={layout.compact}

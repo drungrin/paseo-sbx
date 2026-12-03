@@ -978,6 +978,8 @@ describe("dashboard", () => {
     await expect(publishHostPort(run, record(), 6767, 3100)).rejects.toThrow(/Paseo's own/);
     await expect(publishHostPort(run, record(), 3000, 40123)).rejects.toThrow(/Paseo's own/);
     await expect(publishHostPort(run, record(), 0, 3100)).rejects.toThrow(/1 to 65535/);
+    // Another host's connection port, free on this host while that host is stopped.
+    await expect(publishHostPort(run, record(), 3000, 40999, [40999])).rejects.toThrow(/another sandbox host/);
     expect(calls).toEqual([]);
     outputs.port = { code: 1, stdout: "", stderr: "error: address already in use" };
     await expect(publishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/already in use/);
@@ -986,6 +988,8 @@ describe("dashboard", () => {
   it("unpublishes the one publication asked for, never Paseo's own", async () => {
     await unpublishHostPort(run, record(), 3000, 3100);
     expect(calls).toEqual([["port", "unpublish", name, "127.0.0.1:3100:3000"]]);
+    outputs.port = { code: 1, stdout: "", stderr: "error: no such publication" };
+    await expect(unpublishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/no such publication/);
     await expect(unpublishHostPort(run, record(), 6767, 40123)).rejects.toThrow(/Paseo's own/);
     await expect(unpublishHostPort(run, record({ state: "archived" }), 3000, 3100)).rejects.toThrow(/not running/);
     expect(isPaseoPort(record(), 40123, 6767)).toBe(true);

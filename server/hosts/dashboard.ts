@@ -105,13 +105,22 @@ function checkPort(value: number, what: string): void {
 /**
  * Publishes a port of the VM on this host's loopback (`127.0.0.1:hostPort`), for a web app running
  * in it. Only on an active host: sbx starts a stopped VM to publish, which would leave a VM running
- * behind a host the plugin counts as stopped. B's own port is not offered twice.
+ * behind a host the plugin counts as stopped. B's own port is not offered twice, and neither is
+ * another sandbox host's (`reserved`): free while that host is stopped, taken here it would keep its
+ * B from coming back on Start.
  */
-export async function publishHostPort(run: SbxRunner, record: HostRecord, sandboxPort: number, hostPort: number): Promise<HostPort> {
+export async function publishHostPort(
+  run: SbxRunner,
+  record: HostRecord,
+  sandboxPort: number,
+  hostPort: number,
+  reserved: readonly number[] = [],
+): Promise<HostPort> {
   checkPort(sandboxPort, "The VM's port");
   checkPort(hostPort, "The host port");
   if (record.state !== "active") throw new Error("Start the sandbox host first: ports are published while its VM runs");
   if (isPaseoPort(record, hostPort, sandboxPort)) throw new Error(`Port ${sandboxPort === GUEST_PORT ? sandboxPort : hostPort} is Paseo's own connection to this host`);
+  if (reserved.includes(hostPort)) throw new Error(`Port ${hostPort} is another sandbox host's connection to Paseo: pick another one`);
   const stdout = await sbxOk(
     run,
     ["port", "publish", record.name, `127.0.0.1:${hostPort}:${sandboxPort}`, "--json"],

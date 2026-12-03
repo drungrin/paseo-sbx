@@ -88,6 +88,8 @@ const STATE_LABEL: Record<HostRecord["state"], string> = {
 
 type Tab = "ports" | "network" | "mcp" | "secrets";
 
+const LOOPBACK = new Set(["", "127.0.0.1"]);
+
 /** A whole number from 1 to 65535, or null. */
 function parsePort(value: string): number | null {
   const trimmed = value.trim();
@@ -139,7 +141,7 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
         <Note theme={theme}>
           The VM is not running: it publishes nothing now. Its ports come back when it starts.
         </Note>
-      ) : ports.length === 0 && details.data ? (
+      ) : ports.length === 0 && details.data?.exists === true ? (
         <Note theme={theme}>None.</Note>
       ) : null}
       {ports.map((port, index) => {
@@ -154,7 +156,8 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
             detail={port.paseo ? "Paseo in the VM: this daemon's connection to the host" : port.protocol}
             monospace
             aside={
-              port.paseo ? null : (
+              // The screen publishes on loopback only; another address was published outside it.
+              port.paseo || !LOOPBACK.has(port.hostIp) ? null : (
                 <>
                   <Button label="Open" small onPress={() => void openExternalUrl(address)} theme={theme} />
                   <ConfirmButton
@@ -202,7 +205,6 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
       ) : null}
       {publish.error ? <Note tone="danger" theme={theme}>{errorMessage(publish.error)}</Note> : null}
       {unpublish.error ? <Note tone="danger" theme={theme}>{errorMessage(unpublish.error)}</Note> : null}
-      {details.error ? <Note tone="danger" theme={theme}>{errorMessage(details.error)}</Note> : null}
     </Section>
   );
 }
@@ -213,7 +215,8 @@ function HostDetail({ record, theme, onClose }: { record: HostRecord; theme: The
   const [tab, setTab] = useState<Tab>("ports");
   const data = details.data;
   const status = data?.exists === false ? null : (data?.status ?? null);
-  const chip = data ? sandboxStatus(status) : null;
+  // Without sbx's list, the status is unknown: the problem below says why.
+  const chip = data && data.exists !== null ? sandboxStatus(status) : null;
   const disk = data?.disk ?? null;
   const diskTotal = disk ? (disk.filesystemBytes ?? 0) + (disk.dockerBytes ?? 0) : null;
   const closeTab = () => setTab("ports");

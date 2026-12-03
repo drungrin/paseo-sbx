@@ -1,5 +1,5 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   addHostMcpRpc,
   cancelHostRpc,
@@ -83,6 +83,11 @@ export function useCancelHost() {
   });
 }
 
+/** After a Start, Stop or Remove: the list, and the detail (status, ports) of the host it changed. */
+function invalidateHost(client: QueryClient) {
+  return Promise.all([client.invalidateQueries({ queryKey: ["hosts"] }), client.invalidateQueries({ queryKey: ["host-details"] })]);
+}
+
 export interface StartedSandboxHost {
   name: string;
   serverId: string | null;
@@ -96,7 +101,7 @@ export function useStartHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => (await awaitOperation(await start({ name }))) as unknown as StartedSandboxHost,
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -106,7 +111,7 @@ export function useStopHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await stop({ name })),
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -116,7 +121,7 @@ export function useRemoveHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await remove({ name })),
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -263,7 +268,7 @@ export function useHostDetails(name: string | null) {
     queryKey: ["host-details", name],
     queryFn: () => get({ name: name! }),
     enabled: name !== null,
-    // Three quick sbx calls (ls, inspect, df); changes made here refresh it at once.
+    // Three quick sbx calls (ls, inspect, df); Publish, Unpublish, Start, Stop and Remove refresh it at once.
     refetchInterval: 15_000,
   });
 }

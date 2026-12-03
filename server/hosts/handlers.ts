@@ -133,7 +133,13 @@ export function registerHostHandlers(
   // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
   server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
     runOperation("publish-port", checkedName(name), async () =>
-      publishHostPort(deps.run, existingRecord(deps, name), sandboxPort, hostPort),
+      publishHostPort(
+        deps.run,
+        existingRecord(deps, name),
+        sandboxPort,
+        hostPort,
+        listRecords(deps.paths).filter((other) => other.name !== name).map((other) => other.port),
+      ),
     ),
   );
   server.handle(unpublishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
