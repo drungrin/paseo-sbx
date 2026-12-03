@@ -8,10 +8,12 @@ import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
+import { publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
-import { hostName, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
+import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
+import { repositoryKey } from "./repository";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 import { checkBranchName, cloneStaging, inspectSource, startBranch, type SourceInfo } from "./staging";
 
@@ -26,10 +28,10 @@ export interface HostDeps {
   readGateway: () => Gateway | null;
   freePort: () => Promise<number>;
   waitHealthy: (port: number) => Promise<void>;
-  /** The network rules of the repository a sandbox host is created from (plugin settings). */
-  networkRules: (source: string) => Promise<string[]>;
-  /** The MCP servers of the repository a sandbox host is created from (plugin settings). */
-  mcpServers: (source: string) => Promise<string[]>;
+  /** A repository's network rules (plugin settings), by repository key (`repositoryKey`). */
+  networkRules: (repository: string) => Promise<string[]>;
+  /** A repository's MCP servers (plugin settings), by repository key. */
+  mcpServers: (repository: string) => Promise<string[]>;
   now?: () => number;
   /** How long a new registration may take to come online. */
   onlineTimeoutMs?: number;
@@ -81,9 +83,11 @@ export interface CreatedHost {
   uncommitted: number;
 }
 
-/** What a creation needs to know before it starts: the source and the sandbox's name. */
+/** What a creation needs to know before it starts: the source, its repository and the sandbox's name. */
 export interface PreparedHost {
   source: SourceInfo;
+  /** The settings key of the source's repository, shared by all its worktrees. */
+  repository: string;
   name: string;
 }
 
@@ -97,7 +101,7 @@ export async function prepareHost(input: CreateHostInput): Promise<PreparedHost>
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, name: hostName(source.root) };
+  return { source, repository: await repositoryKey(source.root), name: hostName(source.root) };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -109,6 +113,19 @@ export function freeLoopbackPort(): Promise<number> {
       server.close(() => (address && typeof address === "object" ? resolve(address.port) : reject(new Error("no port"))));
     });
   });
+}
+
+/**
+ * A free loopback port for a new host's B that no other sandbox host holds (`reservedPorts`): a
+ * stopped host's ports are free on the system, but its Start needs them back.
+ */
+async function unreservedPort(deps: Pick<HostDeps, "paths" | "freePort">): Promise<number> {
+  const reserved = reservedPorts(listRecords(deps.paths));
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = await deps.freePort();
+    if (!reserved.has(port)) return port;
+  }
+  throw new Error("no free port that no sandbox host holds: try again");
 }
 
 export function hostLabel(source: string, branch: string): string {
@@ -170,7 +187,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, name } = prepared ?? (await prepareHost(input));
+  const { source, repository, name } = prepared ?? (await prepareHost(input));
   const base = input.branch ?? source.branch;
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
@@ -189,10 +206,10 @@ export async function createHost(
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
-    const port = await deps.freePort();
+    const port = await unreservedPort(deps);
     // The sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
     // create` refuses an unknown name); one it does not is tried after creation, which shows why.
-    const wantedServers = await deps.mcpServers(source.root);
+    const wantedServers = await deps.mcpServers(repository);
     // A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
     const known = new Set(
       wantedServers.length > 0
@@ -206,6 +223,7 @@ export async function createHost(
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
+      repository,
       branch,
       staging,
       port,
@@ -215,6 +233,7 @@ export async function createHost(
       gatewayBaseUrl: null,
       gatewayRule: null,
       mcp: servers,
+      ports: [],
       state: "provisioning",
       step: "Cloning the repository",
       workspaceId: null,
@@ -259,7 +278,7 @@ export async function createHost(
       }
       // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
       // is tried again with the next change, as on any host.
-      const rules = await deps.networkRules(source.root);
+      const rules = await deps.networkRules(repository);
       if (rules.length > 0) {
         step("Opening the repository's network rules");
         await applyRepositoryRules(deps.run, name, rules, gateway?.rule ?? null).catch((error: unknown) => {
@@ -307,14 +326,14 @@ export async function createHost(
       // like any host (`reconcileNetwork`); one made before is caught up here. A failure stays with
       // the host's network screen and is retried with the next change, the creation is done.
       try {
-        const latest = await deps.networkRules(source.root);
+        const latest = await deps.networkRules(repository);
         if (latest.join("\n") !== rules.join("\n")) await applyRepositoryRules(deps.run, name, latest, gateway?.rule ?? null);
       } catch (error) {
         console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
       }
       // The same for its MCP servers.
       try {
-        const latest = await deps.mcpServers(source.root);
+        const latest = await deps.mcpServers(repository);
         if (latest.join("\n") !== servers.join("\n")) await applyHostMcp(deps.run, deps.paths, name, latest);
       } catch (error) {
         console.warn(`[paseo-sbx] ${name}: applying its repository's MCP servers: ${message(error)}`);
@@ -439,7 +458,21 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     }
     throw error;
   }
-  return updateRecord(deps.paths, name, { state: "active", workspaceId, error: null });
+  // sbx publishes a stopped VM's ports again when it starts; one it did not (something else took the
+  // port meanwhile) is published here, and one that cannot be is dropped, with why. The host is up.
+  let error: string | null = null;
+  try {
+    const restored = await restorePorts(deps.run, readRecord(deps.paths, name) ?? record);
+    if (restored.lost.length > 0) {
+      let ports = (readRecord(deps.paths, name) ?? record).ports;
+      for (const lost of restored.lost) ports = withPort(ports, lost, false);
+      updateRecord(deps.paths, name, { ports });
+      error = `ports not published again: ${restored.problems.join("; ")}`;
+    }
+  } catch (caught) {
+    console.warn(`[paseo-sbx] ${name}: publishing its ports again: ${message(caught)}`);
+  }
+  return updateRecord(deps.paths, name, { state: "active", workspaceId, error });
 }
 
 /**
@@ -480,6 +513,15 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
   if (!record) throw new Error(`no sandbox host ${name}`);
   if (record.state !== "active" && !(record.state === "stopped" && to === "archived")) {
     throw new Error(`sandbox host ${name} is ${record.state}: only a running one stops`);
+  }
+  // What is published now (here, or with sbx by hand) is kept for it while stopped. A list sbx
+  // cannot give leaves the record's as it was.
+  if (record.state === "active") {
+    try {
+      updateRecord(deps.paths, name, { ports: await publishedPorts(deps.run, record) });
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${name}: listing its published ports: ${message(error)}`);
+    }
   }
   // B first: its supervisor would start the VM again once `sbx stop` ended its session.
   deps.daemons.stop(name);

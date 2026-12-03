@@ -46,8 +46,8 @@ export default function contribute(server: PluginServerContext) {
     readGateway: () => readGateway(),
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
-    networkRules: async (source) => (await readSettings()).hostNetwork[source] ?? [],
-    mcpServers: async (source) => (await readSettings()).hostMcp[source] ?? [],
+    networkRules: async (repository) => (await readSettings()).hostNetwork[repository] ?? [],
+    mcpServers: async (repository) => (await readSettings()).hostMcp[repository] ?? [],
   };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
   registerHostHandlers(
@@ -71,7 +71,7 @@ export default function contribute(server: PluginServerContext) {
     // The round at start waits for the instance's settings (they may restart sandboxd); if they
     // could not be applied, it runs anyway and each host keeps its own error.
     if (!changed) networking = networking.then(() => instanceReady().catch(() => undefined));
-    networking = networking.then(() => reconcileNetwork(hostDeps, (source) => next[source] ?? [], changed));
+    networking = networking.then(() => reconcileNetwork(hostDeps, (repository) => next[repository] ?? [], changed));
   }
 
   // The same for each repository's MCP servers, through sbx's gateway (stopped sandboxes included).
@@ -83,7 +83,7 @@ export default function contribute(server: PluginServerContext) {
     const changed = before === null ? undefined : changedKeys(before, next);
     if (changed && changed.size === 0) return;
     if (!changed) mcpLoading = mcpLoading.then(() => instanceReady().catch(() => undefined));
-    mcpLoading = mcpLoading.then(() => reconcileMcp(hostDeps, (source) => next[source] ?? [], changed));
+    mcpLoading = mcpLoading.then(() => reconcileMcp(hostDeps, (repository) => next[repository] ?? [], changed));
   }
 
   void settings.read().then((state) => {

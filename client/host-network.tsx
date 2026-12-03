@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Text } from "react-native";
-import type { HostRecord } from "../shared/hosts";
+import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { NETWORK_RULE as RULE } from "../shared/settings";
 import { baseName, errorMessage } from "./format";
 import { Actions, Button, Field, ListRow, Note, Section, text, type Theme } from "./kit";
@@ -13,9 +13,9 @@ const SOURCE_LABEL = { kit: "Agent kit", gateway: "Claude gateway", repository: 
  * its repository, which are edited here and reach every sandbox host of that repository), a check
  * of one destination, and what it tried to reach and was refused, each with Allow.
  */
-export function HostNetworkSection({ record, theme, onClose }: { record: HostRecord; theme: Theme; onClose(): void }) {
+export function HostNetworkSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
   const network = useHostNetwork(record.name);
-  const repository = useRepositoryRules(record.source);
+  const repository = useRepositoryRules(record.repository);
   const check = useCheckHostAccess();
   const [newRule, setNewRule] = useState("");
   const [target, setTarget] = useState("");
@@ -41,8 +41,8 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
       theme={theme}
     >
       <Note theme={theme}>
-        Everything is blocked except the rules below. Repository rules apply to every sandbox host created from{" "}
-        {record.source}.
+        Everything is blocked except the rules below. Repository rules apply to every sandbox host of{" "}
+        {repositoryRoot(record.repository)}, from any of its worktrees.
       </Note>
 
       {applyError ? (

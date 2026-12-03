@@ -72,6 +72,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
   return {
     name: "paseo-host-app-0123abcd",
     source: "/src/app",
+    repository: null,
     branch: "main",
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
     port: 40123,
@@ -81,6 +82,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayBaseUrl: null,
     gatewayRule: null,
     mcp: [],
+    ports: [],
     state: "active",
     step: null,
     workspaceId: null,
@@ -575,10 +577,10 @@ describe("network", () => {
   });
 
   it("finds the repositories whose rules changed, a removed one included", () => {
-    const before = { "/src/a": ["a.example"], "/src/b": ["b.example"], "/src/c": ["c.example"] };
-    expect(changedKeys(before, { "/src/a": ["a.example"], "/src/b": ["b.example", "x.example"] })).toEqual(new Set(["/src/b", "/src/c"]));
+    const before = { "dir:/src/a": ["a.example"], "/src/b": ["b.example"], "/src/c": ["c.example"] };
+    expect(changedKeys(before, { "dir:/src/a": ["a.example"], "/src/b": ["b.example", "x.example"] })).toEqual(new Set(["/src/b", "/src/c"]));
     expect(changedKeys(before, before)).toEqual(new Set());
-    expect(changedKeys({}, { "/src/a": [] })).toEqual(new Set());
+    expect(changedKeys({}, { "dir:/src/a": [] })).toEqual(new Set());
   });
 
   it("keeps the gateway's rule as created, and guesses it for a host recorded before", () => {
@@ -688,13 +690,13 @@ describe("MCP", () => {
     writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["old"] }));
     writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
     results["mcp load new"] = { code: 1, stdout: "", stderr: 'error: MCP server "new" is not registered' };
-    const servers = (source: string) => (source === "/src/a" ? ["new"] : ["b"]);
-    await reconcileMcp({ paths, run }, servers, new Set(["/src/a"]));
+    const servers = (source: string) => (source === "dir:/src/a" ? ["new"] : ["b"]);
+    await reconcileMcp({ paths, run }, servers, new Set(["dir:/src/a"]));
     expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
     expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/not registered/);
     delete results["mcp load new"];
     calls.length = 0;
-    await reconcileMcp({ paths, run }, servers, new Set(["/src/b"]));
+    await reconcileMcp({ paths, run }, servers, new Set(["dir:/src/b"]));
     expect(calls).toEqual([
       ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
       ["mcp", "load", "b", "--sandbox", "paseo-host-b-000000bb"],
@@ -714,10 +716,10 @@ describe("MCP", () => {
   it("removes a server only once no repository turns it on, unloading leftovers first", async () => {
     results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
     writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
-    await expect(removeHostMcp({ paths, run }, "exa", { "/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
+    await expect(removeHostMcp({ paths, run }, "exa", { "dir:/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
     expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
-    await removeHostMcp({ paths, run }, "exa", { "/src/a": [] });
+    await removeHostMcp({ paths, run }, "exa", { "dir:/src/a": [] });
     expect(calls.slice(-3)).toEqual([
       ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
       ["secret", "ls", "--json"],
@@ -740,7 +742,7 @@ describe("MCP", () => {
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
     results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
     writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
-    await removeHostMcp({ paths, run }, "exa", { "/src/a": ["gone"] });
+    await removeHostMcp({ paths, run }, "exa", { "dir:/src/a": ["gone"] });
     expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
     expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
   });
@@ -984,7 +986,7 @@ describe("dashboard", () => {
     await expect(publishHostPort(run, record(), 3000, 40123)).rejects.toThrow(/Paseo's own/);
     await expect(publishHostPort(run, record(), 0, 3100)).rejects.toThrow(/1 to 65535/);
     // Another host's connection port, free on this host while that host is stopped.
-    await expect(publishHostPort(run, record(), 3000, 40999, [40999])).rejects.toThrow(/another sandbox host/);
+    await expect(publishHostPort(run, record(), 3000, 40999, new Set([40999]))).rejects.toThrow(/another sandbox host/);
     expect(calls).toEqual([]);
     outputs.port = { code: 1, stdout: "", stderr: "error: address already in use" };
     await expect(publishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/already in use/);
@@ -1285,6 +1287,8 @@ describe("Paseo install", () => {
 
 describe("provisioning", () => {
   let repo: string;
+  /** The settings key of `repo` (`repositoryKey`). */
+  const repoKey = () => `git:${realpathSync(join(repo, ".git"))}`;
   let calls: string[][];
   let inspectMounts: object[];
   let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
@@ -1653,6 +1657,70 @@ exec "${realGit}" "$@"
     expect((await stopHost(deps, hostsApi, "paseo-host-app-0123abcd", "archived")).workspaceId).toBeNull();
   });
 
+  it("keeps a stopped host's published ports, and publishes again on Start the ones sbx did not bring back", async () => {
+    const name = "paseo-host-app-0123abcd";
+    const base = deps.run;
+    let listedPorts = [
+      { host_ip: "127.0.0.1", host_port: 40123, sandbox_port: 6767, protocol: "tcp4" },
+      { host_ip: "127.0.0.1", host_port: 46891, sandbox_port: 3000, protocol: "tcp4" },
+      { host_ip: "127.0.0.1", host_port: 46892, sandbox_port: 4000, protocol: "tcp4" },
+    ];
+    deps.run = async (args, options) => {
+      if (args[0] === "ls" && args[1] === "--json") {
+        calls.push(args);
+        return ok(JSON.stringify([{ name, status: "running", ports: listedPorts }]));
+      }
+      if (args[0] === "port" && args[3] === "127.0.0.1:46892:4000") {
+        calls.push(args);
+        return { code: 1, stdout: "", stderr: "error: address already in use" };
+      }
+      return base(args, options);
+    };
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+    const stopped = await stopHost(deps, hostsApi, name);
+    expect(stopped.ports).toEqual([
+      { hostPort: 46891, sandboxPort: 3000 },
+      { hostPort: 46892, sandboxPort: 4000 },
+    ]);
+    // sbx brought one back; the other's port was taken meanwhile.
+    listedPorts = listedPorts.slice(0, 2);
+    calls.length = 0;
+    const started = await startHost(deps, hostsApi, name);
+    expect(calls).toContainEqual(["port", "publish", name, "127.0.0.1:46892:4000", "--json"]);
+    expect(calls).not.toContainEqual(["port", "publish", name, "127.0.0.1:46891:3000", "--json"]);
+    expect(started).toMatchObject({ state: "active", ports: [{ hostPort: 46891, sandboxPort: 3000 }] });
+    expect(started.error).toMatch(/46892.*already in use/);
+  });
+
+  it("never gives a new host a port another host holds, even a stopped one", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    writeRecord(paths, record({ name: "paseo-host-old-0000000a", port: 41001, state: "stopped", ports: [{ hostPort: 41002, sandboxPort: 3000 }] }));
+    const draws = [41001, 41002, 41003];
+    deps.freePort = async () => draws.shift()!;
+    const created = await createHost(deps, hostsApi, { source: repo });
+    expect(created.record.port).toBe(41003);
+  });
+
+  it("gives every worktree of a repository the same rules", async () => {
+    const worktree = join(root, "app-feature");
+    gitRun(repo, "worktree", "add", "-q", "-b", "feature", worktree);
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", source: repo }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", source: worktree }));
+    writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/other" }));
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
+    };
+    const key = repoKey();
+    expect((await prepareHost({ source: worktree })).repository).toBe(key);
+    await reconcileNetwork(deps, (repository) => (repository === key ? ["shared.example"] : ["other.example"]), new Set([key]));
+    const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+    expect(allows).toEqual([
+      ["paseo-host-a-0000000a", "shared.example"],
+      ["paseo-host-b-0000000b", "shared.example"],
+    ]);
+  });
+
   it("starts an archived host: registration enabled, online, then its workspace opened again", async () => {
     const steps: string[] = [];
     hostsApi.status = "offline";
@@ -1966,7 +2034,7 @@ exec "${realGit}" "$@"
 
   it("opens the repository's network rules at creation, after the gateway", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
-    deps.networkRules = async (source) => (source === repo ? ["registry.npmjs.org:443"] : []);
+    deps.networkRules = async (key) => (key === repoKey() ? ["registry.npmjs.org:443"] : []);
     await createHost(deps, hostsApi, { source: repo });
     const name = nameOf();
     const allows = calls.filter((args) => args[0] === "policy" && args[1] === "allow").map((args) => args.at(-1));
@@ -1991,7 +2059,7 @@ exec "${realGit}" "$@"
 
   it("gives a new sandbox its repository's MCP servers as its fixed set", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
-    deps.mcpServers = async (source) => (source === repo ? ["deepwiki", "exa"] : []);
+    deps.mcpServers = async (key) => (key === repoKey() ? ["deepwiki", "exa"] : []);
     await createHost(deps, hostsApi, { source: repo });
     const name = nameOf();
     const create = calls.find((args) => args[0] === "create")!;
@@ -2062,13 +2130,13 @@ exec "${realGit}" "$@"
       if (args[1] === "ls") return ok(JSON.stringify({ rules: [] }));
       return ok();
     };
-    const rules = (source: string) => (source === "/src/a" ? ["a.example"] : ["b.example"]);
-    await reconcileNetwork(deps, rules, new Set(["/src/a"]));
+    const rules = (source: string) => (source === "dir:/src/a" ? ["a.example"] : ["b.example"]);
+    await reconcileNetwork(deps, rules, new Set(["dir:/src/a"]));
     expect(rulesApplyError("paseo-host-a-000000aa")).toMatch(/sandboxd is not running/);
     // Another repository's change: the failed host is tried again.
     down = false;
     calls.length = 0;
-    await reconcileNetwork(deps, rules, new Set(["/src/b"]));
+    await reconcileNetwork(deps, rules, new Set(["dir:/src/b"]));
     const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
     expect(allows).toEqual([
       ["paseo-host-a-000000aa", "a.example"],
@@ -2081,7 +2149,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ name: "paseo-host-a-0000000a", source: "/src/a", state: "stopped" }));
     writeRecord(paths, record({ name: "paseo-host-b-0000000b", source: "/src/b" }));
     writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/a", state: "failed" }));
-    await reconcileNetwork(deps, (source) => (source === "/src/a" ? ["a.example"] : ["b.example"]), new Set(["/src/a"]));
+    await reconcileNetwork(deps, (source) => (source === "dir:/src/a" ? ["a.example"] : ["b.example"]), new Set(["dir:/src/a"]));
     const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
     expect(allows).toEqual([["paseo-host-a-0000000a", "a.example"]]);
   });
@@ -2243,6 +2311,14 @@ exec "${realGit}" "$@"
     const done = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 3100 }, {})) as { status: string };
     expect(done.status).toBe("done");
     expect(publishes).toEqual([["port", "publish", "paseo-host-a-0000000a", "127.0.0.1:3100:3000", "--json"]]);
+    expect(readRecord(paths, "paseo-host-a-0000000a")?.ports).toEqual([{ hostPort: 3100, sandboxPort: 3000 }]);
+    // A port another host keeps while stopped is held for it too.
+    writeRecord(paths, { ...readRecord(paths, "paseo-host-b-0000000b")!, ports: [{ hostPort: 3200, sandboxPort: 8080 }] });
+    const kept = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 8080, hostPort: 3200 }, {})) as { status: string; error: string };
+    expect(kept).toMatchObject({ status: "failed", error: expect.stringMatching(/another sandbox host/) });
+    const unpublish = handlers.get("hosts.port-unpublish")!;
+    expect(((await unpublish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 3100 }, {})) as { status: string }).status).toBe("done");
+    expect(readRecord(paths, "paseo-host-a-0000000a")?.ports).toEqual([]);
   });
 
   it("registers its RPCs", () => {

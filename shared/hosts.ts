@@ -14,6 +14,12 @@ export const hostRecordSchema = z.object({
   name: z.string(),
   /** The repository or worktree the user picked, on the host. */
   source: z.string(),
+  /**
+   * The settings key of its repository (`repositoryKey`), shared by every worktree of it: its
+   * network rules and MCP servers live under it. Null on hosts created before it was recorded,
+   * worked out from `source` then.
+   */
+  repository: z.string().nullable().default(null),
   /** Branch the clone is on: the new branch when one was asked for, else the base branch. */
   branch: z.string(),
   /** Host-side staging clone given to `sbx create --clone` (tracked files and history). */
@@ -33,6 +39,12 @@ export const hostRecordSchema = z.object({
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
+   * Ports of the VM published on this host's loopback for web apps (B's own is `port`), as of the
+   * last publish, unpublish or Stop. Kept while the host is stopped so that no other host takes
+   * them, and published again on Start if sbx did not bring them back.
+   */
+  ports: z.array(z.object({ hostPort: z.number().int(), sandboxPort: z.number().int() })).default([]),
+  /**
    * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
    * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
    * workspace again, which B brings back with its agents' history). failed: a creation or removal
@@ -47,6 +59,18 @@ export const hostRecordSchema = z.object({
   createdAt: z.number(),
 });
 export type HostRecord = z.infer<typeof hostRecordSchema>;
+
+/** Whether a settings key is a repository key (`git:` or `dir:`), rather than a path (settings before version 5). */
+export function isRepositoryKey(key: string): boolean {
+  return key.startsWith("git:") || key.startsWith("dir:");
+}
+
+/** The folder a repository key stands for, for display: the main worktree, or the path itself. */
+export function repositoryRoot(key: string): string {
+  const path = key.slice(4);
+  if (key.startsWith("git:") && /\/\.git$/.test(path)) return path.slice(0, -"/.git".length);
+  return path;
+}
 
 const operationViewSchema = z.object({
   id: z.string(),
@@ -74,13 +98,17 @@ export const createHostRpc = defineRpc({
   output: operationViewSchema,
 });
 
+/**
+ * A host as `hosts.list` gives it: `creating`, a creation runs in this process now (Cancel applies;
+ * otherwise Remove does); `repository`, its repository key, worked out when the record has none.
+ */
+const listedHostSchema = hostRecordSchema.extend({ creating: z.boolean(), repository: z.string() });
+export type ListedHost = z.infer<typeof listedHostSchema>;
+
 export const listHostsRpc = defineRpc({
   name: "hosts.list",
   input: z.object({}),
-  output: z.object({
-    /** `creating`: a creation runs in this process now (Cancel applies; otherwise Remove does). */
-    hosts: z.array(hostRecordSchema.extend({ creating: z.boolean() })),
-  }),
+  output: z.object({ hosts: z.array(listedHostSchema) }),
 });
 
 /** Starts a stopped or archived sandbox host; an archived one has its clone's workspace opened again. */
@@ -133,7 +161,7 @@ const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gate
 /**
  * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to
  * reach and was refused. The repository's rules themselves live in the plugin settings
- * (`hostNetwork`, keyed by `source`); changing them there reaches its sandboxes.
+ * (`hostNetwork`, keyed by the record's `repository`); changing them there reaches its sandboxes.
  */
 export const hostNetworkRpc = defineRpc({
   name: "hosts.network",
@@ -211,7 +239,7 @@ export type HostMcpServer = z.infer<typeof mcpServerSchema>;
 
 /**
  * The MCP servers registered in the sandbox-host instance, and what one host has loaded. Which ones
- * a repository's sandboxes load lives in the plugin settings (`hostMcp`, keyed by `source`).
+ * a repository's sandboxes load lives in the plugin settings (`hostMcp`, keyed like `hostNetwork`).
  */
 export const hostMcpRpc = defineRpc({
   name: "hosts.mcp",

@@ -44,8 +44,6 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 
 - Sandbox hosts run Claude Code, from sbx's Claude kit; no templates yet. Codex threads of old sandboxes are not imported.
 - Kubernetes contexts and additional agent CLIs are not available in sandbox hosts yet.
-- Network rules are keyed by the path a host was created from: two worktrees of one repository have separate lists.
-- A port published on a host that then stopped is not reserved: another host can take it.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.
 

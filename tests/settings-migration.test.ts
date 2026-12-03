@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { migrateSettings } from "../server/settings-migration";
 import { sandboxSettingsSchema } from "../shared/settings";
 
@@ -30,21 +34,71 @@ describe("settings version 4", () => {
       kubeContexts: ["dev"],
       cliTools: { enabled: ["codex"], scope: "sandbox" },
       hostKeepAliveMinutes: 10,
-      hostNetwork: { "/p/app": ["pypi.org"] },
-      hostMcp: { "/p/app": ["exa"] },
+      // Version 5 then keys them by repository; a path git cannot read keeps its own key.
+      hostNetwork: { "dir:/p/app": ["pypi.org"] },
+      hostMcp: { "dir:/p/app": ["exa"] },
       repos: { "git:/p/app/.git": { kube: false, cliTools: { codex: true } } },
     });
     expect(sandboxSettingsSchema.parse(migrated).hostKeepAliveMinutes).toBe(10);
   });
 
-  it("leaves version 4 settings as they are", async () => {
+  it("leaves version 5 settings as they are", async () => {
     const values = { hostKeepAliveMinutes: 5 };
-    expect(await migrateSettings(values, 4)).toBe(values);
+    expect(await migrateSettings(values, 5)).toBe(values);
   });
 
   it("serves the earliest versions too, and skips a repository entry that is not an object", async () => {
     const migrated = await migrateSettings({ enabledAgents: ["claude"], kube: false, repos: { "git:/p/a/.git": "broken", "git:/p/b/.git": { kube: true } } }, 1);
     expect(migrated).toEqual({ kube: false, repos: { "git:/p/b/.git": { kube: true } } });
     expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
+  });
+});
+
+describe("settings version 5", () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function git(cwd: string, ...args: string[]): void {
+    execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
+  }
+
+  /** A repository with a second worktree; returns the main worktree, the second one and the key. */
+  function repoWithWorktree(): { main: string; worktree: string; key: string } {
+    const root = mkdtempSync(join(tmpdir(), "paseo-sbx-settings-"));
+    roots.push(root);
+    const main = join(root, "app");
+    mkdirSync(main);
+    git(main, "init", "-q", "-b", "main");
+    writeFileSync(join(main, "README.md"), "hello\n");
+    git(main, "add", ".");
+    git(main, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+    const worktree = join(root, "app-feature");
+    git(main, "worktree", "add", "-q", "-b", "feature", worktree);
+    return { main, worktree, key: `git:${realpathSync(join(main, ".git"))}` };
+  }
+
+  it("keys a repository's rules and MCP servers by the repository, merging its worktrees' lists", async () => {
+    const { main, worktree, key } = repoWithWorktree();
+    const migrated = await migrateSettings(
+      {
+        hostKeepAliveMinutes: 30,
+        hostNetwork: { [main]: ["pypi.org", "a.example"], [worktree]: ["a.example", "b.example"], "/gone/repo": ["c.example"] },
+        hostMcp: { [main]: ["exa"], [worktree]: ["deepwiki", "exa"] },
+      },
+      4,
+    );
+    expect(migrated).toEqual({
+      hostKeepAliveMinutes: 30,
+      hostNetwork: { [key]: ["pypi.org", "a.example", "b.example"], "dir:/gone/repo": ["c.example"] },
+      hostMcp: { [key]: ["deepwiki", "exa"] },
+    });
+    expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
+  });
+
+  it("leaves a key that is already a repository's as it is", async () => {
+    const migrated = await migrateSettings({ hostNetwork: { "git:/p/app/.git": ["x.example"] }, hostMcp: {} }, 4);
+    expect(migrated).toEqual({ hostNetwork: { "git:/p/app/.git": ["x.example"] }, hostMcp: {} });
   });
 });

@@ -27,7 +27,7 @@ import {
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
 import { getOperation, runOperation } from "../operations";
-import { hostDetails, publishHostPort, unpublishHostPort } from "./dashboard";
+import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
 import { gatewayRuleOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
@@ -38,6 +38,7 @@ import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
+import { repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
 
 function checkedName(name: string): string {
@@ -103,7 +104,12 @@ export function registerHostHandlers(
   });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
-    return { hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })) };
+    const records = listRecords(deps.paths);
+    return {
+      hosts: await Promise.all(
+        records.map(async (record) => ({ ...record, creating: isCreating(record.name), repository: await repositoryOf(record) })),
+      ),
+    };
   });
   server.handle(reconcileHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
@@ -133,20 +139,20 @@ export function registerHostHandlers(
   });
   server.handle(hostDetailsRpc, async ({ name }) => hostDetails(deps.run, existingRecord(deps, name)));
   // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
+  // The record keeps what is published, so the port stays the host's while it is stopped.
   server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
-    runOperation("publish-port", checkedName(name), async () =>
-      publishHostPort(
-        deps.run,
-        existingRecord(deps, name),
-        sandboxPort,
-        hostPort,
-        listRecords(deps.paths).filter((other) => other.name !== name).map((other) => other.port),
-      ),
-    ),
+    runOperation("publish-port", checkedName(name), async () => {
+      const record = existingRecord(deps, name);
+      const published = await publishHostPort(deps.run, record, sandboxPort, hostPort, reservedPorts(listRecords(deps.paths), name));
+      const kept = { hostPort: published.hostPort, sandboxPort: published.sandboxPort };
+      updateRecord(deps.paths, name, { ports: withPort(existingRecord(deps, name).ports, kept, true) });
+      return published;
+    }),
   );
   server.handle(unpublishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
     runOperation("unpublish-port", checkedName(name), async () => {
       await unpublishHostPort(deps.run, existingRecord(deps, name), sandboxPort, hostPort);
+      updateRecord(deps.paths, name, { ports: withPort(existingRecord(deps, name).ports, { hostPort, sandboxPort }, false) });
       return { name };
     }),
   );
@@ -203,21 +209,22 @@ function existingRecord(deps: HostDeps, name: string) {
 const WITH_SANDBOX = new Set(["active", "stopped", "archived"]);
 
 /**
- * Brings the sandbox hosts of the given repositories (all when `sources` is omitted), and every host
- * whose last attempt failed, to their repository's rules (`rules(source)`). One host's failure is
- * logged and kept for the next round; the others go on. A creation still running is left to
- * `createHost`, which catches up once its record is active.
+ * Brings the sandbox hosts of the given repositories (repository keys; all when `repositories` is
+ * omitted), and every host whose last attempt failed, to their repository's rules
+ * (`rules(repository)`). One host's failure is logged and kept for the next round; the others go
+ * on. A creation still running is left to `createHost`, which catches up once its record is active.
  */
 export async function reconcileNetwork(
   deps: Pick<HostDeps, "paths" | "run">,
-  rules: (source: string) => readonly string[],
-  sources?: ReadonlySet<string>,
+  rules: (repository: string) => readonly string[],
+  repositories?: ReadonlySet<string>,
 ): Promise<void> {
   for (const record of listRecords(deps.paths)) {
     if (!WITH_SANDBOX.has(record.state)) continue;
-    if (sources && !sources.has(record.source) && !rulesApplyError(record.name)) continue;
     try {
-      const changed = await applyRepositoryRules(deps.run, record.name, rules(record.source), gatewayRuleOf(record));
+      const repository = await repositoryOf(record);
+      if (repositories && !repositories.has(repository) && !rulesApplyError(record.name)) continue;
+      const changed = await applyRepositoryRules(deps.run, record.name, rules(repository), gatewayRuleOf(record));
       if (changed.added.length + changed.removed.length > 0) {
         console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
       }

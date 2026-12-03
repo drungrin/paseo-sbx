@@ -167,19 +167,19 @@ export function useCheckHostAccess() {
 }
 
 /**
- * The network rules of the repository a sandbox host was created from (plugin settings,
- * `hostNetwork`), and a save that replaces them; the server applies them to every sandbox host of
- * that repository.
+ * The network rules of a sandbox host's repository (plugin settings, `hostNetwork`, by repository
+ * key), and a save that replaces them; the server applies them to every sandbox host of that
+ * repository, whichever of its worktrees it was created from.
  */
-export function useRepositoryRules(source: string | null) {
+export function useRepositoryRules(repository: string | null) {
   const settings = useSettings(sandboxSettings);
   const client = useQueryClient();
-  const rules = settings.status === "ready" && source ? (settings.values.hostNetwork[source] ?? []) : [];
+  const rules = settings.status === "ready" && repository ? (settings.values.hostNetwork[repository] ?? []) : [];
   const save = useMutation({
     mutationFn: async (next: string[]) => {
-      if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
-      const hostNetwork = { ...settings.values.hostNetwork, [source]: [...new Set(next)] };
-      if (hostNetwork[source].length === 0) delete hostNetwork[source];
+      if (settings.status !== "ready" || !repository) throw new Error("settings are not loaded");
+      const hostNetwork = { ...settings.values.hostNetwork, [repository]: [...new Set(next)] };
+      if (hostNetwork[repository].length === 0) delete hostNetwork[repository];
       await saveSettings(settings, { ...settings.values, hostNetwork });
     },
     // The server applies the change right after the save; the section's next poll shows it.
@@ -240,21 +240,21 @@ export function useRemoveHostMcp() {
 }
 
 /**
- * The MCP servers of the repository a sandbox host was created from (plugin settings, `hostMcp`),
+ * The MCP servers of a sandbox host's repository (plugin settings, `hostMcp`, by repository key),
  * and a save that replaces them; the server applies them to every sandbox host of that repository.
  */
-export function useRepositoryMcp(source: string | null) {
+export function useRepositoryMcp(repository: string | null) {
   const settings = useSettings(sandboxSettings);
   const client = useQueryClient();
-  const servers = settings.status === "ready" && source ? (settings.values.hostMcp[source] ?? []) : [];
+  const servers = settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
   const save = useMutation({
     // Applied to the settings of the latest render, not the ones of the click: a change saved
     // meanwhile (another server turned off while one is being registered) stays.
     mutationFn: async (change: (current: string[]) => string[]) => {
-      if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
-      const next = change(settings.values.hostMcp[source] ?? []);
-      const hostMcp = { ...settings.values.hostMcp, [source]: [...new Set(next)].sort() };
-      if (hostMcp[source].length === 0) delete hostMcp[source];
+      if (settings.status !== "ready" || !repository) throw new Error("settings are not loaded");
+      const next = change(settings.values.hostMcp[repository] ?? []);
+      const hostMcp = { ...settings.values.hostMcp, [repository]: [...new Set(next)].sort() };
+      if (hostMcp[repository].length === 0) delete hostMcp[repository];
       await saveSettings(settings, { ...settings.values, hostMcp });
     },
     onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),

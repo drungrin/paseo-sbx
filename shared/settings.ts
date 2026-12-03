@@ -64,8 +64,8 @@ export const sandboxSettingsSchema = z.object({
   hostKeepAliveMinutes: z.number().int().min(0).default(30),
   /**
    * Sandbox hosts: network destinations each repository's sandboxes may reach, keyed by the
-   * repository or worktree path they were created from, beyond the kit's own rules and the Claude
-   * gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
+   * repository (`git:<its git common dir>`, shared by all its worktrees; `dir:<path>` outside git),
+   * beyond the kit's own rules and the Claude gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
    */
   hostNetwork: z.record(z.string(), z.array(z.string().regex(NETWORK_RULE))).default({}),
   /**
@@ -77,8 +77,11 @@ export const sandboxSettingsSchema = z.object({
 });
 export type SandboxSettings = z.infer<typeof sandboxSettingsSchema>;
 
-/** Version 4 drops the old model's settings (`server/settings-migration.ts`). */
-export const SETTINGS_VERSION = 4;
+/**
+ * Version 4 drops the old model's settings; version 5 keys `hostNetwork` and `hostMcp` by
+ * repository instead of by path (`server/settings-migration.ts`).
+ */
+export const SETTINGS_VERSION = 5;
 
 /** Shared by both runtimes. The server registers it with its migration (`server/settings-migration.ts`). */
 export const sandboxSettings = defineSettings({

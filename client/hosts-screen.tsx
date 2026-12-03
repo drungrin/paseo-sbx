@@ -1,7 +1,7 @@
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Text } from "react-native";
-import { CANCELLING, type HostRecord } from "../shared/hosts";
+import { CANCELLING, type HostRecord, type ListedHost } from "../shared/hosts";
 import { baseName, errorMessage, formatMiB, formatSize, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
@@ -20,7 +20,7 @@ import {
 } from "./host-queries";
 import { Actions, Button, ConfirmButton, Field, ListRow, Note, Section, Stat, Toggle, text, type Theme } from "./kit";
 
-type HostRow = HostRecord & { creating: boolean };
+type HostRow = ListedHost;
 type Busy = { isPending: boolean; variables?: unknown };
 const busyFor = (mutation: Busy, name: string) => mutation.isPending && mutation.variables === name;
 
@@ -102,7 +102,7 @@ function parsePort(value: string): number | null {
  * The ports of a sandbox host's VM published on this host's loopback: Paseo's own connection, and
  * the ones published here for web apps running in the VM (Open, Unpublish); a form to publish one.
  */
-function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: Theme; onClose(): void }) {
+function PortsSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
   const details = useHostDetails(record.name);
   const publish = usePublishHostPort();
   const unpublish = useUnpublishHostPort();
@@ -140,7 +140,11 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
       </Note>
       {!running ? (
         <Note theme={theme}>
-          The VM is not running: it publishes nothing now. Its ports come back when it starts.
+          {record.ports.length === 0
+            ? "The VM is not running: it publishes nothing now."
+            : `The VM is not running. These ports stay held for it, so no other sandbox host takes them, and come back when it starts: ${record.ports
+                .map((port) => `127.0.0.1:${port.hostPort} → ${port.sandboxPort}`)
+                .join(", ")}.`}
         </Note>
       ) : ports.length === 0 && details.data?.exists === true ? (
         <Note theme={theme}>None.</Note>
@@ -211,7 +215,7 @@ function PortsSection({ record, theme, onClose }: { record: HostRecord; theme: T
 }
 
 /** One sandbox host as sbx sees it now (status, resources, image, disk), and its sections. */
-function HostDetail({ record, theme, onClose }: { record: HostRecord; theme: Theme; onClose(): void }) {
+function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
   const details = useHostDetails(record.name);
   const [tab, setTab] = useState<Tab>("ports");
   const data = details.data;

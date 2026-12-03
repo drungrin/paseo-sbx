@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Text, View } from "react-native";
-import type { HostRecord } from "../shared/hosts";
+import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/mcp";
 import { baseName, errorMessage } from "./format";
 import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
@@ -11,9 +11,9 @@ import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp } from ".
  * the repository it was created from (which reaches every sandbox host of that repository), a
  * server to register, and the sign-in a server still needs.
  */
-export function HostMcpSection({ record, theme, onClose }: { record: HostRecord; theme: Theme; onClose(): void }) {
+export function HostMcpSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
   const mcp = useHostMcp(record.name);
-  const repository = useRepositoryMcp(record.source);
+  const repository = useRepositoryMcp(record.repository);
   const remove = useRemoveHostMcp();
   const on = repository.servers;
   const pending = repository.save.isPending;
@@ -40,7 +40,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
       <Note theme={theme}>
         Agents in the sandbox reach these servers through sbx's MCP gateway, which runs on this host: sign-ins and API keys
         never enter the VM, and the agents cannot add servers of their own. A server turned on here applies to every sandbox
-        host created from {record.source}.
+        host of {repositoryRoot(record.repository)}, from any of its worktrees.
       </Note>
       {applyError ? (
         <Note tone="danger" theme={theme}>
