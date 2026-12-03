@@ -5,7 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
-import { ensureInstance } from "./instance";
+import { ensureInstance, instanceReady } from "./instance";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
@@ -173,10 +173,9 @@ export async function createHost(
   const signal = controller.signal;
   creating.set(name, controller);
   try {
-    await ensureInstance(deps.run, {
-      pendingFile: join(deps.paths.root, "instance-restart-pending"),
-      othersCreating: () => creating.size > 1,
-    });
+    // Plugin start may still be securing the instance (`applyInstanceSettings`); Cancel ends the wait.
+    await abortable(signal, instanceReady());
+    await ensureInstance(deps.run);
     const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
@@ -358,6 +357,8 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
+  // No VM starts before plugin start has secured the instance (`applyInstanceSettings`).
+  await instanceReady();
   const wasRunning = deps.daemons.isRunning(name);
   const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;

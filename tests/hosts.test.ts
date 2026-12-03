@@ -8,7 +8,7 @@ import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
-import { ensureInstance, ensureInstanceSettings, globalAllows, parsePolicyRules } from "../server/hosts/instance";
+import { applyInstanceSettings, ensureInstance, globalAllows, parsePolicyRules, setInstanceReady } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
@@ -128,95 +128,94 @@ describe("instance policy", () => {
       }
       return initialized ? ok(rules()) : { code: 1, stdout: "", stderr: "error: global network policy has not been initialized" };
     };
-    await ensureInstance(run, guard());
-    expect(calls.map((args) => args.join(" "))).toEqual([
-      "settings get ssh.agentForwardingEnabled",
-      "settings get browser.enabled",
-      "policy ls --json",
-      "policy init deny-all",
-      "policy ls --json",
-    ]);
+    await ensureInstance(run);
+    expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
   });
 
-  function guard(othersCreating = false) {
-    return { pendingFile: join(root, "pending"), othersCreating: () => othersCreating };
-  }
-
-  /** An sbx whose settings remember what was set, and whose restart can fail. */
+  /** An sbx whose settings remember what was set, with a few failures on demand. */
   function statefulSbx(initial: Record<string, string>) {
     const stored = new Map(Object.entries(initial));
-    const state = { sandboxes: [] as object[], restartFails: false, calls: [] as string[] };
+    const state = { sandboxes: [] as object[], restartFails: false, failSet: null as string | null, ls: null as string | null, calls: [] as string[] };
     const run: SbxRunner = async (args) => {
       state.calls.push(args.join(" "));
       if (args[0] === "settings" && args[1] === "get") return ok(`${stored.get(args[2]) ?? ""}\n`);
       if (args[0] === "settings" && args[1] === "set") {
+        if (args[2] === state.failSet) return { code: 1, stdout: "", stderr: "cannot write settings" };
         stored.set(args[2], args[3]);
         return ok();
       }
-      if (args[0] === "ls") return ok(JSON.stringify(state.sandboxes));
+      if (args[0] === "ls") return ok(state.ls ?? JSON.stringify(state.sandboxes));
       if (args[0] === "daemon") return state.restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
       return ok();
     };
     return { run, stored, state };
   }
 
-  it("keeps the user's SSH agent and browser out of the VMs, writing nothing while a sandbox runs", async () => {
+  const pending = () => join(root, "pending");
+
+  it("keeps the user's SSH agent and browser out of the VMs: stops the running ones, writes, restarts", async () => {
     const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
     sbx.state.sandboxes = [
       { name: "paseo-host-a-0000000a", status: "running" },
       { name: "paseo-host-b-0000000b", status: "exited" },
     ];
-    await expect(ensureInstanceSettings(sbx.run, guard())).rejects.toThrow(/stop the running sandbox hosts \(paseo-host-a-0000000a\)/);
-    expect(sbx.stored.get("ssh.agentForwardingEnabled")).toBe("true");
-    sbx.state.sandboxes = [];
-    await expect(ensureInstanceSettings(sbx.run, guard(true))).rejects.toThrow(/wait for the other creation/);
-    expect(sbx.state.calls.filter((call) => call.startsWith("settings set") || call === "daemon restart")).toEqual([]);
-
-    // Nothing running (an exited sandbox does not count): written, then sandboxd restarts.
-    sbx.state.sandboxes = [{ name: "paseo-host-b-0000000b", status: "exited" }];
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
+    expect(sbx.state.calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "ls --json",
+      "stop paseo-host-a-0000000a",
+      "settings set ssh.agentForwardingEnabled false",
+      "daemon restart",
+    ]);
+    expect(existsSync(pending())).toBe(false);
     sbx.state.calls.length = 0;
-    await ensureInstanceSettings(sbx.run, guard());
-    expect(sbx.state.calls.slice(-2)).toEqual(["settings set ssh.agentForwardingEnabled false", "daemon restart"]);
-    expect(existsSync(join(root, "pending"))).toBe(false);
-    sbx.state.calls.length = 0;
-    await ensureInstanceSettings(sbx.run, guard());
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(false);
     expect(sbx.state.calls).toEqual(["settings get ssh.agentForwardingEnabled", "settings get browser.enabled"]);
   });
 
-  it("puts the settings back when sandboxd does not restart, so the next call tries again", async () => {
+  it("restarts again after a failure between the first write and the restart", async () => {
     const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "true" });
+    sbx.state.failSet = "browser.enabled";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/cannot write settings/);
+    expect(sbx.stored.get("ssh.agentForwardingEnabled")).toBe("false");
+    expect(existsSync(pending())).toBe(true);
+
+    sbx.state.failSet = null;
     sbx.state.restartFails = true;
-    await expect(ensureInstanceSettings(sbx.run, guard())).rejects.toThrow(/did not come back/);
-    expect(sbx.stored.get("ssh.agentForwardingEnabled")).toBe("true");
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/did not come back/);
+    expect(existsSync(pending())).toBe(true);
+
+    // The stored values match now; only the marker says sandboxd still runs with the old ones.
     sbx.state.restartFails = false;
     sbx.state.calls.length = 0;
-    await ensureInstanceSettings(sbx.run, guard());
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
     expect(sbx.state.calls).toContain("daemon restart");
-    expect(sbx.stored.get("browser.enabled")).toBe("false");
+    expect(existsSync(pending())).toBe(false);
   });
 
-  it("restarts sandboxd when a previous run wrote the settings but never restarted it", async () => {
-    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "false", "browser.enabled": "false" });
-    writeFileSync(join(root, "pending"), "");
-    await ensureInstanceSettings(sbx.run, guard());
-    expect(sbx.state.calls).toContain("daemon restart");
-    expect(existsSync(join(root, "pending"))).toBe(false);
-  });
-
-  it("refuses to restart on an sbx ls it cannot read", async () => {
+  it("writes nothing on an sbx ls it cannot read", async () => {
     const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
-    const run: SbxRunner = async (args, options) => (args[0] === "ls" ? ok(JSON.stringify({ sandboxes: [] })) : sbx.run(args, options));
-    await expect(ensureInstanceSettings(run, guard())).rejects.toThrow(/unexpected format/);
-    const garbled: SbxRunner = async (args, options) => (args[0] === "ls" ? ok("Update available\n[]") : sbx.run(args, options));
-    await expect(ensureInstanceSettings(garbled, guard())).rejects.toThrow(/sbx ls --json returned invalid JSON: Update available/);
-    expect(sbx.state.calls).not.toContain("daemon restart");
+    sbx.state.ls = JSON.stringify({ sandboxes: [] });
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/unexpected format/);
+    sbx.state.ls = "Update available\n[]";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/sbx ls --json returned invalid JSON: Update available/);
+    expect(sbx.state.calls.filter((call) => call.startsWith("settings set") || call === "daemon restart")).toEqual([]);
   });
 
-  it("checks one creation at a time, restarting sandboxd once", async () => {
-    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "true" });
-    const policy: SbxRunner = async (args, options) => (args[0] === "policy" ? ok(rules()) : sbx.run(args, options));
-    await Promise.all([ensureInstance(policy, guard()), ensureInstance(policy, guard())]);
-    expect(sbx.state.calls.filter((call) => call === "daemon restart")).toHaveLength(1);
+  it("holds creations until the instance is secured, and refuses them if it could not be", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    const run: SbxRunner = async () => ok(rules());
+    let done = false;
+    const checking = ensureInstance(run).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done).toBe(false);
+    secure();
+    await checking;
+    setInstanceReady(Promise.reject(new Error("sandboxd did not come back")));
+    await expect(ensureInstance(run)).rejects.toThrow(/could not be secured at plugin start \(sandboxd did not come back\)/);
+    setInstanceReady(Promise.resolve());
   });
 
   it("refuses an instance with a global allow", async () => {
@@ -224,12 +223,12 @@ describe("instance policy", () => {
       args[0] === "settings"
         ? ok("false")
         : ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
-    await expect(ensureInstance(run, guard())).rejects.toThrow(/global allow rules.*app\.example\.com/);
+    await expect(ensureInstance(run)).rejects.toThrow(/global allow rules.*app\.example\.com/);
   });
 
   it("refuses an instance without a global deny", async () => {
     const run: SbxRunner = async (args) => (args[0] === "settings" ? ok("false") : ok(JSON.stringify({ rules: [] })));
-    await expect(ensureInstance(run, guard())).rejects.toThrow(/does not deny by default/);
+    await expect(ensureInstance(run)).rejects.toThrow(/does not deny by default/);
   });
 
   it("ignores sandbox-scoped and filesystem allows", () => {
@@ -1217,6 +1216,30 @@ exec "${realGit}" "$@"
       await observer.tick(10 * 60 * 60_000);
       expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
     });
+  });
+
+  it("starts no B until the instance is secured at plugin start", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    const order: string[] = [];
+    let restartFails = true;
+    deps.run = async (args) => {
+      calls.push(args);
+      if (args[0] === "settings" && args[1] === "get") return ok("true");
+      if (args[0] === "ls") return ok("[]");
+      if (args[0] === "daemon") {
+        order.push("daemon restart");
+        return restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
+      }
+      return ok();
+    };
+    daemons.start.mockImplementation(() => order.push("B started"));
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).rejects.toThrow(/could not be secured/);
+
+    restartFails = false;
+    await startHostRuntime(deps);
+    expect(order).toEqual(["daemon restart", "daemon restart", "B started"]);
   });
 
   it("registers its RPCs", () => {

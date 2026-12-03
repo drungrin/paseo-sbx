@@ -38,17 +38,6 @@ export const INSTANCE_SETTINGS: Readonly<Record<string, string>> = {
   "browser.enabled": "false",
 };
 
-export interface InstanceGuard {
-  /**
-   * File that exists while settings are written but sandboxd has not restarted with them: `settings
-   * get` reads the stored value, while sandboxd uses what it read when it started, so after a crash
-   * between the two only this file says a restart is still due.
-   */
-  pendingFile: string;
-  /** True while another creation runs: a restart would cut its `sbx create` or its new VM. */
-  othersCreating: () => boolean;
-}
-
 /** Statuses `sbx ls` gives a sandbox that is not running (`client/format.ts` shows both as Stopped). */
 const NOT_RUNNING = new Set(["stopped", "exited"]);
 
@@ -67,57 +56,62 @@ async function runningSandboxes(run: SbxRunner): Promise<string[]> {
 }
 
 /**
- * Brings the instance's settings to `INSTANCE_SETTINGS`. sandboxd reads them when it starts, so a
- * change restarts it. Nothing is written while a sandbox runs or another creation is under way (the
- * restart would stop or cut them): the call is refused and the next one finds the same difference.
- * If the restart fails, the settings go back to what they were, so the next call tries again.
+ * Brings the instance's settings to `INSTANCE_SETTINGS`, at plugin start, before any B is launched
+ * and before creations and Starts may run (they wait for it). sandboxd reads its settings when it
+ * starts while `settings get` reads the stored value, so a change takes a restart: the instance's
+ * running VMs are stopped first (they keep their disks; their B is launched again right after),
+ * then the settings are written and sandboxd restarts. `pendingFile` exists from the first write
+ * until the restart succeeds: if anything fails or the process dies in between, the next plugin
+ * start sees it and restarts again even though the stored values already match. Returns whether it
+ * restarted sandboxd.
  */
-export async function ensureInstanceSettings(run: SbxRunner, guard: InstanceGuard): Promise<void> {
-  const previous = new Map<string, string>();
+export async function applyInstanceSettings(run: SbxRunner, pendingFile: string): Promise<boolean> {
+  const differing: string[] = [];
   for (const [key, value] of Object.entries(INSTANCE_SETTINGS)) {
     const current = (await sbxOk(run, ["settings", "get", key], `sbx settings get ${key}`)).trim();
-    if (current !== value) previous.set(key, current);
+    if (current !== value) differing.push(key);
   }
-  const pending = existsSync(guard.pendingFile);
-  if (previous.size === 0 && !pending) return;
+  if (differing.length === 0 && !existsSync(pendingFile)) return false;
+  for (const name of await runningSandboxes(run)) {
+    await sbxOk(run, ["stop", name], `sbx stop ${name}`, { timeoutMs: 120_000 });
+  }
+  mkdirSync(dirname(pendingFile), { recursive: true });
+  writeFileSync(pendingFile, "");
+  for (const key of differing) await sbxOk(run, ["settings", "set", key, INSTANCE_SETTINGS[key]], `sbx settings set ${key}`);
+  await sbxOk(run, ["daemon", "restart"], "sbx daemon restart", { timeoutMs: 120_000 });
+  rmSync(pendingFile, { force: true });
+  return true;
+}
 
-  const running = await runningSandboxes(run);
-  if (running.length > 0 || guard.othersCreating()) {
-    const what = running.length > 0 ? `stop the running sandbox hosts (${running.join(", ")})` : "wait for the other creation to finish";
-    throw new Error(`the sandbox instance needs a restart to keep the user's SSH agent and browser out of its VMs: ${what} and try again`);
-  }
-  mkdirSync(dirname(guard.pendingFile), { recursive: true });
-  writeFileSync(guard.pendingFile, "");
-  for (const key of previous.keys()) await sbxOk(run, ["settings", "set", key, INSTANCE_SETTINGS[key]], `sbx settings set ${key}`);
-  try {
-    await sbxOk(run, ["daemon", "restart"], "sbx daemon restart", { timeoutMs: 120_000 });
-  } catch (error) {
-    for (const [key, value] of previous) await run(["settings", "set", key, value]).catch(() => undefined);
-    throw error;
-  }
-  rmSync(guard.pendingFile, { force: true });
+let ready: Promise<void> = Promise.resolve();
+
+/** Settles once plugin start has applied the instance settings; rejects with why it could not. */
+export function instanceReady(): Promise<void> {
+  return ready;
+}
+
+/** Called by plugin start with its settings work, so creations and Starts wait for it. */
+export function setInstanceReady(work: Promise<unknown>): void {
+  ready = work.then(
+    () => undefined,
+    (error: unknown) => {
+      throw new Error(
+        `the sandbox instance could not be secured at plugin start (${error instanceof Error ? error.message : error}): restart the plugin to try again`,
+      );
+    },
+  );
+  // A rejection is reported where it is awaited; keep it from counting as unhandled here.
+  ready.catch(() => undefined);
 }
 
 /**
- * Brings the sandbox-host instance to deny-by-default before anything is created in it: its
- * settings keep the user's SSH agent and browser out of the VMs; a new instance has no global
+ * Brings the sandbox-host instance to deny-by-default before anything is created in it: once plugin
+ * start has kept the user's SSH agent and browser out of the VMs (`applyInstanceSettings`), a new instance has no global
  * network policy, so it is initialized deny-all; an instance that has a global allow (or no global
  * deny) is refused, since every sandbox would inherit it.
  */
-export function ensureInstance(run: SbxRunner, guard: InstanceGuard): Promise<void> {
-  // One at a time: two creations would otherwise both find the settings to change.
-  const done = checking.then(() => checkInstance(run, guard));
-  checking = done.then(
-    () => undefined,
-    () => undefined,
-  );
-  return done;
-}
-
-let checking: Promise<void> = Promise.resolve();
-
-async function checkInstance(run: SbxRunner, guard: InstanceGuard): Promise<void> {
-  await ensureInstanceSettings(run, guard);
+export async function ensureInstance(run: SbxRunner): Promise<void> {
+  await instanceReady();
   let result = await run(["policy", "ls", "--json"], { timeoutMs: 120_000 });
   if (result.code !== 0 && NOT_INITIALIZED.test(result.stderr + result.stdout)) {
     await sbxOk(run, ["policy", "init", "deny-all"], "sbx policy init deny-all", { timeoutMs: 120_000 });
