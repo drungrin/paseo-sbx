@@ -30,6 +30,8 @@ export const hostRecordSchema = z.object({
   gatewayBaseUrl: z.string().nullable(),
   /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
   gatewayRule: z.string().nullable().default(null),
+  /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
+  mcp: z.array(z.string()).default([]),
   /**
    * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
    * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
@@ -193,4 +195,105 @@ export const dockerSignInCancelRpc = defineRpc({
   name: "hosts.docker-sign-in-cancel",
   input: z.object({}),
   output: z.object({ cancelled: z.boolean() }),
+});
+
+const mcpServerSchema = z.object({
+  name: z.string(),
+  url: z.string().nullable(),
+  /** sbx's status: "ready", "needs-auth", "needs-secret", or one it adds later. */
+  status: z.string(),
+  detail: z.string().nullable(),
+  /** The command that fixes its status, as sbx names it, to run against the sandbox-host instance. */
+  nextStep: z.string().nullable(),
+  auth: z.enum(["none", "api-key", "oauth"]),
+});
+export type HostMcpServer = z.infer<typeof mcpServerSchema>;
+
+/**
+ * The MCP servers registered in the sandbox-host instance, and what one host has loaded. Which ones
+ * a repository's sandboxes load lives in the plugin settings (`hostMcp`, keyed by `source`).
+ */
+export const hostMcpRpc = defineRpc({
+  name: "hosts.mcp",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    source: z.string(),
+    servers: z.array(mcpServerSchema),
+    /** False when sbx's list itself could not be read: `servers` then says nothing about what is registered. */
+    listed: z.boolean(),
+    /** What sbx printed that the plugin could not read (its output format changed), if anything. */
+    unrecognized: z.string().nullable(),
+    loaded: z.array(z.string()),
+    /** Why the repository's servers could not be applied to this host last time, until they are. */
+    applyError: z.string().nullable(),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
+/** Registers a remote MCP server in the sandbox-host instance (no sign-in: an OAuth one waits for it). */
+export const addHostMcpRpc = defineRpc({
+  name: "hosts.mcp-add",
+  input: z.object({
+    name: z.string(),
+    url: z.string(),
+    /** Sent in `header` on every request; the value goes to sbx's secret store only. */
+    apiKey: z.object({ header: z.string(), value: z.string().min(1) }).nullable(),
+  }),
+  output: mcpServerSchema,
+});
+
+/** Removes a server from the sandbox-host instance, once no repository loads it. */
+export const removeHostMcpRpc = defineRpc({
+  name: "hosts.mcp-remove",
+  input: z.object({ name: z.string() }),
+  output: z.object({ removed: z.boolean() }),
+});
+
+/** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */
+export const SECRET_SERVICES = [
+  "anthropic",
+  "copilot",
+  "cursor",
+  "devin",
+  "droid",
+  "github",
+  "google",
+  "groq",
+  "mistral",
+  "nebius",
+  "openai",
+  "openrouter",
+  "xai",
+] as const;
+
+const secretServiceSchema = z.enum(SECRET_SERVICES);
+
+/**
+ * The service secrets that apply to a sandbox host: the ones scoped to it, and the global ones of
+ * the sandbox-host instance's secret store. Names only: sbx never shows a value.
+ */
+export const hostSecretsRpc = defineRpc({
+  name: "hosts.secrets",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    sandbox: z.array(z.string()),
+    global: z.array(z.string()),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
+/** Stores a service secret for one sandbox host only; the value goes to sbx through stdin. */
+export const setHostSecretRpc = defineRpc({
+  name: "hosts.secret-set",
+  input: z.object({ name: z.string(), service: secretServiceSchema, value: z.string().min(1) }),
+  output: z.object({ stored: z.boolean() }),
+});
+
+/** Removes a service secret scoped to one sandbox host. */
+export const removeHostSecretRpc = defineRpc({
+  name: "hosts.secret-remove",
+  input: z.object({ name: z.string(), service: secretServiceSchema }),
+  output: z.object({ removed: z.boolean() }),
 });

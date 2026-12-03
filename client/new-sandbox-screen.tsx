@@ -7,7 +7,9 @@ import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, ConfirmButton, Field, ListRow, Note, Section, text, type Theme } from "./kit";
 import { DockerSignInSection } from "./docker-signin";
+import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
+import { HostSecretsSection } from "./host-secrets";
 import { useCancelHost, useCreateHost, useDockerStatus, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
@@ -48,8 +50,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [newBranch, setNewBranch] = useState("");
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
-  // The sandbox host whose Network section is open.
-  const [networkFor, setNetworkFor] = useState<string | null>(null);
+  // The sandbox host whose section (Network, MCP or Secrets) is open, and which one.
+  const [panel, setPanel] = useState<{ name: string; kind: "network" | "mcp" | "secrets" } | null>(null);
+  const togglePanel = (name: string, kind: "network" | "mcp" | "secrets") =>
+    setPanel(panel?.name === name && panel.kind === kind ? null : { name, kind });
   const create = useCreateHost();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
@@ -104,8 +108,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     .filter((record) => record.state === "active" || record.state === "stopped")
     .sort((a, b) => b.createdAt - a.createdAt);
   const archived = hosts.filter((record) => record.state === "archived").sort((a, b) => b.createdAt - a.createdAt);
-  // An archived host keeps its VM and its rules, so its network can be seen too.
-  const networkRecord = [...existing, ...archived].find((record) => record.name === networkFor) ?? null;
+  // An archived host keeps its VM, its rules, its MCP set and its secrets: each section opens on it too.
+  const panelRecord = [...existing, ...archived].find((record) => record.name === panel?.name) ?? null;
   // Start opens the workspace it brings back, like a creation, while the screen is open.
   const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });
   const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
@@ -313,8 +317,22 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                   <Button
                     label="Network"
                     small
-                    kind={networkFor === record.name ? "primary" : "secondary"}
-                    onPress={() => setNetworkFor(networkFor === record.name ? null : record.name)}
+                    kind={panel?.name === record.name && panel.kind === "network" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "network")}
+                    theme={theme}
+                  />
+                  <Button
+                    label="MCP"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "mcp" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "mcp")}
+                    theme={theme}
+                  />
+                  <Button
+                    label="Secrets"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "secrets")}
                     theme={theme}
                   />
                   <ConfirmButton
@@ -338,7 +356,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         </Section>
       ) : null}
 
-      {networkRecord ? <HostNetworkSection key={networkRecord.name} record={networkRecord} theme={theme} onClose={() => setNetworkFor(null)} /> : null}
+      {panelRecord && panel?.kind === "network" ? (
+        <HostNetworkSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
+      ) : null}
+      {panelRecord && panel?.kind === "mcp" ? (
+        <HostMcpSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
+      ) : null}
+      {panelRecord && panel?.kind === "secrets" ? (
+        <HostSecretsSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
+      ) : null}
 
       {archived.length > 0 ? (
         <Section title="Archived sandboxes" theme={theme}>
@@ -361,8 +387,22 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                   <Button
                     label="Network"
                     small
-                    kind={networkFor === record.name ? "primary" : "secondary"}
-                    onPress={() => setNetworkFor(networkFor === record.name ? null : record.name)}
+                    kind={panel?.name === record.name && panel.kind === "network" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "network")}
+                    theme={theme}
+                  />
+                  <Button
+                    label="MCP"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "mcp" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "mcp")}
+                    theme={theme}
+                  />
+                  <Button
+                    label="Secrets"
+                    small
+                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
+                    onPress={() => togglePanel(record.name, "secrets")}
                     theme={theme}
                   />
                   <ConfirmButton

@@ -6,6 +6,7 @@ import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
+import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
@@ -27,6 +28,8 @@ export interface HostDeps {
   waitHealthy: (port: number) => Promise<void>;
   /** The network rules of the repository a sandbox host is created from (plugin settings). */
   networkRules: (source: string) => Promise<string[]>;
+  /** The MCP servers of the repository a sandbox host is created from (plugin settings). */
+  mcpServers: (source: string) => Promise<string[]>;
   now?: () => number;
   /** How long a new registration may take to come online. */
   onlineTimeoutMs?: number;
@@ -154,7 +157,8 @@ async function removeRegistration(hosts: HostsApi, registrationId: string): Prom
 /**
  * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
  * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
- * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, the gateway secret, B started with a fresh home and
+ * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP servers as
+ * its fixed set, the gateway secret, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the clone. The record shows the
  * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
  * of the undo fails, the record stays as failed so Remove can finish it.
@@ -186,6 +190,19 @@ export async function createHost(
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
     const port = await deps.freePort();
+    // The sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
+    // create` refuses an unknown name); one it does not is tried after creation, which shows why.
+    const wantedServers = await deps.mcpServers(source.root);
+    // A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
+    const known = new Set(
+      wantedServers.length > 0
+        ? await registeredHostMcp(deps.run).catch((error: unknown) => {
+            console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
+            return [] as string[];
+          })
+        : [],
+    );
+    const servers = [...new Set(wantedServers)].filter((server) => known.has(server));
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -197,6 +214,7 @@ export async function createHost(
       gatewayPlaceholder: null,
       gatewayBaseUrl: null,
       gatewayRule: null,
+      mcp: servers,
       state: "provisioning",
       step: "Cloning the repository",
       workspaceId: null,
@@ -220,7 +238,7 @@ export async function createHost(
 
       step("Creating the VM");
       undo.push(() => removeSandbox(deps.run, name));
-      const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
+      const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(servers), "--no-progress"];
       if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
       if (input.cpus) create.push("--cpus", String(input.cpus));
       create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoRuntime}:ro`);
@@ -294,7 +312,14 @@ export async function createHost(
       } catch (error) {
         console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
       }
-      return { record, uncommitted: source.uncommitted };
+      // The same for its MCP servers.
+      try {
+        const latest = await deps.mcpServers(source.root);
+        if (latest.join("\n") !== servers.join("\n")) await applyHostMcp(deps.run, deps.paths, name, latest);
+      } catch (error) {
+        console.warn(`[paseo-sbx] ${name}: applying its repository's MCP servers: ${message(error)}`);
+      }
+      return { record: readRecord(deps.paths, name) ?? record, uncommitted: source.uncommitted };
     } catch (caught) {
       if (signal.aborted) {
         // The screen shows this while the undo runs (removing the VM can take a while).

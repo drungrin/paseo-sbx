@@ -1,6 +1,7 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  addHostMcpRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   createHostRpc,
@@ -8,9 +9,14 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostMcpRpc,
   hostNetworkRpc,
+  hostSecretsRpc,
   listHostsRpc,
+  removeHostMcpRpc,
   removeHostRpc,
+  removeHostSecretRpc,
+  setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
 } from "../shared/hosts";
@@ -168,4 +174,81 @@ export function useDockerSignIn() {
     start: useMutation({ mutationFn: () => start({}), onSettled: settle }),
     cancel: useMutation({ mutationFn: () => cancel({}), onSettled: settle }),
   };
+}
+
+/** The sandbox-host instance's MCP servers and what one host has loaded, while its MCP section is open. */
+export function useHostMcp(name: string | null) {
+  const get = useRpc(hostMcpRpc);
+  return useQuery({
+    queryKey: ["host-mcp", name],
+    queryFn: () => get({ name: name! }),
+    enabled: name !== null,
+    // Each refresh runs `sbx mcp ls` plus one `sbx mcp inspect` per server; changes made here refresh it at once.
+    refetchInterval: 15_000,
+  });
+}
+
+export function useAddHostMcp() {
+  const add = useRpc(addHostMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof add>[0]) => add(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+}
+
+export function useRemoveHostMcp() {
+  const remove = useRpc(removeHostMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => remove({ name }),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+}
+
+/**
+ * The MCP servers of the repository a sandbox host was created from (plugin settings, `hostMcp`),
+ * and a save that replaces them; the server applies them to every sandbox host of that repository.
+ */
+export function useRepositoryMcp(source: string | null) {
+  const settings = useSettings(sandboxSettings);
+  const client = useQueryClient();
+  const servers = settings.status === "ready" && source ? (settings.values.hostMcp[source] ?? []) : [];
+  const save = useMutation({
+    // Applied to the settings of the latest render, not the ones of the click: a change saved
+    // meanwhile (another server turned off while one is being registered) stays.
+    mutationFn: async (change: (current: string[]) => string[]) => {
+      if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
+      const next = change(settings.values.hostMcp[source] ?? []);
+      const hostMcp = { ...settings.values.hostMcp, [source]: [...new Set(next)].sort() };
+      if (hostMcp[source].length === 0) delete hostMcp[source];
+      await saveSettings(settings, { ...settings.values, hostMcp });
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+  return { ready: settings.status === "ready", servers, save };
+}
+
+/** The service secrets that apply to a sandbox host, while its Secrets section is open. */
+export function useHostSecrets(name: string | null) {
+  const get = useRpc(hostSecretsRpc);
+  return useQuery({ queryKey: ["host-secrets", name], queryFn: () => get({ name: name! }), enabled: name !== null });
+}
+
+export function useSetHostSecret() {
+  const set = useRpc(setHostSecretRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof set>[0]) => set(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
+}
+
+export function useRemoveHostSecret() {
+  const remove = useRpc(removeHostSecretRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof remove>[0]) => remove(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
 }
