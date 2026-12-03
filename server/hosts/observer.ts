@@ -47,6 +47,10 @@ export class HostObserver {
   private running = false;
   private readonly emptySince = new Map<string, number>();
   private readonly idleSince = new Map<string, number>();
+  /** Probes still waiting for their B: no second client is opened to a B that has not answered. */
+  private readonly probing = new Map<string, Promise<HostActivity>>();
+  /** Hosts whose last probe failed, so a failure is logged once, not every minute. */
+  private readonly failing = new Set<string>();
 
   constructor(
     private readonly deps: HostDeps,
@@ -90,8 +94,20 @@ export class HostObserver {
       for (const record of active) {
         let activity: HostActivity;
         try {
-          activity = await withTimeout(this.probe(hosts, record.serverId!), PROBE_TIMEOUT_MS);
-        } catch {
+          let probe = this.probing.get(record.name);
+          if (!probe) {
+            probe = this.probe(hosts, record.serverId!);
+            this.probing.set(record.name, probe);
+            const settled = () => this.probing.delete(record.name);
+            probe.then(settled, settled);
+          }
+          activity = await withTimeout(probe, PROBE_TIMEOUT_MS);
+          if (this.failing.delete(record.name)) this.log(`${record.name}: answering again`);
+        } catch (error) {
+          if (!this.failing.has(record.name)) {
+            this.failing.add(record.name);
+            this.log(`${record.name}: cannot tell what runs on it, left alone: ${error instanceof Error ? error.message : error}`);
+          }
           continue;
         }
         if (activity.workspaces === 0) {

@@ -475,6 +475,13 @@ describe("Paseo install", () => {
     expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
   });
 
+  it("removes what an unfinished copy of another process left", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    mkdirSync(join(paths.paseoRuntime, ".next-99999", "lib"), { recursive: true });
+    await syncPaseoRuntime(paths, install);
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
   it("syncs the copy once when asked twice at the same time", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
@@ -931,6 +938,20 @@ exec "${realGit}" "$@"
     expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
   });
 
+  it("keeps a host whose failed Start could not stop its VM active and supervised", async () => {
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps supervising a host whose VM would not stop", async () => {
     writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
     deps.run = async (args) => {
@@ -1059,6 +1080,33 @@ exec "${realGit}" "$@"
       await second;
       expect(readRecord(paths, "paseo-host-b-0000000b")?.state).toBe("archived");
       expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("active");
+    });
+
+    it("opens one client to a B that does not answer, and logs its failure once", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      let probes = 0;
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async () => {
+          probes += 1;
+          return new Promise<HostActivity>(() => undefined);
+        },
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      for (let round = 0; round < 3; round++) {
+        const tick = observer.tick(round * 60_000);
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        await tick;
+      }
+      expect(probes).toBe(1);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toMatch(/cannot tell what runs on it/);
     });
 
     it("leaves a host it cannot reach alone", async () => {

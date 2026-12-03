@@ -150,8 +150,8 @@ async function removeRegistration(hosts: HostsApi, registrationId: string): Prom
 
 /**
  * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
- * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with this
- * daemon's Paseo install mounted read-only, the gateway secret, B started with a fresh home and
+ * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
+ * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, the gateway secret, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the clone. The record shows the
  * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
  * of the undo fails, the record stays as failed so Remove can finish it.
@@ -375,10 +375,13 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     if (!wasRunning) {
       // `sbx exec` started the VM and B in it: the host goes back down, and an active one whose B
       // was not running is stopped now (Start is offered for it).
-      const left = await takeDown(deps, hosts, name, registrationId);
+      const down = await takeDown(deps, hosts, name, registrationId);
+      if (!down.vmStopped) deps.daemons.start(record);
       updateRecord(deps.paths, name, {
-        state: record.state === "active" ? "stopped" : record.state,
-        error: [`starting it: ${message(error)}`, ...left].join("; "),
+        // A VM that would not stop is still running: it stays active, B supervised, so Stop and
+        // the observer can try again.
+        state: !down.vmStopped ? "active" : record.state === "active" ? "stopped" : record.state,
+        error: [`starting it: ${message(error)}`, ...down.left].join("; "),
       });
     }
     throw error;
@@ -386,14 +389,23 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   return updateRecord(deps.paths, name, { state: "active", workspaceId, error: null });
 }
 
-/** Stops B, the VM and the registration, as far as it can; returns what it could not do. */
-async function takeDown(deps: HostDeps, hosts: HostsApi, name: string, registrationId: string | null): Promise<string[]> {
+/**
+ * Stops B and the VM and, once the VM is down, disables the registration; returns what it could not
+ * do and whether the VM stopped.
+ */
+async function takeDown(
+  deps: HostDeps,
+  hosts: HostsApi,
+  name: string,
+  registrationId: string | null,
+): Promise<{ left: string[]; vmStopped: boolean }> {
   const left: string[] = [];
   deps.daemons.stop(name);
   try {
     await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
   } catch (error) {
     left.push(`stopping the VM: ${message(error)}`);
+    return { left, vmStopped: false };
   }
   if (registrationId) {
     try {
@@ -402,7 +414,7 @@ async function takeDown(deps: HostDeps, hosts: HostsApi, name: string, registrat
       left.push(`disabling its registration: ${message(error)}`);
     }
   }
-  return left;
+  return { left, vmStopped: true };
 }
 
 /**

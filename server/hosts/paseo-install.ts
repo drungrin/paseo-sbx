@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -78,8 +79,24 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
   const current = existsSync(stampFile) ? readFileSync(stampFile, "utf8") : null;
   if (current === JSON.stringify(stamp)) return { dir, changed: false };
 
+  // Leftovers of a copy that a previous process did not finish (its own pid) or clean up.
+  for (const entry of readdirSync(dir)) {
+    if (entry.startsWith(".next-") || entry.startsWith(".old-")) await rm(join(dir, entry), { recursive: true, force: true });
+  }
   const next = join(dir, `.next-${process.pid}`);
-  await rm(next, { recursive: true, force: true });
+  try {
+    await copyInto(installRoot, next, dir);
+  } finally {
+    await rm(next, { recursive: true, force: true });
+  }
+  writeFileSync(stampFile, JSON.stringify(stamp));
+  // Hundreds of MB of node_modules: removed without blocking the plugin's process.
+  for (const leftover of [join(dir, ".old-bin"), join(dir, ".old-lib")]) await rm(leftover, { recursive: true, force: true });
+  return { dir, changed: true };
+}
+
+/** Copies the install into `next`, then swaps its folders into `dir`. */
+async function copyInto(installRoot: string, next: string, dir: string): Promise<void> {
   mkdirSync(join(next, "bin"), { recursive: true });
   await cp(join(installRoot, "bin", "node"), join(next, "bin", "node"), { preserveTimestamps: true });
   symlinkSync(join("..", PASEO_CLI), join(next, "bin", "paseo"));
@@ -94,10 +111,6 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
     if (existsSync(join(dir, entry))) renameSync(join(dir, entry), old);
     renameSync(join(next, entry), join(dir, entry));
   }
-  writeFileSync(stampFile, JSON.stringify(stamp));
-  // Hundreds of MB of node_modules: removed without blocking the plugin's process.
-  for (const leftover of [next, join(dir, ".old-bin"), join(dir, ".old-lib")]) await rm(leftover, { recursive: true, force: true });
-  return { dir, changed: true };
 }
 
 function lstatExists(path: string): boolean {

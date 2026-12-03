@@ -24,7 +24,8 @@ function checkedName(name: string): string {
 /**
  * Sandbox-host RPCs. Creation can outlast a plugin RPC (first image download), so it runs as an
  * operation the client polls with `operation.get`; the operation's target is the sandbox's name,
- * and its record shows the current step. Every handler hands this daemon's API to the observer.
+ * and its record shows the current step. Every handler that gets `paseo` hands this daemon's API to
+ * the observer.
  */
 export function registerHostHandlers(server: PluginServerContext, deps: HostDeps, observer: HostObserver): void {
   server.handle(createHostRpc, async (input, { paseo }) => {
