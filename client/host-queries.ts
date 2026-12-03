@@ -52,7 +52,10 @@ export function useCancelHost() {
   const cancel = useRpc(cancelHostRpc);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (name: string) => cancel({ name }),
+    mutationFn: async (name: string) => {
+      const { cancelled } = await cancel({ name });
+      if (!cancelled) throw new Error("It was not running any more: it had already finished or stopped.");
+    },
     onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
   });
 }

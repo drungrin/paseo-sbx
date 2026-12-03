@@ -1,6 +1,7 @@
 import { useProject, useProjects, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
+import { CANCELLING } from "../shared/hosts";
 import type { HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
@@ -109,18 +110,20 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     >
       <Section title="Repository" theme={theme}>
         {projects.length === 0 ? <Note theme={theme}>No git project on this host yet: type a path below.</Note> : null}
-        {projects.map((project) => (
-          <ProjectChoice
-            key={`${project.hostId}:${project.id}`}
-            project={project}
-            selected={source}
-            onPick={(path) => {
-              setSource(path);
-              setOtherPath("");
-            }}
-            theme={theme}
-          />
-        ))}
+        <View role="radiogroup" accessibilityLabel="Repository" style={{ gap: 6 }}>
+          {projects.map((project) => (
+            <ProjectChoice
+              key={`${project.hostId}:${project.id}`}
+              project={project}
+              selected={source}
+              onPick={(path) => {
+                setSource(path);
+                setOtherPath("");
+              }}
+              theme={theme}
+            />
+          ))}
+        </View>
         <Field
           label="Other repository or worktree"
           hint="An absolute path on this host."
@@ -141,16 +144,18 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
       {branches.data ? (
         <Section title="Branch" overline={baseName(branches.data.root)} theme={theme}>
-          {branches.data.branches.map((branch) => (
-            <Choice
-              key={branch}
-              title={branch}
-              detail={branch === branches.data?.current ? "Checked out on this host" : null}
-              selected={base === branch}
-              onPress={() => setBase(branch)}
-              theme={theme}
-            />
-          ))}
+          <View role="radiogroup" accessibilityLabel="Base branch" style={{ gap: 6 }}>
+            {branches.data.branches.map((branch) => (
+              <Choice
+                key={branch}
+                title={branch}
+                detail={branch === branches.data?.current ? "Checked out on this host" : null}
+                selected={base === branch}
+                onPress={() => setBase(branch)}
+                theme={theme}
+              />
+            ))}
+          </View>
           <Field
             label="New branch (optional)"
             hint={`Cut from ${base ?? "the base branch"} in the sandbox's clone.`}
@@ -229,7 +234,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               }
               aside={
                 record.creating ? (
-                  <Button label="Cancel" small busy={busy(cancel, record.name)} onPress={() => cancel.mutate(record.name)} theme={theme} />
+                  <Button
+                    label={record.step === CANCELLING ? "Cancelling" : "Cancel"}
+                    small
+                    busy={busy(cancel, record.name) || record.step === CANCELLING}
+                    onPress={() => cancel.mutate(record.name)}
+                    theme={theme}
+                  />
                 ) : (
                   <ConfirmButton
                     label="Remove"

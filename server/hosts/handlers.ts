@@ -31,7 +31,9 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
   server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
   server.handle(hostBranchesRpc, async ({ source }) => {
     const info = await inspectSource(source);
-    return { root: info.root, current: info.branch, branches: await listBranches(info.root), uncommitted: info.uncommitted };
+    const branches = await listBranches(info.root);
+    if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
+    return { root: info.root, current: info.branch, branches, uncommitted: info.uncommitted };
   });
   server.handle(listHostsRpc, async () => ({
     hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })),

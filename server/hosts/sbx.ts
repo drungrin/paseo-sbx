@@ -66,8 +66,12 @@ export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
           // Killed by the timeout: say so, or a partial "Pulling image..." reads like sbx's own error.
           const killed = error !== null && error.killed && error.code == null;
           const message = stderr || (error?.message ?? "");
-          const why = options.signal?.aborted ? "cancelled" : `timed out after ${Math.round(timeoutMs / 1000)} s`;
-          resolve({ code, stdout: stdout ?? "", stderr: killed ? `${why}; ${message}` : message });
+          const why = options.signal?.aborted
+            ? "cancelled"
+            : killed
+              ? `timed out after ${Math.round(timeoutMs / 1000)} s`
+              : null;
+          resolve({ code, stdout: stdout ?? "", stderr: why && error !== null ? `${why}; ${message}` : message });
         },
       );
       const release = killOnAbort(child, options.signal);

@@ -15,7 +15,7 @@ import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
-import { cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
+import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
 let paths: HostPaths;
@@ -73,6 +73,19 @@ describe("sbx environment", () => {
     expect(env.PASEO_PASSWORD).toBeUndefined();
     expect(env.GH_TOKEN).toBeUndefined();
     expect(env.PATH).toBe("/bin");
+  });
+
+  it("calls back on Cancel only once sbx has exited", async () => {
+    const script = join(root, "slow-sbx");
+    const marker = join(root, "exited");
+    // Takes a while to handle TERM, and leaves a mark as it exits.
+    writeFileSync(script, `#!/bin/sh\ntrap 'sleep 0.3; touch "$1"; exit 1' TERM\nwhile :; do sleep 0.05; done\n`, { mode: 0o755 });
+    const controller = new AbortController();
+    const running = sbxRunner(paths, script)([marker], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    const result = await running;
+    expect(existsSync(marker)).toBe(true);
+    expect(result.stderr).toMatch(/^cancelled;/);
   });
 
   it("says when sbx was cut by the timeout", async () => {
@@ -260,6 +273,11 @@ describe("staging clone", () => {
     controller.abort();
     await expect(cloneStaging(await inspectSource(repo), "main", dest, controller.signal)).rejects.toThrow(/cannot clone/);
     expect(existsSync(dest)).toBe(false);
+  });
+
+  it("refuses branch names git would expand", async () => {
+    await expect(checkBranchName("@{-1}")).rejects.toThrow(/not a valid branch name/);
+    await expect(checkBranchName("feat/ok")).resolves.toBeUndefined();
   });
 
   it("lists local branches", async () => {
@@ -659,11 +677,12 @@ describe("provisioning", () => {
   it("removes the staging folder only once git, killed by Cancel, has let go of it", async () => {
     const bin = join(root, "fake-bin");
     mkdirSync(bin);
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     // A clone that runs until killed and, like git checking out, writes into the folder once more
     // after the signal. Everything else goes to the real git.
     writeFileSync(
       join(bin, "git"),
-      `#!/bin/bash
+      `#!/usr/bin/env bash
 for a in "$@"; do
   if [ "$a" = clone ]; then
     dest="\${@: -1}"
@@ -672,7 +691,7 @@ for a in "$@"; do
     while :; do sleep 0.05; done
   fi
 done
-exec /usr/bin/git "$@"
+exec "${realGit}" "$@"
 `,
       { mode: 0o755 },
     );

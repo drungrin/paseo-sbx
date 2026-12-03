@@ -2,7 +2,7 @@ import { createServer } from "node:net";
 import { rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { HostRecord } from "../../shared/hosts";
+import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance } from "./instance";
@@ -270,6 +270,14 @@ export async function createHost(
       record = updateRecord(deps.paths, name, { workspaceId, state: "active", step: null });
       return { record, uncommitted: source.uncommitted };
     } catch (caught) {
+      if (signal.aborted) {
+        // The screen shows this while the undo runs (removing the VM can take a while).
+        try {
+          updateRecord(deps.paths, name, { step: CANCELLING });
+        } catch {
+          // the undo below reports what it cannot do
+        }
+      }
       if (signal.aborted && !(caught instanceof Cancelled)) {
         // A step that cannot be interrupted may have failed on its own: keep its cause in the log.
         console.warn(`[paseo-sbx] ${name}: failed while being cancelled: ${message(caught)}`);
@@ -281,12 +289,14 @@ export async function createHost(
           console.warn(`[paseo-sbx] ${name}: undoing a failed creation: ${message(cleanup)}`);
         });
       }
+      const notUndone = left.length > 0 ? `not undone: ${left.join("; ")}` : null;
       const error = signal.aborted
-        ? new Error(left.length === 0 ? "Cancelled: everything created for it was removed" : "Cancelled")
+        ? new Error(notUndone ? `Cancelled; ${notUndone}` : "Cancelled: everything created for it was removed")
         : caught;
       try {
-        if (left.length === 0) removeRecord(deps.paths, name);
-        else updateRecord(deps.paths, name, { state: "failed", step: null, error: `${message(error)}; not undone: ${left.join("; ")}` });
+        if (!notUndone) removeRecord(deps.paths, name);
+        else if (signal.aborted) updateRecord(deps.paths, name, { state: "failed", step: null, error: message(error) });
+        else updateRecord(deps.paths, name, { state: "failed", step: null, error: `${message(error)}; ${notUndone}` });
       } catch (recording) {
         // The creation's own error is what the user needs; this one only goes to the log.
         console.warn(`[paseo-sbx] ${name}: recording a failed creation: ${message(recording)}`);

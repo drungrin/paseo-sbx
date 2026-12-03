@@ -54,7 +54,8 @@ export async function listBranches(root: string): Promise<string[]> {
 
 /** Throws unless `name` is a valid new branch name. */
 export async function checkBranchName(name: string): Promise<void> {
-  if (name.startsWith("-") || (await git(["check-ref-format", "--branch", name])) === null) {
+  // `--branch` expands `@{-N}` from some reflog: only a name that comes back unchanged is one.
+  if (name.startsWith("-") || (await git(["check-ref-format", "--branch", name])) !== name) {
     throw new Error(`${name} is not a valid branch name`);
   }
 }
