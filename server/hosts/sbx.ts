@@ -20,6 +20,9 @@ export type SbxRunner = (args: string[], options?: RunOptions) => Promise<SbxRes
 
 const CREDENTIAL_NAME = /(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|ACCESS_KEY|PRIVATE_KEY)/i;
 
+/** The user's SSH agent: sbx would forward it into the VMs. */
+const AGENT_NAMES = new Set(["SSH_AUTH_SOCK", "SSH_AGENT_PID"]);
+
 /**
  * The daemon's environment without credentials, pointed at the sandbox-host instance. Nothing in it
  * reaches a VM: sbx starts guests with their own environment, and B gets only what the launcher
@@ -28,7 +31,7 @@ const CREDENTIAL_NAME = /(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|ACCESS_KEY|P
 export function hostSbxEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(base)) {
-    if (!CREDENTIAL_NAME.test(name)) env[name] = value;
+    if (!CREDENTIAL_NAME.test(name) && !AGENT_NAMES.has(name)) env[name] = value;
   }
   return {
     ...env,

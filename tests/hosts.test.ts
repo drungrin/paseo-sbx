@@ -8,12 +8,20 @@ import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
-import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/instance";
+import {
+  applyInstanceSettings,
+  ensureInstance,
+  globalAllows,
+  instanceReady,
+  instanceSecured,
+  parsePolicyRules,
+  setInstanceReady,
+} from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
-import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
@@ -27,6 +35,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  // Module state: a test that fails halfway must not leave the next ones waiting or refused.
+  setInstanceReady(Promise.resolve());
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -67,7 +77,17 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
 
 describe("sbx environment", () => {
   it("isolates the instance's state, config and cache and drops credentials", () => {
-    const env = hostSbxEnv(paths, { PATH: "/bin", PASEO_PASSWORD: "secret", GH_TOKEN: "t", HOME: "/h", XDG_CACHE_HOME: "/shared" });
+    const env = hostSbxEnv(paths, {
+      PATH: "/bin",
+      PASEO_PASSWORD: "secret",
+      GH_TOKEN: "t",
+      HOME: "/h",
+      XDG_CACHE_HOME: "/shared",
+      SSH_AUTH_SOCK: "/run/user/1000/ssh-agent",
+      SSH_AGENT_PID: "123",
+    });
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    expect(env.SSH_AGENT_PID).toBeUndefined();
     expect(env.XDG_STATE_HOME).toBe(paths.sbxState);
     expect(env.XDG_CONFIG_HOME).toBe(paths.sbxConfig);
     expect(env.XDG_CACHE_HOME).toBe(paths.sbxCache);
@@ -111,6 +131,7 @@ describe("instance policy", () => {
     let initialized = false;
     const run: SbxRunner = async (args) => {
       calls.push(args);
+      if (args[0] === "settings") return ok("false\n");
       if (args[1] === "init") {
         initialized = true;
         return ok();
@@ -121,14 +142,114 @@ describe("instance policy", () => {
     expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
   });
 
+  /** An sbx whose settings remember what was set, with a few failures on demand. */
+  function statefulSbx(initial: Record<string, string>) {
+    const stored = new Map(Object.entries(initial));
+    const state = { sandboxes: [] as object[], restartFails: false, failSet: null as string | null, ls: null as string | null, calls: [] as string[] };
+    const run: SbxRunner = async (args) => {
+      state.calls.push(args.join(" "));
+      if (args[0] === "settings" && args[1] === "get") return ok(`${stored.get(args[2]) ?? ""}\n`);
+      if (args[0] === "settings" && args[1] === "set") {
+        if (args[2] === state.failSet) return { code: 1, stdout: "", stderr: "cannot write settings" };
+        stored.set(args[2], args[3]);
+        return ok();
+      }
+      if (args[0] === "ls") return ok(state.ls ?? JSON.stringify(state.sandboxes));
+      if (args[0] === "daemon") return state.restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
+      return ok();
+    };
+    return { run, stored, state };
+  }
+
+  const pending = () => join(root, "pending");
+
+  it("keeps the user's SSH agent and browser out of the VMs: stops the running ones, writes, restarts", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
+    sbx.state.sandboxes = [
+      { name: "paseo-host-a-0000000a", status: "running" },
+      { name: "paseo-host-b-0000000b", status: "exited" },
+    ];
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
+    expect(sbx.state.calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "ls --json",
+      "stop paseo-host-a-0000000a",
+      "settings set ssh.agentForwardingEnabled false",
+      "daemon restart",
+    ]);
+    expect(existsSync(pending())).toBe(false);
+    sbx.state.calls.length = 0;
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(false);
+    expect(sbx.state.calls).toEqual(["settings get ssh.agentForwardingEnabled", "settings get browser.enabled"]);
+  });
+
+  it("restarts again after a failure between the first write and the restart", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "true" });
+    sbx.state.failSet = "browser.enabled";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/cannot write settings/);
+    expect(sbx.stored.get("ssh.agentForwardingEnabled")).toBe("false");
+    expect(existsSync(pending())).toBe(true);
+
+    sbx.state.failSet = null;
+    sbx.state.restartFails = true;
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/did not come back/);
+    expect(existsSync(pending())).toBe(true);
+
+    // The stored values match now; only the marker says sandboxd still runs with the old ones.
+    sbx.state.restartFails = false;
+    sbx.state.calls.length = 0;
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
+    expect(sbx.state.calls).toContain("daemon restart");
+    expect(existsSync(pending())).toBe(false);
+  });
+
+  it("writes nothing on an sbx ls it cannot read", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
+    sbx.state.ls = JSON.stringify({ sandboxes: [] });
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/unexpected format/);
+    sbx.state.ls = "Update available\n[]";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/sbx ls --json returned invalid JSON: Update available/);
+    expect(sbx.state.calls.filter((call) => call.startsWith("settings set") || call === "daemon restart")).toEqual([]);
+  });
+
+  it("holds creations until the instance is secured, and refuses them if it could not be", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    const run: SbxRunner = async () => ok(rules());
+    let done = false;
+    const checking = ensureInstance(run).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done).toBe(false);
+    secure();
+    await checking;
+    setInstanceReady(Promise.reject(new Error("sandboxd did not come back")));
+    await expect(ensureInstance(run)).rejects.toThrow(/could not be secured \(sandboxd did not come back\)/);
+  });
+
+  it("tries again after a failed attempt", async () => {
+    let attempts = 0;
+    const secure = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("the keyring is locked");
+    };
+    setInstanceReady(secure(), secure);
+    await expect(instanceReady()).rejects.toThrow(/keyring is locked/);
+    await expect(instanceReady()).resolves.toBeUndefined();
+    expect(attempts).toBe(2);
+    expect(instanceSecured()).toBe(true);
+  });
+
   it("refuses an instance with a global allow", async () => {
-    const run: SbxRunner = async () =>
-      ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
+    const run: SbxRunner = async (args) =>
+      args[0] === "settings"
+        ? ok("false")
+        : ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
     await expect(ensureInstance(run)).rejects.toThrow(/global allow rules.*app\.example\.com/);
   });
 
   it("refuses an instance without a global deny", async () => {
-    const run: SbxRunner = async () => ok(JSON.stringify({ rules: [] }));
+    const run: SbxRunner = async (args) => (args[0] === "settings" ? ok("false") : ok(JSON.stringify({ rules: [] })));
     await expect(ensureInstance(run)).rejects.toThrow(/does not deny by default/);
   });
 
@@ -423,6 +544,20 @@ describe("B", () => {
     daemons.stopAll();
   });
 
+  it("launches no B while the instance is not secured, whoever asks", () => {
+    const children: EventEmitter[] = [];
+    let secured = false;
+    const logged: string[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", (message) => logged.push(message), () => secured);
+    daemons.start(record());
+    expect(children).toHaveLength(0);
+    expect(logged[0]).toMatch(/not secured yet/);
+    secured = true;
+    daemons.start(record());
+    expect(children).toHaveLength(1);
+    daemons.stopAll();
+  });
+
   it("starts once when asked during a pending restart", () => {
     vi.useFakeTimers();
     const children: EventEmitter[] = [];
@@ -546,6 +681,7 @@ describe("provisioning", () => {
       if (args[0] === "policy" && args[1] === "ls") {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
+      if (args[0] === "settings") return ok("false");
       if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
@@ -764,7 +900,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy")).toEqual([]);
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings")).toEqual([]);
     } finally {
       process.env.PATH = path;
     }
@@ -1116,6 +1252,55 @@ exec "${realGit}" "$@"
       await observer.tick(10 * 60 * 60_000);
       expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
     });
+  });
+
+  it("starts no B until the instance is secured at plugin start", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    const order: string[] = [];
+    let restartFails = true;
+    deps.run = async (args) => {
+      calls.push(args);
+      if (args[0] === "settings" && args[1] === "get") return ok("true");
+      if (args[0] === "ls") return ok("[]");
+      if (args[0] === "daemon") {
+        order.push("daemon restart");
+        return restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
+      }
+      return ok();
+    };
+    daemons.start.mockImplementation(() => order.push("B started"));
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/could not be secured at plugin start.*did not come back/);
+    // Start tries the settings again; still failing, it is refused.
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).rejects.toThrow(/could not be secured/);
+    expect(order).toEqual(["daemon restart", "daemon restart"]);
+
+    // Once a retry succeeds, Start goes on.
+    restartFails = false;
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).resolves.toMatchObject({ state: "active", error: null });
+    expect(order).toEqual(["daemon restart", "daemon restart", "daemon restart", "B started"]);
+  });
+
+  it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    let started = false;
+    const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
+    const prepared = await prepareHost({ source: repo });
+    const creation = createHost(deps, hostsApi, { source: repo }, prepared);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toBe(false);
+    expect(daemons.start).not.toHaveBeenCalled();
+    // Waiting, the creation has written nothing yet; Cancel ends the wait.
+    expect(readRecord(paths, prepared.name)).toBeNull();
+    expect(cancelCreation(prepared.name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls.filter((args) => args[0] !== "settings")).toEqual([]);
+    secure();
+    await starting;
+    expect(started).toBe(true);
   });
 
   it("registers its RPCs", () => {

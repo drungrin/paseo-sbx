@@ -17,6 +17,7 @@ import { reconcileRecreatingMarkers } from "./server/state";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
+import { instanceSecured } from "./server/hosts/instance";
 import { HostObserver } from "./server/hosts/observer";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
@@ -75,7 +76,8 @@ export default function contribute(server: PluginServerContext) {
   const hostDeps: HostDeps = {
     paths: hosts,
     run: sbxRunner(hosts),
-    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime),
+    // Every launch of B goes through the instance check, whoever asks for it.
+    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime, undefined, instanceSecured),
     paseoInstall: () => findPaseoInstall(),
     readGateway: () => readGateway(),
     freePort: freeLoopbackPort,

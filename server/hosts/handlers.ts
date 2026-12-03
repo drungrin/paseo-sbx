@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   cancelHostRpc,
@@ -11,6 +12,7 @@ import {
 } from "../../shared/hosts";
 import { runOperation } from "../operations";
 import type { HostObserver } from "./observer";
+import { applyInstanceSettings, setInstanceReady } from "./instance";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, updateRecord } from "./records";
@@ -80,10 +82,11 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
 }
 
 /**
- * Plugin start: the Paseo copy the VMs mount follows this daemon's install (an upgrade or a node
- * switch reaches every B as it starts again), a creation the previous process left half done is
- * marked failed (its pieces stay for Remove to clean), and B daemons of active sandbox hosts start
- * again. Returns once they are started; a failure stays with its host.
+ * Plugin start: a creation the previous process left half done is marked failed (its pieces stay
+ * for Remove to clean); the instance's settings keep the user's SSH agent and browser out of the
+ * VMs (creations and Starts wait for this, and no B starts if it fails); the Paseo copy the VMs
+ * mount follows this daemon's install (an upgrade or a node switch reaches every B as it starts
+ * again); and B daemons of active sandbox hosts start again. A failure stays with its host.
  */
 export async function startHostRuntime(deps: HostDeps): Promise<void> {
   // Before anything awaits: once RPCs can run, a provisioning record may be a live creation.
@@ -94,6 +97,27 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }
+  }
+  // The instance's settings first: no B may run on a sandboxd that forwards the user's SSH agent.
+  const secure = () => applyInstanceSettings(deps.run, join(deps.paths.root, "instance-restart-pending"));
+  const secured = secure();
+  setInstanceReady(secured, secure);
+  try {
+    if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
+  } catch (error) {
+    // Shown with each host: its VM may be stopped and its B is not started; Start tries again.
+    const why = `the sandbox instance could not be secured at plugin start, so this host was not started: ${error instanceof Error ? error.message : error}`;
+    for (const record of listRecords(deps.paths)) {
+      if (record.state === "active") {
+        try {
+          updateRecord(deps.paths, record.name, { error: why });
+        } catch {
+          // the warning below still says it
+        }
+      }
+    }
+    console.warn(`[paseo-sbx] securing the sandbox instance, sandbox hosts not started: ${error instanceof Error ? error.message : error}`);
+    return;
   }
   try {
     const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall());
