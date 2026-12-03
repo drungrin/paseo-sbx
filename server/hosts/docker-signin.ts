@@ -94,7 +94,8 @@ export function startDockerSignIn(spawnLogin: LoginSpawner, onSignedIn: () => vo
     child.stdout?.on("data", read);
     child.stderr?.on("data", read);
     child.on("error", (error) => end("failed", `could not run sbx login (${error.message})`));
-    child.on("exit", (code) => {
+    // `close`, not `exit`: sbx's last error line may still be on its way through the pipe.
+    child.on("close", (code) => {
       if (code === 0) end("done", null);
       else end("failed", lastError(output) ?? `sbx login exited (code ${code ?? "signal"})`);
     });

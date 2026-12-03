@@ -16,9 +16,11 @@ import { Step } from "./mcp";
 export function DockerSignInSection({ theme }: { theme: Theme }) {
   const status = useDockerStatus();
   const { start, cancel } = useDockerSignIn();
-  const [copied, setCopied] = useState<"link" | "code" | null>(null);
+  // What was copied, for which sign-in: a new code never shows as copied already.
+  const [copiedFor, setCopied] = useState<{ id: string; what: "link" | "code" } | null>(null);
   const flow = status.data?.signIn ?? null;
   const waiting = flow?.state === "waiting";
+  const copied = copiedFor && copiedFor.id === flow?.id ? copiedFor.what : null;
   if (!waiting && status.data?.signedIn !== false) {
     return status.data?.problem ? (
       <Note theme={theme} tone="warning">{`Cannot tell whether the sandbox instance is signed in to Docker: ${status.data.problem}`}</Note>
@@ -26,7 +28,7 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
   }
   const copy = (value: string, what: "link" | "code") =>
     void copyText(value)
-      .then(() => setCopied(what))
+      .then(() => setCopied(flow ? { id: flow.id, what } : null))
       .catch(() => setCopied(null));
   return (
     <Section
@@ -57,11 +59,12 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
             </Text>
             <Actions>
               <Button theme={theme} small label={copied === "code" ? "Copied" : "Copy code"} onPress={() => copy(flow.code ?? "", "code")} />
-              <Button theme={theme} small kind="quiet" label="Cancel" busy={cancel.isPending} onPress={() => cancel.mutate()} />
             </Actions>
           </Step>
           <Text style={text(theme, 12, "400", true)}>This screen goes on by itself once Docker confirms.</Text>
         </>
+      ) : waiting ? (
+        <Text style={text(theme, 13, "400", true)}>Waiting for Docker's sign-in page…</Text>
       ) : (
         <>
           {flow?.state === "failed" ? <Note theme={theme} tone="danger">{flow.error ?? "The sign-in failed."}</Note> : null}
@@ -77,6 +80,14 @@ export function DockerSignInSection({ theme }: { theme: Theme }) {
           </Actions>
         </>
       )}
+      {waiting ? (
+        <>
+          {cancel.error ? <Note theme={theme} tone="danger">{errorMessage(cancel.error)}</Note> : null}
+          <Actions>
+            <Button theme={theme} small kind="quiet" label="Cancel" busy={cancel.isPending} onPress={() => cancel.mutate()} />
+          </Actions>
+        </>
+      ) : null}
     </Section>
   );
 }

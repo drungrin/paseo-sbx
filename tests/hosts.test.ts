@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
-import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
+import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
@@ -130,6 +130,16 @@ describe("sbx environment", () => {
     expect(result.stderr).toMatch(/too long/);
     writeFileSync(paths.sbxStateLink, "");
     expect(() => ensureSbxStateLink(paths)).toThrow(/is not the sandbox instance's state link/);
+  });
+
+  it("runs no sbx for a B when the state link is refused, and says why", async () => {
+    writeFileSync(paths.sbxStateLink, "");
+    const child = sbxSpawner(paths, "false")(["exec", "x"]);
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/state link: .* is not the sandbox instance's state link/);
   });
 
   it("calls back on Cancel only once sbx has exited", async () => {
@@ -1607,6 +1617,60 @@ exec "${realGit}" "$@"
     expect(allows).toEqual([["paseo-host-a-0000000a", "a.example"]]);
   });
 
+  it("brings the held-back hosts up when the Docker sign-in ends, and tells the sign-in state", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    let lsFails: string | null = null;
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") {
+        if (lsFails) return { code: 1, stdout: "", stderr: lsFails };
+        return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" };
+      }
+      return base(args, options);
+    };
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    const login = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => login as never,
+    );
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null });
+
+    const shown = handlers.get("hosts.docker-sign-in")!({}, {});
+    login.stdout.emit("data", Buffer.from("Your one-time device confirmation code is: ABCD-EF12\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n"));
+    expect(await shown).toMatchObject({ state: "waiting", code: "ABCD-EF12" });
+    signedIn = true;
+    login.emit("close", 0);
+    await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
+    expect(instanceSecured()).toBe(true);
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" } });
+    lsFails = "connection refused";
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: null, problem: expect.stringMatching(/connection refused/) });
+  });
+
+  it("secures the instance once when a sign-in ends during a Start's retry", async () => {
+    let releaseStop!: () => void;
+    const stopping = new Promise<void>((resolve) => (releaseStop = resolve));
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") return ok(JSON.stringify([{ name: "paseo-host-a-0000000a", status: "running" }]));
+      if (args[0] === "stop") await stopping;
+      return base(args, options);
+    };
+    const first = bringUpHosts(deps);
+    const second = bringUpHosts(deps);
+    releaseStop();
+    await Promise.all([first, second]);
+    expect(calls.filter((args) => args[0] === "daemon")).toHaveLength(1);
+    expect(calls.filter((args) => args[0] === "stop")).toHaveLength(1);
+    expect(instanceSecured()).toBe(true);
+  });
+
   it("registers its RPCs", () => {
     const handled: string[] = [];
     registerHostHandlers(
@@ -1642,7 +1706,7 @@ describe("Docker sign-in", () => {
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),
       kill: vi.fn(() => {
-        child.emit("exit", null);
+        child.emit("close", null);
         return true;
       }),
     });
@@ -1665,7 +1729,7 @@ describe("Docker sign-in", () => {
     expect(view).toMatchObject({ state: "waiting", code: "ABCD-EF12", url: "https://login.docker.com/activate?user_code=ABCD-EF12" });
     expect(await startDockerSignIn(spawnLogin, onSignedIn)).toMatchObject({ id: view.id, state: "waiting" });
     expect(spawnLogin).toHaveBeenCalledTimes(1);
-    child.emit("exit", 0);
+    child.emit("close", 0);
     expect(dockerSignInView()).toMatchObject({ id: view.id, state: "done", error: null });
     expect(onSignedIn).toHaveBeenCalledTimes(1);
   });
@@ -1676,8 +1740,12 @@ describe("Docker sign-in", () => {
     const failed = startDockerSignIn(() => failing as never, vi.fn());
     failing.stderr.emit("data", Buffer.from("error: auth login failed: access denied\n"));
     failing.emit("exit", 1);
+    // The process has exited, but its error line is read until the pipes close.
+    expect(dockerSignInView()).toMatchObject({ state: "waiting" });
+    failing.emit("close", 1);
     expect(await failed).toMatchObject({ state: "failed", error: "auth login failed: access denied" });
 
+    // Cancelled before sbx showed any page: the start ends too.
     const cancelled = fakeLogin();
     const waiting = startDockerSignIn(() => cancelled as never, vi.fn());
     expect(cancelDockerSignIn()).toBe(true);

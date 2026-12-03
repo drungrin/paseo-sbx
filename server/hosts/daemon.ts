@@ -95,8 +95,13 @@ export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
   return (args) => {
     try {
       ensureSbxStateLink(paths);
-    } catch {
-      // sbx then fails to reach sandboxd, and the supervisor logs it and tries again.
+    } catch (error) {
+      // sbx is not run on a state path refused: a process that fails at once with why, which the
+      // supervisor logs before trying again.
+      const why = `the sandbox instance's state link: ${error instanceof Error ? error.message : error}\n`;
+      return spawn(process.execPath, ["-e", "process.stderr.write(process.argv[1]); process.exit(1)", why], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
     }
     return spawn(command, args, { env: hostSbxEnv(paths), stdio: ["ignore", "ignore", "pipe"] });
   };

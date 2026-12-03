@@ -142,35 +142,43 @@ let secured = true;
 let retry: (() => Promise<unknown>) | null = null;
 let failed = false;
 
-/** True once the instance's settings are known to be applied: B may be launched. */
+/**
+ * True once the instance is secured: its settings applied and its own Docker sign-in there. B may
+ * be launched.
+ */
 export function instanceSecured(): boolean {
   return secured;
 }
 
 /**
- * Settles once the instance's settings are applied; rejects with why they could not be. After a
- * failure, the next call tries again (a passing glitch, such as a keyring not yet unlocked at boot,
- * does not lock creations out until Paseo restarts).
+ * Settles once the instance is secured; rejects with why it could not be. After a failure, the next
+ * call tries again (a Docker sign-in the user has since completed, or a passing glitch, does not
+ * lock creations out until Paseo restarts).
  */
 export function instanceReady(): Promise<void> {
   if (failed && retry) setInstanceReady(retry(), retry);
   return ready;
 }
 
-/** Plugin start hands over its settings work, and how to run it again after a failure. */
+/**
+ * Plugin start (and the end of a Docker sign-in) hands over the securing work, and how to run it
+ * again after a failure. Only the latest work counts: one handed over earlier that ends later does
+ * not change the outcome.
+ */
 export function setInstanceReady(work: Promise<unknown>, again: (() => Promise<unknown>) | null = null): void {
   secured = false;
   failed = false;
   retry = again;
-  ready = work.then(
+  const mine: Promise<void> = work.then(
     () => {
-      secured = true;
+      if (ready === mine) secured = true;
     },
     (error: unknown) => {
-      failed = true;
+      if (ready === mine) failed = true;
       throw new Error(`the sandbox instance could not be secured (${error instanceof Error ? error.message : error})`);
     },
   );
+  ready = mine;
   // A rejection is reported where it is awaited; keep it from counting as unhandled here.
   ready.catch(() => undefined);
 }

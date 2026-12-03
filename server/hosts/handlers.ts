@@ -174,6 +174,28 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
 
 const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
 
+let securing: Promise<boolean> | null = null;
+
+/**
+ * Applies the instance's settings and checks its Docker sign-in; whether it restarted sandboxd. One
+ * at a time: a call while one runs (the end of a sign-in during a Start's retry) shares it, so no
+ * two of them stop the VMs and restart sandboxd together.
+ */
+function secureInstance(deps: HostDeps): Promise<boolean> {
+  securing ??= (async () => {
+    const restarted = await applyInstanceSettings(
+      deps.run,
+      join(deps.paths.root, "instance-restart-pending"),
+      join(deps.paths.root, "instance-environment"),
+    );
+    await requireDockerSignIn(deps.run);
+    return restarted;
+  })().finally(() => {
+    securing = null;
+  });
+  return securing;
+}
+
 /**
  * The instance is secured (its settings keep the user's SSH agent and browser out of the VMs, and it
  * is signed in to Docker with its own sign-in; creations and Starts wait for this, and no B starts
@@ -183,15 +205,7 @@ const NOT_STARTED = "the sandbox instance could not be secured, so this host was
  */
 export async function bringUpHosts(deps: HostDeps): Promise<void> {
   // The instance first: no B may run on a sandboxd that forwards the user's SSH agent.
-  const secure = async () => {
-    const restarted = await applyInstanceSettings(
-      deps.run,
-      join(deps.paths.root, "instance-restart-pending"),
-      join(deps.paths.root, "instance-environment"),
-    );
-    await requireDockerSignIn(deps.run);
-    return restarted;
-  };
+  const secure = () => secureInstance(deps);
   const secured = secure();
   setInstanceReady(secured, secure);
   try {
@@ -224,7 +238,7 @@ export async function bringUpHosts(deps: HostDeps): Promise<void> {
       const current = record.error?.startsWith(NOT_STARTED) ? updateRecord(deps.paths, record.name, { error: null }) : record;
       resumeHosts(deps, [current]);
     } catch (error) {
-      console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
+      console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);
     }
   }
 }

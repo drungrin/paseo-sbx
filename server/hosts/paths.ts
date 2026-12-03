@@ -87,7 +87,11 @@ export function ensureSbxStateLink(paths: HostPaths): void {
     const current = linkTarget(link);
     if (current === paths.sbxState) return;
     if (current !== null) rmSync(link);
-    if (!existsSync(join(link, ".."))) throw new Error(`no runtime folder for the sandbox instance's state link ${link}`);
+    if (!existsSync(join(link, ".."))) {
+      throw new Error(
+        `no runtime folder for the sandbox instance's state link ${link} (set XDG_RUNTIME_DIR to a short folder only you can write to)`,
+      );
+    }
     try {
       symlinkSync(paths.sbxState, link);
       return;
