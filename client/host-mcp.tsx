@@ -69,7 +69,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
                 />
                 <ConfirmButton
                   label="Remove"
-                  confirmLabel={`Remove ${server.name} for every repository`}
+                  confirmLabel={`Remove ${server.name}${server.auth === "api-key" ? " and its key" : ""} for every repository`}
                   small
                   busy={remove.isPending && remove.variables === server.name}
                   onConfirm={() => remove.mutate(server.name)}

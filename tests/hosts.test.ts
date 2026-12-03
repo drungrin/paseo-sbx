@@ -714,11 +714,29 @@ describe("MCP", () => {
     await expect(removeHostMcp({ paths, run }, "exa", { "/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
     expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
     await removeHostMcp({ paths, run }, "exa", { "/src/a": [] });
-    expect(calls.slice(-2)).toEqual([
+    expect(calls.slice(-3)).toEqual([
       ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
       ["mcp", "rm", "exa", "--force"],
+      ["secret", "ls", "--json"],
     ]);
-    expect(calls.some((args) => args[0] === "secret")).toBe(false);
+  });
+
+  it("removes a server's API key and the other secrets sbx keeps for it, and no one else's", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = ok(JSON.stringify({
+      secrets: [
+        { scope: "global", type: "service", name: "mcp:exa:api-key" },
+        { scope: "global", type: "service", name: "mcp:exa:api-key:endpoint" },
+        { scope: "global", type: "service", name: "mcp:exa2:api-key" },
+        { scope: "global", type: "service", name: "github" },
+      ],
+    }));
+    await removeHostMcp({ paths, run }, "exa", {});
+    expect(calls.filter((args) => args[1] === "rm")).toEqual([
+      ["mcp", "rm", "exa", "--force"],
+      ["secret", "rm", "mcp:exa:api-key", "-f"],
+      ["secret", "rm", "mcp:exa:api-key:endpoint", "-f"],
+    ]);
   });
 
   it("loads the others when sbx refuses one, and reports the refusal", async () => {
@@ -800,7 +818,7 @@ describe("MCP", () => {
 
   it("gives the sign-in commands the instance's environment", () => {
     expect(instanceEnv(paths)).toBe(
-      `XDG_STATE_HOME=${paths.sbxState} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache}`,
+      `XDG_STATE_HOME=${paths.sbxStateLink} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache} DBUS_SESSION_BUS_ADDRESS=unix:path=${paths.noBus}`,
     );
   });
 });

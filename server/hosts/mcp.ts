@@ -254,9 +254,9 @@ export async function reconcileMcp(
 }
 
 /**
- * Removes a server from the sandbox-host instance. Refused while a repository still loads it (turn
- * it off there first, which unloads it from its sandboxes). Its API key (`mcp:<name>:api-key`) stays
- * in sbx's secrets.
+ * Removes a server from the sandbox-host instance, with the secrets sbx keeps for it (`mcp:<name>:…`,
+ * its API key among them) in the instance's own store. Refused while a repository still loads it
+ * (turn it off there first, which unloads it from its sandboxes).
  */
 export async function removeHostMcp(
   deps: { paths: HostPaths; run: SbxRunner },
@@ -274,17 +274,25 @@ export async function removeHostMcp(
     }
   }
   await sbxOk(deps.run, ["mcp", "rm", name, "--force"], `sbx mcp rm ${name}`);
+  const listed = JSON.parse((await sbxOk(deps.run, ["secret", "ls", "--json"], "sbx secret ls")) || "{}") as {
+    secrets?: Array<{ scope?: string; name?: string }>;
+  };
+  const own = (listed.secrets ?? []).filter((secret) => (secret.scope ?? "global") === "global" && secret.name?.startsWith(`mcp:${name}:`));
+  for (const secret of own) {
+    await sbxOk(deps.run, ["secret", "rm", secret.name!, "-f"], `sbx secret rm ${secret.name}`);
+  }
 }
 
 function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./:=@-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The environment that points `sbx` at the sandbox-host instance, as a command prefix. */
+/** The environment that points `sbx` at the sandbox-host instance, as a command prefix (`hostSbxEnv`). */
 export function instanceEnv(paths: HostPaths): string {
   return [
-    `XDG_STATE_HOME=${shellQuote(paths.sbxState)}`,
+    `XDG_STATE_HOME=${shellQuote(paths.sbxStateLink)}`,
     `XDG_CONFIG_HOME=${shellQuote(paths.sbxConfig)}`,
     `XDG_CACHE_HOME=${shellQuote(paths.sbxCache)}`,
+    `DBUS_SESSION_BUS_ADDRESS=${shellQuote(`unix:path=${paths.noBus}`)}`,
   ].join(" ");
 }
