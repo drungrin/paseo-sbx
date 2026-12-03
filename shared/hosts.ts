@@ -297,3 +297,57 @@ export const removeHostSecretRpc = defineRpc({
   input: z.object({ name: z.string(), service: secretServiceSchema }),
   output: z.object({ removed: z.boolean() }),
 });
+
+const hostPortSchema = z.object({
+  hostIp: z.string(),
+  hostPort: z.number().int(),
+  sandboxPort: z.number().int(),
+  protocol: z.string(),
+  /** B's own publication, through which this daemon reaches the host: never unpublished here. */
+  paseo: z.boolean(),
+});
+export type HostPort = z.infer<typeof hostPortSchema>;
+
+const hostDetailsSchema = z.object({
+  /** Whether sbx has the sandbox; null when `sbx ls` could not tell. */
+  exists: z.boolean().nullable(),
+  /** sbx's status ("running", "stopped", ...). */
+  status: z.string().nullable(),
+  cpus: z.number().nullable(),
+  memoryMiB: z.number().nullable(),
+  /** The image the VM runs. */
+  image: z.string().nullable(),
+  /** Host disk the sandbox takes beyond the shared image: its filesystem's changes and its Docker volume. */
+  disk: z.object({ filesystemBytes: z.number().nullable(), dockerBytes: z.number().nullable() }).nullable(),
+  /** Published ports; a stopped VM lists none (sbx keeps them and publishes them again when it starts). */
+  ports: z.array(hostPortSchema),
+  /** sbx calls that failed: their part of the view is empty. */
+  problems: z.array(z.string()),
+});
+export type HostDetails = z.infer<typeof hostDetailsSchema>;
+
+/** A sandbox host as sbx sees it now (status, resources, image, disk, ports); never starts its VM. */
+export const hostDetailsRpc = defineRpc({
+  name: "hosts.details",
+  input: z.object({ name: z.string() }),
+  output: hostDetailsSchema,
+});
+
+const portInput = z.object({
+  name: z.string(),
+  sandboxPort: z.number().int().min(1).max(65535),
+  hostPort: z.number().int().min(1).max(65535),
+});
+
+/** Publishes a port of an active sandbox host's VM on this host's loopback, at the port chosen. */
+export const publishHostPortRpc = defineRpc({
+  name: "hosts.port-publish",
+  input: portInput,
+  output: operationViewSchema,
+});
+
+export const unpublishHostPortRpc = defineRpc({
+  name: "hosts.port-unpublish",
+  input: portInput,
+  output: operationViewSchema,
+});

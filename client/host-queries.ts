@@ -1,5 +1,5 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   addHostMcpRpc,
   cancelHostRpc,
@@ -9,16 +9,19 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostDetailsRpc,
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
   listHostsRpc,
+  publishHostPortRpc,
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
   setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
+  unpublishHostPortRpc,
 } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { saveSettings, useAwaitOperation } from "./queries";
@@ -80,6 +83,11 @@ export function useCancelHost() {
   });
 }
 
+/** After a Start, Stop or Remove: the list, and the detail (status, ports) of the host it changed. */
+function invalidateHost(client: QueryClient) {
+  return Promise.all([client.invalidateQueries({ queryKey: ["hosts"] }), client.invalidateQueries({ queryKey: ["host-details"] })]);
+}
+
 export interface StartedSandboxHost {
   name: string;
   serverId: string | null;
@@ -93,7 +101,7 @@ export function useStartHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => (await awaitOperation(await start({ name }))) as unknown as StartedSandboxHost,
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -103,7 +111,7 @@ export function useStopHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await stop({ name })),
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -113,7 +121,7 @@ export function useRemoveHost() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await remove({ name })),
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    onSettled: () => invalidateHost(client),
   });
 }
 
@@ -250,5 +258,43 @@ export function useRemoveHostSecret() {
   return useMutation({
     mutationFn: (input: Parameters<typeof remove>[0]) => remove(input),
     onSettled: () => client.invalidateQueries({ queryKey: ["host-secrets"] }),
+  });
+}
+
+/** A sandbox host as sbx sees it (status, resources, image, disk, ports), while its detail is shown. */
+export function useHostDetails(name: string | null) {
+  const get = useRpc(hostDetailsRpc);
+  return useQuery({
+    queryKey: ["host-details", name],
+    queryFn: () => get({ name: name! }),
+    enabled: name !== null,
+    // Three quick sbx calls (ls, inspect, df); Publish, Unpublish, Start, Stop and Remove refresh it at once.
+    refetchInterval: 15_000,
+  });
+}
+
+export interface PortInput {
+  name: string;
+  sandboxPort: number;
+  hostPort: number;
+}
+
+export function usePublishHostPort() {
+  const publish = useRpc(publishHostPortRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: PortInput) => awaitOperation(await publish(input)),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
+  });
+}
+
+export function useUnpublishHostPort() {
+  const unpublish = useRpc(unpublishHostPortRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: PortInput) => awaitOperation(await unpublish(input)),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
   });
 }

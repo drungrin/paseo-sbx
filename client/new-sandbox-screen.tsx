@@ -1,16 +1,13 @@
 import { useProject, useProjects, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
-import { CANCELLING } from "../shared/hosts";
+import { View } from "react-native";
 import type { HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
-import { Actions, Button, Choice, ConfirmButton, Field, ListRow, Note, Section, text, type Theme } from "./kit";
+import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
 import { DockerSignInSection } from "./docker-signin";
-import { HostMcpSection } from "./host-mcp";
-import { HostNetworkSection } from "./host-network";
-import { HostSecretsSection } from "./host-secrets";
-import { useCancelHost, useCreateHost, useDockerStatus, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
+import { InProgressSection } from "./hosts-screen";
+import { useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
 function parseCount(value: string, min: number): number | null | "invalid" {
@@ -39,7 +36,7 @@ function ProjectChoice({ project, selected, onPick, theme }: { project: ProjectR
  * "New sandbox workspace": picks a repository on this host and a branch, creates a sandbox host
  * for it (a VM with its own Paseo), and opens the new workspace there. Creations run on the
  * server, so their steps survive leaving this screen; the new workspace opens by itself only while
- * the screen stays open (otherwise Open in the list below), so a creation never pulls the user
+ * the screen stays open (otherwise Open on the Sandbox hosts screen), so a creation never pulls the user
  * away from what they went on to do.
  */
 export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScreenProps) {
@@ -50,17 +47,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [newBranch, setNewBranch] = useState("");
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
-  // The sandbox host whose section (Network, MCP or Secrets) is open, and which one.
-  const [panel, setPanel] = useState<{ name: string; kind: "network" | "mcp" | "secrets" } | null>(null);
-  const togglePanel = (name: string, kind: "network" | "mcp" | "secrets") =>
-    setPanel(panel?.name === name && panel.kind === kind ? null : { name, kind });
   const create = useCreateHost();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
-  const cancel = useCancelHost();
-  const remove = useRemoveHost();
-  const start = useStartHost();
-  const stop = useStopHost();
   // Without its own Docker sign-in, the sandbox instance refuses to create anything.
   const docker = useDockerStatus();
 
@@ -103,18 +92,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   }
 
   const hosts = records.data?.hosts ?? [];
-  const inFlight = hosts.filter((record) => record.state === "provisioning" || record.state === "failed");
-  const existing = hosts
-    .filter((record) => record.state === "active" || record.state === "stopped")
-    .sort((a, b) => b.createdAt - a.createdAt);
-  const archived = hosts.filter((record) => record.state === "archived").sort((a, b) => b.createdAt - a.createdAt);
-  // An archived host keeps its VM, its rules, its MCP set and its secrets: each section opens on it too.
-  const panelRecord = [...existing, ...archived].find((record) => record.name === panel?.name) ?? null;
-  // Start opens the workspace it brings back, like a creation, while the screen is open.
-  const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });
-  const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
-  // One Start or Stop at a time: the screen follows (and opens) the result of the last one only.
-  const lifecycleBusy = start.isPending || stop.isPending;
 
   return (
     <Frame
@@ -122,7 +99,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       description="A workspace in its own Docker Sandboxes VM, served by a Paseo inside it. The VM gets a clone of the repository's committed files; your working copy is not touched."
       notes={[
         "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
-        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone shown under the sandbox, then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
+        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone (shown in the host's Details on the Sandbox hosts screen), then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
         "Network is closed except for the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
       ]}
       compact={layout.compact}
@@ -237,201 +214,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
       ) : null}
 
-      {inFlight.length > 0 ? (
-        <Section title="In progress" theme={theme}>
-          {inFlight.map((record, index) => (
-            <ListRow
-              key={record.name}
-              first={index === 0}
-              title={`${baseName(record.source)}/${record.branch}`}
-              detail={
-                <Text style={text(theme, 12, "400", record.state !== "failed")}>
-                  {record.state === "failed"
-                    ? `Failed: ${record.error ?? "unknown error"}`
-                    : record.creating
-                      ? `${record.step ?? "Working"}…`
-                      : "Stopped before it finished: remove what is left."}
-                </Text>
-              }
-              aside={
-                record.creating ? (
-                  <Button
-                    label={record.step === CANCELLING ? "Cancelling" : "Cancel"}
-                    small
-                    busy={busy(cancel, record.name) || record.step === CANCELLING}
-                    onPress={() => cancel.mutate(record.name)}
-                    theme={theme}
-                  />
-                ) : (
-                  <ConfirmButton
-                    label="Remove"
-                    confirmLabel="Remove what is left"
-                    small
-                    busy={busy(remove, record.name)}
-                    onConfirm={() => remove.mutate(record.name)}
-                    theme={theme}
-                  />
-                )
-              }
-              theme={theme}
-            />
-          ))}
-          {cancel.error ? <Note tone="danger" theme={theme}>{errorMessage(cancel.error)}</Note> : null}
-        </Section>
-      ) : null}
-
-      {existing.length > 0 ? (
-        <Section title="Sandbox hosts" theme={theme}>
-          {existing.map((record, index) => (
-            <ListRow
-              key={record.name}
-              first={index === 0}
-              title={`${baseName(record.source)}/${record.branch}`}
-              detail={`${record.state === "stopped" ? "Stopped · " : ""}staging clone: ${record.staging}${record.error ? ` · ${record.error}` : ""}`}
-              aside={
-                <>
-                  {record.state === "stopped" ? (
-                    <Button
-                      label="Start"
-                      small
-                      busy={busy(start, record.name)}
-                      disabled={lifecycleBusy && !busy(start, record.name)}
-                      onPress={() => startAndOpen(record.name)}
-                      theme={theme}
-                    />
-                  ) : (
-                    <>
-                      {record.serverId && record.workspaceId ? (
-                        <Button label="Open" small onPress={() => open(record)} theme={theme} />
-                      ) : null}
-                      <Button
-                        label="Stop"
-                        small
-                        busy={busy(stop, record.name)}
-                        disabled={lifecycleBusy && !busy(stop, record.name)}
-                        onPress={() => stop.mutate(record.name)}
-                        theme={theme}
-                      />
-                    </>
-                  )}
-                  <Button
-                    label="Network"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "network" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "network")}
-                    theme={theme}
-                  />
-                  <Button
-                    label="MCP"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "mcp" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "mcp")}
-                    theme={theme}
-                  />
-                  <Button
-                    label="Secrets"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "secrets")}
-                    theme={theme}
-                  />
-                  <ConfirmButton
-                    label="Remove"
-                    confirmLabel="Remove the VM and its work"
-                    small
-                    busy={busy(remove, record.name)}
-                    onConfirm={() => remove.mutate(record.name)}
-                    theme={theme}
-                  />
-                </>
-              }
-              theme={theme}
-            />
-          ))}
-          <Note theme={theme}>
-            Stop keeps everything and frees the VM's memory; one without agents stops by itself after the keep-alive (plugin
-            settings). Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you
-            want to keep first (How this works, at the bottom of this screen).
-          </Note>
-        </Section>
-      ) : null}
-
-      {panelRecord && panel?.kind === "network" ? (
-        <HostNetworkSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
-      ) : null}
-      {panelRecord && panel?.kind === "mcp" ? (
-        <HostMcpSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
-      ) : null}
-      {panelRecord && panel?.kind === "secrets" ? (
-        <HostSecretsSection key={panelRecord.name} record={panelRecord} theme={theme} onClose={() => setPanel(null)} />
-      ) : null}
-
-      {archived.length > 0 ? (
-        <Section title="Archived sandboxes" theme={theme}>
-          {archived.map((record, index) => (
-            <ListRow
-              key={record.name}
-              first={index === 0}
-              title={`${baseName(record.source)}/${record.branch}`}
-              detail={`All its workspaces were archived · staging clone: ${record.staging}${record.error ? ` · ${record.error}` : ""}`}
-              aside={
-                <>
-                  <Button
-                    label="Restore"
-                    small
-                    busy={busy(start, record.name)}
-                    disabled={lifecycleBusy && !busy(start, record.name)}
-                    onPress={() => startAndOpen(record.name)}
-                    theme={theme}
-                  />
-                  <Button
-                    label="Network"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "network" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "network")}
-                    theme={theme}
-                  />
-                  <Button
-                    label="MCP"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "mcp" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "mcp")}
-                    theme={theme}
-                  />
-                  <Button
-                    label="Secrets"
-                    small
-                    kind={panel?.name === record.name && panel.kind === "secrets" ? "primary" : "secondary"}
-                    onPress={() => togglePanel(record.name, "secrets")}
-                    theme={theme}
-                  />
-                  <ConfirmButton
-                    label="Remove"
-                    confirmLabel="Remove the VM and its work"
-                    small
-                    busy={busy(remove, record.name)}
-                    onConfirm={() => remove.mutate(record.name)}
-                    theme={theme}
-                  />
-                </>
-              }
-              theme={theme}
-            />
-          ))}
-          <Note theme={theme}>Restore starts the VM and opens the workspace on its clone again, with its agents' history.</Note>
-        </Section>
-      ) : null}
-      {start.error ? (
-        <Note tone="danger" theme={theme}>
-          Starting {start.variables}: {errorMessage(start.error)}
-        </Note>
-      ) : null}
-      {stop.error ? (
-        <Note tone="danger" theme={theme}>
-          Stopping {stop.variables}: {errorMessage(stop.error)}
-        </Note>
-      ) : null}
-      {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
+      <InProgressSection hosts={hosts} theme={theme} />
+      <Note theme={theme}>
+        Your sandbox hosts, with Start, Stop, Remove, their ports, network, MCP servers, secrets and disk, are on the Sandbox
+        hosts screen (sidebar).
+      </Note>
     </Frame>
   );
 }
