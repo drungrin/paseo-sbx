@@ -4,12 +4,24 @@ A Paseo plugin that gives each sandboxed workspace its own [Docker Sandboxes](ht
 
 > [!WARNING]
 > **Not a security boundary against a hostile agent, yet.** An agent in a sandbox host controls
-> that VM, the Paseo daemon in it included: the VM's user has `sudo` and Docker. The Paseo app
-> (0.18) trusts every connected host, so a hostile agent can reach your own daemon, and through
-> it your host, through the app. Sandbox hosts guard against an agent's mistakes and keep projects
-> apart; they do not stop an agent that sets out to escape. Run them with agents and code you would
-> run on the host itself. The fix needs Paseo to treat a host as untrusted; until it does, this
-> warning stands. Tracked in [#2](https://github.com/drungrin/paseo-sbx/issues/2).
+> that VM, the Paseo daemon in it included: the VM's user has `sudo` and Docker. Paseo has no way
+> to mark a connected host as untrusted, so a hostile agent can still try to reach your own daemon,
+> and through it your host, through the app. Two paths stay open in Paseo 0.19:
+>
+> - **Plugins of a sandbox host.** The plugin starts each sandbox's daemon with plugins off, so a
+>   sandbox host has no plugin of its own. Since 0.19 the app asks once per host and plugin before
+>   it runs a plugin's code. A prompt to allow a plugin of a sandbox host means an agent turned
+>   plugins on there: block it. Keep the app's prompt on (a General setting turns it off).
+> - **Agent tools.** Since 0.19 Paseo's agent tools are on by default, and their orchestration
+>   tools reach every connected host, sandbox hosts included: your daemon's agents can start and
+>   prompt agents in a sandbox and read their replies, which a hostile agent can word to steer
+>   them. Turn the Orchestration group off (Settings → Host → Tools & prompts) unless you want
+>   your daemon's agents to work with sandbox hosts.
+>
+> Sandbox hosts guard against an agent's mistakes and keep projects apart; they do not stop an
+> agent that sets out to escape. Run them with agents and code you would run on the host itself.
+> The fix needs Paseo to treat a host as untrusted; until it does, this warning stands. Tracked in
+> [#2](https://github.com/drungrin/paseo-sbx/issues/2).
 
 ## What it shows
 
@@ -42,7 +54,7 @@ A second sidebar item, for every sandbox host of this daemon.
 ## Requirements
 
 - Linux host. Developed with `sbx` 0.54; the sbx behaviour the plugin relies on was checked with that version.
-- Paseo 0.18 or later, with the daemon running from an npm install of `@getpaseo/cli` (a node prefix with `bin/node` and the CLI). Each VM mounts a copy of that install to run its Paseo; the desktop app's bundled runtime has none, and creation then fails with "no Paseo CLI install next to …". Developed with Paseo 0.18.2.
+- Paseo 0.18 or later, with the daemon running from an npm install of `@getpaseo/cli` (a node prefix with `bin/node` and the CLI). Each VM mounts a copy of that install to run its Paseo; the desktop app's bundled runtime has none, and creation then fails with "no Paseo CLI install next to …". Developed with Paseo 0.18.2 and used with 0.19.0. Paseo 0.19 needs Node 22.16 or later, and the VMs run your install's own Node.
 - A short `XDG_RUNTIME_DIR` (the usual `/run/user/<uid>`): the plugin keeps a link to its sbx state there, so that sbx binds its sockets inside it (sbx 0.54 shares one socket link between every instance whose socket path would pass 104 characters).
 - A Docker account to sign the plugin's sbx instance in, once (below). Your own `sbx login` does not count: the instance keeps its own sign-in.
 
@@ -131,7 +143,7 @@ There are no other mounts: your home, your Claude config and your other projects
 
   **Remove** deletes the VM, with its clone, agents and history, and the staging clone: fetch what you want to keep first.
 - **The clone's other branches.** Only the branch you picked and the tags have refs in the VM, but objects of the repository's other branches are in the clone's pack: an agent that looks can read them.
-- **A web app in the VM** opens through **Ports**: publish its port on a port of this host, then **Open**. In the VM it must listen on `0.0.0.0`, not `127.0.0.1`. sbx keeps the publication while the VM is stopped and brings it back on Start.
+- **A web app in the VM** opens through **Ports**: publish its port on a port of this host, then **Open**. In the VM it must listen on `0.0.0.0`, not `127.0.0.1`. sbx keeps the publication while the VM is stopped and brings it back on Start. Paseo 0.19's desktop app also opens browser tabs on hosts reached through another host, sandbox hosts included; that path was not checked with this plugin yet.
 - **A destination the agent needs** shows under **Blocked** in **Network**, with **Allow**, which adds it to the repository's rules. Never allow your Paseo daemon's port or a whole host address: the VM could then reach this host.
 - **Where an agent's login comes from**: with a Claude gateway in your Claude settings whose token is in `env.ANTHROPIC_AUTH_TOKEN` (or that takes none), nothing more is needed. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Without a gateway, store an `anthropic` secret for the sandbox in **Secrets**.
 
