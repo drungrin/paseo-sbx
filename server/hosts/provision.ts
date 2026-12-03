@@ -7,7 +7,7 @@ import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from ".
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance } from "./instance";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { ensurePaseoLink } from "./paseo-install";
+import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
 import { hostName, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
@@ -150,8 +150,8 @@ async function removeRegistration(hosts: HostsApi, registrationId: string): Prom
 
 /**
  * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
- * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with this
- * daemon's Paseo install mounted read-only, the gateway secret, B started with a fresh home and
+ * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
+ * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, the gateway secret, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the clone. The record shows the
  * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
  * of the undo fails, the record stays as failed so Remove can finish it.
@@ -174,7 +174,7 @@ export async function createHost(
   creating.set(name, controller);
   try {
     await ensureInstance(deps.run);
-    const paseoLink = ensurePaseoLink(deps.paths, deps.paseoInstall());
+    const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
@@ -215,13 +215,13 @@ export async function createHost(
       const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
       if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
       if (input.cpus) create.push("--cpus", String(input.cpus));
-      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoLink}:ro`);
+      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoRuntime}:ro`);
       await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
 
       step("Checking the VM's mounts");
       const problems = mountProblems(
         inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-        [{ path: paseoLink, readOnly: true }],
+        [{ path: paseoRuntime, readOnly: true }],
       );
       if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
@@ -340,30 +340,113 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
 }
 
 /**
- * Starts a sandbox host's B (and its VM) and re-enables its registration. Only a complete host
- * starts: one whose creation or removal failed is removed and created again. If this Start brought
- * B up and a step fails, B is stopped (no restarts in the background) and the record keeps the
- * error; a B that was already running is left as it was.
+ * Starts a sandbox host's B (and its VM, which `sbx exec` starts) and re-enables its registration.
+ * An archived host also has its clone's workspace opened again (B brings back the archived one, with
+ * its agents' history; seen with Paseo 0.18.2), since none is left open. Only a complete
+ * host starts: one whose creation or removal failed is removed and created again. If this Start
+ * brought the host up and a step fails, it is taken down again (B, the VM, the registration) and
+ * keeps its stopped or archived state (an active one becomes stopped), with the error; a B that was
+ * already running is left as it was.
  */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
-  if ((record.state !== "active" && record.state !== "stopped") || !record.registrationId) {
+  const startable = record.state === "active" || record.state === "stopped" || record.state === "archived";
+  if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
   const wasRunning = deps.daemons.isRunning(name);
+  const registrationId = record.registrationId;
+  let workspaceId = record.workspaceId;
   try {
     deps.daemons.start(record);
     await deps.waitHealthy(record.port);
-    await hosts.update(record.registrationId, { enabled: true });
+    await hosts.update(registrationId, { enabled: true });
+    if (record.state === "archived") {
+      await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);
+      const b = await hosts.client(record.serverId);
+      try {
+        workspaceId = (await b.workspaces.open({ cwd: record.staging })).id;
+      } finally {
+        await b.dispose().catch(() => undefined);
+      }
+    }
   } catch (error) {
     if (!wasRunning) {
-      deps.daemons.stop(name);
-      updateRecord(deps.paths, name, { state: "stopped", error: `starting it: ${message(error)}` });
+      // `sbx exec` started the VM and B in it: the host goes back down, and an active one whose B
+      // was not running is stopped now (Start is offered for it).
+      const down = await takeDown(deps, hosts, name, registrationId);
+      if (!down.vmStopped) deps.daemons.start(record);
+      updateRecord(deps.paths, name, {
+        // A VM that would not stop is still running: it stays active, B supervised, so Stop and
+        // the observer can try again.
+        state: !down.vmStopped ? "active" : record.state === "active" ? "stopped" : record.state,
+        error: [`starting it: ${message(error)}`, ...down.left].join("; "),
+      });
     }
     throw error;
   }
-  return updateRecord(deps.paths, name, { state: "active", error: null });
+  return updateRecord(deps.paths, name, { state: "active", workspaceId, error: null });
+}
+
+/**
+ * Stops B and the VM and, once the VM is down, disables the registration; returns what it could not
+ * do and whether the VM stopped.
+ */
+async function takeDown(
+  deps: HostDeps,
+  hosts: HostsApi,
+  name: string,
+  registrationId: string | null,
+): Promise<{ left: string[]; vmStopped: boolean }> {
+  const left: string[] = [];
+  deps.daemons.stop(name);
+  try {
+    await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  } catch (error) {
+    left.push(`stopping the VM: ${message(error)}`);
+    return { left, vmStopped: false };
+  }
+  if (registrationId) {
+    try {
+      await hosts.update(registrationId, { enabled: false });
+    } catch (error) {
+      left.push(`disabling its registration: ${message(error)}`);
+    }
+  }
+  return { left, vmStopped: true };
+}
+
+/**
+ * Stops a sandbox host: B, the VM (`sbx stop`; disks, clone and B's history stay) and its
+ * registration, disabled so the app does not keep trying it. `archived` marks one whose workspaces
+ * were all archived, which Start opens again.
+ */
+export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to: "stopped" | "archived" = "stopped"): Promise<HostRecord> {
+  const record = readRecord(deps.paths, name);
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  if (record.state !== "active" && !(record.state === "stopped" && to === "archived")) {
+    throw new Error(`sandbox host ${name} is ${record.state}: only a running one stops`);
+  }
+  // B first: its supervisor would start the VM again once `sbx stop` ended its session.
+  deps.daemons.stop(name);
+  try {
+    await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  } catch (error) {
+    // Still running: B is supervised again and the record says why it did not stop.
+    if (record.state === "active") deps.daemons.start(record);
+    updateRecord(deps.paths, name, { error: `stopping the VM: ${message(error)}` });
+    throw error;
+  }
+  let stopped = updateRecord(deps.paths, name, { state: to, workspaceId: to === "archived" ? null : record.workspaceId, error: null });
+  if (record.registrationId) {
+    try {
+      await hosts.update(record.registrationId, { enabled: false });
+    } catch (error) {
+      stopped = updateRecord(deps.paths, name, { error: `disabling its registration: ${message(error)}` });
+    }
+  }
+  return stopped;
 }
 
 /** At plugin start, without `paseo`: B daemons of active sandbox hosts run again. */

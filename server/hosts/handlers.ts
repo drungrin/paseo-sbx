@@ -1,7 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc, startHostRpc } from "../../shared/hosts";
+import {
+  cancelHostRpc,
+  createHostRpc,
+  hostBranchesRpc,
+  listHostsRpc,
+  reconcileHostsRpc,
+  removeHostRpc,
+  startHostRpc,
+  stopHostRpc,
+} from "../../shared/hosts";
 import { runOperation } from "../operations";
-import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, type HostDeps } from "./provision";
+import type { HostObserver } from "./observer";
+import { syncPaseoRuntime } from "./paseo-install";
+import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, updateRecord } from "./records";
 import { inspectSource, listBranches } from "./staging";
 
@@ -13,10 +24,12 @@ function checkedName(name: string): string {
 /**
  * Sandbox-host RPCs. Creation can outlast a plugin RPC (first image download), so it runs as an
  * operation the client polls with `operation.get`; the operation's target is the sandbox's name,
- * and its record shows the current step.
+ * and its record shows the current step. Every handler that gets `paseo` hands this daemon's API to
+ * the observer.
  */
-export function registerHostHandlers(server: PluginServerContext, deps: HostDeps): void {
+export function registerHostHandlers(server: PluginServerContext, deps: HostDeps, observer: HostObserver): void {
   server.handle(createHostRpc, async (input, { paseo }) => {
+    observer.attach(paseo.hosts);
     const prepared = await prepareHost(input);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
@@ -35,36 +48,63 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
     if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
     return { root: info.root, current: info.branch, branches, uncommitted: info.uncommitted };
   });
-  server.handle(listHostsRpc, async () => ({
-    hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })),
-  }));
-  server.handle(startHostRpc, async ({ name }, { paseo }) =>
-    runOperation("start-host", checkedName(name), async () => {
+  server.handle(listHostsRpc, async (_input, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return { hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })) };
+  });
+  server.handle(reconcileHostsRpc, async (_input, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return { watching: observer.watching };
+  });
+  server.handle(startHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("start-host", checkedName(name), async () => {
       const record = await startHost(deps, paseo.hosts, name);
+      return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
+    });
+  });
+  server.handle(stopHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("stop-host", checkedName(name), async () => {
+      const record = await stopHost(deps, paseo.hosts, name);
       return { name: record.name };
-    }),
-  );
-  server.handle(removeHostRpc, async ({ name }, { paseo }) =>
-    runOperation("remove-host", checkedName(name), async () => {
+    });
+  });
+  server.handle(removeHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("remove-host", checkedName(name), async () => {
       await removeHost(deps, paseo.hosts, name);
       return { name };
-    }),
-  );
+    });
+  });
 }
 
 /**
- * Plugin start: a creation the previous process left half done is marked failed (its pieces stay
- * for Remove to clean), and B daemons of active sandbox hosts start again.
+ * Plugin start: the Paseo copy the VMs mount follows this daemon's install (an upgrade or a node
+ * switch reaches every B as it starts again), a creation the previous process left half done is
+ * marked failed (its pieces stay for Remove to clean), and B daemons of active sandbox hosts start
+ * again. Returns once they are started; a failure stays with its host.
  */
-export function startHostRuntime(deps: HostDeps): void {
+export async function startHostRuntime(deps: HostDeps): Promise<void> {
+  // Before anything awaits: once RPCs can run, a provisioning record may be a live creation.
+  for (const record of listRecords(deps.paths)) {
+    if (record.state !== "provisioning" || isCreating(record.name)) continue;
+    try {
+      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  try {
+    const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall());
+    if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's install`);
+  } catch (error) {
+    console.warn(`[paseo-sbx] updating the sandbox hosts' Paseo copy: ${error instanceof Error ? error.message : error}`);
+  }
   // One host's trouble stays with it: the rest of the plugin starts anyway.
   for (const record of listRecords(deps.paths)) {
     try {
-      if (record.state === "provisioning") {
-        updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
-      } else {
-        resumeHosts(deps, [record]);
-      }
+      resumeHosts(deps, [record]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }

@@ -18,10 +18,11 @@ export interface HostPaths {
   /** One JSON record per sandbox host. */
   recordsDir: string;
   /**
-   * Link to this daemon's Paseo install (node + @getpaseo/cli), mounted read-only in every VM. Its
-   * name ends without a digit: sbx 0.54 mounts `<path ending in .0>:ro` writable.
+   * Copy of this daemon's Paseo install (node + @getpaseo/cli), kept by `syncPaseoRuntime` and
+   * mounted read-only in every VM. Its name ends without a digit: sbx 0.54 mounts
+   * `<path ending in .0>:ro` writable.
    */
-  paseoLink: string;
+  paseoRuntime: string;
   locksDir: string;
 }
 
@@ -34,7 +35,7 @@ export function hostPaths(env: NodeJS.ProcessEnv = process.env, home = homedir()
     sbxCache: join(root, "sbx", "cache"),
     stagingDir: join(root, "staging"),
     recordsDir: join(root, "records"),
-    paseoLink: join(root, "paseo-runtime"),
+    paseoRuntime: join(root, "paseo-runtime"),
     locksDir: join(root, "locks"),
   };
 }

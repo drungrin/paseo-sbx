@@ -34,6 +34,7 @@ interface Draft {
   cpus: string;
   dockerDiskGiB: string;
   idleHoldHours: string;
+  hostKeepAliveMinutes: string;
   githubHttps: boolean;
   starship: boolean;
   psiPercent: string;
@@ -83,6 +84,7 @@ function toDraft(values: SandboxSettings): Draft {
     cpus: String(values.cpus),
     dockerDiskGiB: String(values.dockerDiskGiB),
     idleHoldHours: String(values.idleHoldHours),
+    hostKeepAliveMinutes: String(values.hostKeepAliveMinutes),
     githubHttps: values.githubHttps,
     starship: values.starship,
     psiPercent: String(values.memoryAlert.psiPercent),
@@ -111,6 +113,10 @@ function fromDraft(draft: Draft, base: SandboxSettings): SandboxSettings | strin
   if (!(Number.isInteger(dockerDiskGiB) && dockerDiskGiB >= 0)) return "Docker disk must be a whole number of GiB (0 = sbx's).";
   const idleHoldHours = Number(draft.idleHoldHours);
   if (!(draft.idleHoldHours.trim() !== "" && idleHoldHours >= 0)) return "Idle agents' VMs: hours must be 0 or more (0 = until archived).";
+  const hostKeepAliveMinutes = Number(draft.hostKeepAliveMinutes);
+  if (!(draft.hostKeepAliveMinutes.trim() !== "" && Number.isInteger(hostKeepAliveMinutes) && hostKeepAliveMinutes >= 0)) {
+    return "Sandbox hosts: minutes must be a whole number, 0 or more (0 = keep running).";
+  }
   const psiPercent = Number(draft.psiPercent);
   const availablePercent = Number(draft.availablePercent);
   if (!(psiPercent >= 1 && psiPercent <= 100)) return "The pressure threshold must be between 1 and 100.";
@@ -137,6 +143,7 @@ function fromDraft(draft: Draft, base: SandboxSettings): SandboxSettings | strin
     cpus,
     dockerDiskGiB,
     idleHoldHours,
+    hostKeepAliveMinutes,
     githubHttps: draft.githubHttps,
     starship: draft.starship,
     memoryAlert: { psiPercent, availablePercent },
@@ -286,6 +293,12 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
             hint="Paseo closes an idle agent's runtime after an hour, which would stop its VM and what runs there. The plugin keeps the VM running while the agent is not archived, for at most this long after its last turn."
             initialValue={draft.idleHoldHours}
             onChangeText={update("idleHoldHours")}
+          />
+          <SettingsInput
+            label="Keep sandbox hosts running without agents (minutes, 0 = always)"
+            hint="A sandbox host (New sandbox workspace) whose agents are all archived stops its VM after this long; Start brings it back. One whose workspaces are all archived is archived after two minutes."
+            initialValue={draft.hostKeepAliveMinutes}
+            onChangeText={update("hostKeepAliveMinutes")}
           />
         </SettingsCard>
       </SettingsSection>

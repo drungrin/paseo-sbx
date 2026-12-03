@@ -1,6 +1,9 @@
 import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { DOCKER_ICON } from "./client/docker-icon";
+import { useRpc } from "@getpaseo/plugin/client";
+import { useEffect } from "react";
+import { reconcileHostsRpc } from "./shared/hosts";
 import { sandboxTerminalRpc } from "./shared/rpc";
 import { NewSandboxScreen } from "./client/new-sandbox-screen";
 import { SandboxesScreen } from "./client/sandboxes-screen";
@@ -17,8 +20,22 @@ function SandboxesItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   );
 }
 
-/** Beside New workspace: a workspace in its own VM, served by a Paseo inside it. */
+/**
+ * Beside New workspace: a workspace in its own VM, served by a Paseo inside it. Mounted whenever
+ * the sidebar is, it also hands this daemon's API to the plugin (`hosts.reconcile`), which needs
+ * it to stop idle sandbox hosts and archive emptied ones.
+ */
 function NewSandboxItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const reconcile = useRpc(reconcileHostsRpc);
+  useEffect(() => {
+    // Idempotent; repeated so a plugin process that restarted under a mounted sidebar gets it too.
+    const send = () => {
+      reconcile({}).catch((error: unknown) => console.warn(`[paseo-sbx] handing the API to the sandbox host observer: ${error}`));
+    };
+    send();
+    const timer = setInterval(send, 60_000);
+    return () => clearInterval(timer);
+  }, [reconcile]);
   return (
     <SidebarRow
       icon="Container"

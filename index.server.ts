@@ -17,6 +17,7 @@ import { reconcileRecreatingMarkers } from "./server/state";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
+import { HostObserver } from "./server/hosts/observer";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
@@ -74,14 +75,15 @@ export default function contribute(server: PluginServerContext) {
   const hostDeps: HostDeps = {
     paths: hosts,
     run: sbxRunner(hosts),
-    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoLink),
+    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime),
     paseoInstall: () => findPaseoInstall(),
     readGateway: () => readGateway(),
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
   };
-  registerHostHandlers(server, hostDeps);
-  startHostRuntime(hostDeps);
+  const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
+  registerHostHandlers(server, hostDeps, hostObserver);
+  void startHostRuntime(hostDeps);
 
   // A changed MCP choice reaches the existing sandboxes at once, one change after another. The
   // choices at startup are only recorded: launches bring each sandbox to them (the wrapper).
@@ -117,6 +119,7 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     releaseHolds();
     cancelAllSignIns();
+    hostObserver.stop();
     hostDeps.daemons.stopAll();
   };
 }

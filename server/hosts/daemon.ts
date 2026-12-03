@@ -46,16 +46,16 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 }
 
 /**
- * `sbx exec` arguments that run B in the foreground: the daemon's own Paseo install (read-only
- * mount), the VM's tools, B's password from the VM, and the gateway URL and placeholder. Nothing
+ * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, and the gateway URL and placeholder. Nothing
  * from this daemon's environment.
  */
-export function daemonArgs(record: HostRecord, paseoLink: string): string[] {
+export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const env: string[] = [];
   if (record.gatewayBaseUrl) env.push("-e", `ANTHROPIC_BASE_URL=${record.gatewayBaseUrl}`);
   if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
   const script = [
-    `export PATH="${paseoLink}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
+    `export PATH="${paseoRuntime}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",
@@ -106,7 +106,7 @@ export class HostDaemons {
 
   constructor(
     private readonly spawner: Spawner,
-    private readonly paseoLink: string,
+    private readonly paseoRuntime: string,
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
   ) {}
 
@@ -144,7 +144,7 @@ export class HostDaemons {
     const entry = this.wanted.get(name);
     if (!entry || entry.child) return;
     const started = Date.now();
-    const child = this.spawner(daemonArgs(entry.record, this.paseoLink));
+    const child = this.spawner(daemonArgs(entry.record, this.paseoRuntime));
     entry.child = child;
     let stderr = "";
     child.stderr?.on("data", (chunk: Buffer) => {

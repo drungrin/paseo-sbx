@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
@@ -10,9 +10,10 @@ import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
-import { ensurePaseoLink, findPaseoInstall } from "../server/hosts/paseo-install";
+import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
+import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
@@ -449,19 +450,67 @@ describe("B", () => {
 });
 
 describe("Paseo install", () => {
-  it("finds the install next to node and links it under a name sbx mounts correctly", () => {
-    const install = join(root, "node", "24.20.0");
-    mkdirSync(join(install, "bin"), { recursive: true });
-    writeFileSync(join(install, "bin", "node"), "");
-    mkdirSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
-    writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin", "paseo"), "");
+  function fakeInstall(dir: string, version: string): string {
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    writeFileSync(join(dir, "bin", "node"), `node for ${version}`, { mode: 0o755 });
+    const cli = join(dir, "lib", "node_modules", "@getpaseo", "cli");
+    mkdirSync(join(cli, "bin"), { recursive: true });
+    writeFileSync(join(cli, "bin", "paseo"), version, { mode: 0o755 });
+    writeFileSync(join(cli, "package.json"), JSON.stringify({ version }));
+    writeFileSync(join(cli, `only-in-${version}`), "");
+    return dir;
+  }
+
+  it("finds the install next to node", () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     expect(findPaseoInstall(join(install, "bin", "node"))).toBe(install);
     expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
-    const link = ensurePaseoLink(paths, install);
-    expect(link).toMatch(/paseo-runtime$/);
-    expect(realpathSync(link)).toBe(install);
-    ensurePaseoLink(paths, join(root, "node"));
-    expect(realpathSync(link)).toBe(join(root, "node"));
+  });
+
+  it("refreshes the copy when only the node binary changed", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    await syncPaseoRuntime(paths, install);
+    writeFileSync(join(install, "bin", "node"), "a rebuilt node, longer than before", { mode: 0o755 });
+    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
+  });
+
+  it("removes what an unfinished copy of another process left", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    mkdirSync(join(paths.paseoRuntime, ".next-99999", "lib"), { recursive: true });
+    await syncPaseoRuntime(paths, install);
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
+  it("syncs the copy once when asked twice at the same time", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
+    expect(results.map((result) => result.changed)).toEqual([true, false]);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
+  it("keeps a copy of the install that follows it, under a name sbx mounts correctly", async () => {
+    // The first layout was a link to the install.
+    mkdirSync(dirname(paths.paseoRuntime), { recursive: true });
+    symlinkSync(root, paths.paseoRuntime);
+    const first = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    const synced = await syncPaseoRuntime(paths, first);
+    expect(synced).toEqual({ dir: paths.paseoRuntime, changed: true });
+    expect(paths.paseoRuntime).toMatch(/paseo-runtime$/);
+    expect(lstatSync(paths.paseoRuntime).isDirectory()).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
+    expect(statSync(join(paths.paseoRuntime, "bin", "node")).mode & 0o111).not.toBe(0);
+    expect((await syncPaseoRuntime(paths, first)).changed).toBe(false);
+
+    // A node switch: the old prefix is gone, the copy follows the new one.
+    const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
+    rmSync(first, { recursive: true });
+    expect((await syncPaseoRuntime(paths, second)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
+    const cli = join(paths.paseoRuntime, "lib", "node_modules", "@getpaseo", "cli");
+    expect(existsSync(join(cli, "only-in-0.18.2"))).toBe(false);
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
   });
 });
 
@@ -478,7 +527,10 @@ describe("provisioning", () => {
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
     const install = join(root, "install");
-    mkdirSync(install);
+    mkdirSync(join(install, "bin"), { recursive: true });
+    writeFileSync(join(install, "bin", "node"), "");
+    mkdirSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
+    writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
     calls = [];
     inspectMounts = [];
     rmResult = ok();
@@ -553,14 +605,14 @@ describe("provisioning", () => {
   }
 
   it("creates, verifies, starts and registers a sandbox host", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const created = await createHost(deps, hostsApi, { source: repo, memoryMiB: 2048 });
     const name = nameOf();
     const create = calls.find((args) => args[0] === "create")!;
     expect(create).toEqual(
       expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
     );
-    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoLink}:ro`]);
+    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
     expect(calls.flat()).not.toContain("sk-real");
     expect(hostsApi.added).toEqual([
       {
@@ -587,7 +639,7 @@ describe("provisioning", () => {
   });
 
   it("undoes everything when sbx mounts differently than asked", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: "/mangled", read_only: false }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: "/mangled", read_only: false }];
     await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/differently than asked/);
     const name = nameOf();
     expect(calls).toContainEqual(["rm", "-f", name]);
@@ -598,7 +650,7 @@ describe("provisioning", () => {
   });
 
   it("removes the registration when B never comes online", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     hostsApi.status = "error";
     await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/did not come online/);
     expect(hostsApi.removed).toEqual(["hst_1"]);
@@ -608,7 +660,7 @@ describe("provisioning", () => {
   });
 
   it("keeps the record failed when the undo cannot remove the VM", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: "/mangled", read_only: false }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: "/mangled", read_only: false }];
     rmResult = { code: 1, stdout: "", stderr: "timed out" };
     await expect(createHost(deps, hostsApi, { source: repo, cpus: 0 })).rejects.toThrow(/differently than asked/);
     const name = nameOf();
@@ -619,7 +671,7 @@ describe("provisioning", () => {
   it("removes and starts a recorded sandbox host", async () => {
     const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
     mkdirSync(staging, { recursive: true });
-    writeRecord(paths, record({ registrationId: "hst_1", gatewayPlaceholder: "sbx-cs-PH1", state: "stopped" }));
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", gatewayPlaceholder: "sbx-cs-PH1", state: "stopped" }));
     const started = await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
     expect(started.state).toBe("active");
     await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
@@ -645,7 +697,7 @@ describe("provisioning", () => {
   });
 
   it("leaves a running creation to Cancel, which undoes it", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     let healthy!: () => void;
     deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
     const creation = createHost(deps, hostsApi, { source: repo });
@@ -732,7 +784,7 @@ exec "${realGit}" "$@"
   });
 
   it("cuts a new branch in the clone only, and names the host after it", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const created = await createHost(deps, hostsApi, { source: repo, newBranch: "feat/try" });
     expect(created.record.branch).toBe("feat/try");
     expect(gitRun(created.record.staging, "branch", "--show-current")).toBe("feat/try");
@@ -749,7 +801,7 @@ exec "${realGit}" "$@"
   });
 
   it("removes the registration when the record cannot take it", async () => {
-    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const add = hostsApi.add.bind(hostsApi);
     hostsApi.add = async (input) => {
       const added = await add(input);
@@ -775,7 +827,7 @@ exec "${realGit}" "$@"
   });
 
   it("leaves a B that was already running alone when Start fails", async () => {
-    writeRecord(paths, record({ registrationId: "hst_1" }));
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
     daemons.isRunning = () => true;
     hostsApi.update = async () => {
       throw new Error("no such host");
@@ -785,12 +837,12 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
   });
 
-  it("starts the other hosts when one record cannot be written at plugin start", () => {
+  it("starts the other hosts when one record cannot be written at plugin start", async () => {
     writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning" }));
     writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active" }));
     chmodSync(paths.recordsDir, 0o500);
     try {
-      expect(() => startHostRuntime(deps)).not.toThrow();
+      await expect(startHostRuntime(deps)).resolves.toBeUndefined();
     } finally {
       chmodSync(paths.recordsDir, 0o700);
     }
@@ -803,7 +855,7 @@ exec "${realGit}" "$@"
       await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/remove it and create it again/);
     }
     expect(daemons.start).not.toHaveBeenCalled();
-    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1" }));
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
     deps.waitHealthy = async () => {
       throw new Error("B did not answer");
     };
@@ -812,19 +864,273 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "stopped", error: expect.stringContaining("did not answer") });
   });
 
-  it("marks an interrupted creation failed and resumes active hosts at start", () => {
+  it("stops a host: its VM, B and registration, keeping its workspace", async () => {
+    const updates: unknown[] = [];
+    hostsApi.update = async (...args: unknown[]) => {
+      updates.push(args);
+      return {} as never;
+    };
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", workspaceId: "ws_1" }));
+    const stopped = await stopHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(stopped).toMatchObject({ state: "stopped", workspaceId: "ws_1" });
+    expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates).toEqual([["hst_1", { enabled: false }]]);
+    await expect(stopHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/only a running one stops/);
+    expect((await stopHost(deps, hostsApi, "paseo-host-app-0123abcd", "archived")).workspaceId).toBeNull();
+  });
+
+  it("starts an archived host: registration enabled, online, then its workspace opened again", async () => {
+    const steps: string[] = [];
+    hostsApi.status = "offline";
+    hostsApi.update = async (...args: unknown[]) => {
+      steps.push(`update ${JSON.stringify(args)}`);
+      hostsApi.status = "online";
+      return {} as never;
+    };
+    hostsApi.client = (async () => ({
+      workspaces: {
+        async open(input: unknown) {
+          steps.push(`open ${JSON.stringify(input)}`);
+          return { id: "ws_2" };
+        },
+      },
+      async dispose() {},
+    })) as never;
+    writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
+    const started = await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(started).toMatchObject({ state: "active", workspaceId: "ws_2" });
+    expect(steps).toEqual([`update ["hst_1",{"enabled":true}]`, `open {"cwd":"${record().staging}"}`]);
+    expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("takes a host whose Start failed down again, keeping its state", async () => {
+    const updates: unknown[] = [];
+    hostsApi.update = async (...args: unknown[]) => {
+      updates.push(args);
+      return {} as never;
+    };
+    hostsApi.client = (async () => {
+      throw new Error("B is not answering");
+    }) as never;
+    writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/not answering/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "archived", error: expect.stringContaining("not answering") });
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+
+    calls.length = 0;
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+
+    // An active host whose B was not running (between restarts) becomes stopped, so Start is offered.
+    calls.length = 0;
+    updates.length = 0;
+    writeRecord(paths, record({ state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+  });
+
+  it("keeps a host whose failed Start could not stop its VM active and supervised", async () => {
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps supervising a host whose VM would not stop", async () => {
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(stopHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/timed out/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a creation that started meanwhile alone at plugin start", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    await startHostRuntime(deps);
+    const name = nameOf();
+    expect(readRecord(paths, name)?.state).toBe("provisioning");
+    healthy();
+    await expect(creation).resolves.toMatchObject({ record: { state: "active" } });
+  });
+
+  it("marks an interrupted creation failed, refreshes the Paseo copy and resumes active hosts at start", async () => {
     writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning" }));
     writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active" }));
-    startHostRuntime(deps);
+    await startHostRuntime(deps);
+    expect(existsSync(join(paths.paseoRuntime, ".stamp.json"))).toBe(true);
     expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("failed");
     expect(daemons.start).toHaveBeenCalledTimes(1);
     expect(daemons.start.mock.calls[0][0].name).toBe("paseo-host-b-0000000b");
   });
 
+  describe("observer", () => {
+    function observe(activity: Record<string, HostActivity | Error>, keepAlive = 30) {
+      const stops: Array<[string, string]> = [];
+      const observer = new HostObserver(
+        deps,
+        async () => keepAlive,
+        async (_hosts, serverId) => {
+          const found = activity[serverId];
+          if (found instanceof Error) throw found;
+          return found;
+        },
+        60_000,
+        () => undefined,
+      );
+      deps.run = async (args) => {
+        calls.push(args);
+        if (args[0] === "stop") stops.push([args[1], readRecord(paths, args[1])?.state ?? "?"]);
+        return ok();
+      };
+      observer.attach(hostsApi);
+      observer.stop();
+      return { observer, stops };
+    }
+
+    it("archives a host left without workspaces once the grace is over", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", workspaceId: "ws_1" }));
+      const { observer } = observe({ srv_b: { workspaces: 0, agents: 0 } });
+      await observer.tick(0);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+      await observer.tick(ARCHIVE_GRACE_MS);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "archived", workspaceId: null });
+    });
+
+    it("stops a host without agents after the keep-alive, and never with 0", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const activity: Record<string, HostActivity | Error> = { srv_b: { workspaces: 1, agents: 0 } };
+      const { observer } = observe(activity, 30);
+      await observer.tick(0);
+      activity.srv_b = { workspaces: 1, agents: 2 };
+      await observer.tick(29 * 60_000);
+      activity.srv_b = { workspaces: 1, agents: 0 };
+      await observer.tick(30 * 60_000);
+      await observer.tick(59 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+      await observer.tick(60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const never = observe({ srv_b: { workspaces: 1, agents: 0 } }, 0).observer;
+      await never.tick(0);
+      await never.tick(10 * 60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+    });
+
+    it("keeps watching when a round fails", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => {
+          throw new Error("settings are invalid");
+        },
+        async () => ({ workspaces: 1, agents: 0 }),
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      await vi.advanceTimersByTimeAsync(60_000);
+      observer.stop();
+      expect(logged).toEqual(["watching the sandbox hosts: settings are invalid"]);
+    });
+
+    it("gives up on a host that does not answer and goes on with the others", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ name: "paseo-host-a-0000000a", registrationId: "hst_1", serverId: "srv_hung" }));
+      writeRecord(paths, record({ name: "paseo-host-b-0000000b", registrationId: "hst_1", serverId: "srv_b" }));
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async (_hosts, serverId) => (serverId === "srv_hung" ? new Promise<HostActivity>(() => undefined) : { workspaces: 0, agents: 0 }),
+        60_000,
+        () => undefined,
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      const first = observer.tick(0);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await first;
+      const second = observer.tick(ARCHIVE_GRACE_MS);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await second;
+      expect(readRecord(paths, "paseo-host-b-0000000b")?.state).toBe("archived");
+      expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("active");
+    });
+
+    it("opens one client to a B that does not answer, and logs its failure once", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      let probes = 0;
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async () => {
+          probes += 1;
+          return new Promise<HostActivity>(() => undefined);
+        },
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      for (let round = 0; round < 3; round++) {
+        const tick = observer.tick(round * 60_000);
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        await tick;
+      }
+      expect(probes).toBe(1);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toMatch(/cannot tell what runs on it/);
+    });
+
+    it("leaves a host it cannot reach alone", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const { observer } = observe({ srv_b: new Error("offline") });
+      await observer.tick(0);
+      await observer.tick(10 * 60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+    });
+  });
+
   it("registers its RPCs", () => {
     const handled: string[] = [];
-    registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps);
-    expect(handled).toEqual(["hosts.create", "hosts.cancel", "hosts.branches", "hosts.list", "hosts.start", "hosts.remove"]);
+    registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps, new HostObserver(deps, async () => 30));
+    expect(handled).toEqual([
+      "hosts.create",
+      "hosts.cancel",
+      "hosts.branches",
+      "hosts.list",
+      "hosts.reconcile",
+      "hosts.start",
+      "hosts.stop",
+      "hosts.remove",
+    ]);
   });
 });
 
