@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettingsSchema } from "../shared/settings";
 import { hostPaths } from "../server/hosts/paths";
+import { writeRecord } from "../server/hosts/records";
 import type { HostDeps } from "../server/hosts/provision";
 import type { RunOptions, SbxResult } from "../server/hosts/sbx";
 import {
@@ -128,7 +129,7 @@ describe("conversations of an old sandbox", () => {
     writeFileSync(join(day, "rollout-a.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-1", cwd: workspace } }));
     writeFileSync(join(day, "rollout-b.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-2", cwd: "/elsewhere" } }));
     writeFileSync(join(day, "notes.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-3", cwd: workspace } }));
-    const shared = codexThreads(join(paths.homesDir, "codex", "sessions"));
+    const shared = codexThreads(paths.homesDir, join(paths.homesDir, "codex", "sessions"));
     expect(shared.map((thread) => thread.id)).toEqual(["t-1", "t-2"]);
     expect(shared[0].target("/x")).toBe(".codex/sessions/2026/11/30");
     const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
@@ -137,6 +138,50 @@ describe("conversations of an old sandbox", () => {
     writeFileSync(join(cli, "rollout-c.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-4", cwd: workspace } }));
     const listed = await listOldSandboxes({ paths, run: async () => ok("[]"), hosts: {} as HostDeps }, () => false);
     expect(listed.sandboxes[0]).toMatchObject({ claudeSessions: 1, codexThreads: 2 });
+  });
+
+  it("follows no link at any level of an old sandbox's config folder or of the shared home", () => {
+    const hostConversations = join(root, "host-claude", "projects", claudeProjectDir(workspace));
+    mkdirSync(hostConversations, { recursive: true });
+    writeFileSync(join(hostConversations, "h-1.jsonl"), jsonl({ cwd: workspace }));
+    const viaProjects = join(paths.claudeConfigs, "paseo-a-00000001");
+    mkdirSync(viaProjects, { recursive: true });
+    symlinkSync(join(root, "host-claude", "projects"), join(viaProjects, "projects"));
+    expect(claudeConversations(viaProjects, workspace)).toEqual([]);
+    const viaDir = join(paths.claudeConfigs, "paseo-b-00000002");
+    mkdirSync(join(viaDir, "projects"), { recursive: true });
+    symlinkSync(hostConversations, join(viaDir, "projects", "x"));
+    expect(claudeConversations(viaDir, workspace)).toEqual([]);
+    const hostCodex = join(root, "host-codex", "sessions", "2026");
+    mkdirSync(hostCodex, { recursive: true });
+    writeFileSync(join(hostCodex, "rollout-a.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-1", cwd: workspace } }));
+    mkdirSync(join(viaDir, ".paseo-sbx", "cli", "codex"), { recursive: true });
+    symlinkSync(join(root, "host-codex"), join(viaDir, ".paseo-sbx", "cli", "codex", "codex"));
+    expect(codexThreads(viaDir, cliCodexSessions(viaDir))).toEqual([]);
+  });
+
+  it("reads a first line longer than a chunk (a pasted image) to its end", () => {
+    const config = join(paths.claudeConfigs, "paseo-app-00000001");
+    const folder = join(config, "projects", claudeProjectDir(workspace));
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "s-1.jsonl"), jsonl({ cwd: workspace, message: { image: "x".repeat(300 * 1024) } }));
+    expect(claudeConversations(config, workspace).map((conversation) => conversation.cwd)).toEqual([workspace]);
+  });
+
+  it("gives each shared Codex thread to one old sandbox: the one whose workspace holds it most closely", async () => {
+    oldSandbox("paseo-app-00000001");
+    writeJson(join(paths.stateDir, "paseo-app-00000002.json"), { workspace });
+    writeJson(join(paths.stateDir, "paseo-root-00000003.json"), { workspace: join(root, "work") });
+    const day = join(paths.homesDir, "codex", "sessions", "2026");
+    mkdirSync(day, { recursive: true });
+    writeFileSync(join(day, "rollout-a.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-1", cwd: workspace } }));
+    writeFileSync(join(day, "rollout-b.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-2", cwd: join(root, "work", "other") } }));
+    const listed = await listOldSandboxes({ paths, run: async () => ok("[]"), hosts: {} as HostDeps }, () => false);
+    expect(listed.sandboxes.map((sandbox) => [sandbox.name, sandbox.codexThreads])).toEqual([
+      ["paseo-app-00000001", 1],
+      ["paseo-app-00000002", 0],
+      ["paseo-root-00000003", 1],
+    ]);
   });
 
   it("never follows a link in an old sandbox's config folder, which its VM could write", () => {
@@ -228,7 +273,7 @@ describe("migrate", () => {
     });
     expect(created).toEqual([workspace]);
     expect(migration).toMatchObject({ host: "paseo-host-app-0000000a", imported: 1, uncommitted: 2 });
-    expect(migration.failed).toEqual([{ provider: "claude", id: "s-2", error: expect.stringContaining("no such session") }]);
+    expect(migration.failed).toEqual([{ provider: "claude", id: "s-2", agentId: null, error: expect.stringContaining("no such session") }]);
     const copied = writes.get(".claude/projects/-clone-app/s-1.jsonl")!;
     expect(copied).toContain('"cwd":"/clone/app"');
     expect(copied).not.toContain(`"cwd":"${workspace}"`);
@@ -237,12 +282,68 @@ describe("migrate", () => {
     expect(imported.slice(-6)).toEqual(["import", "s-1", "--provider", "claude", "--cwd", "/clone/app"]);
     // Opened: B reads the imported agent back.
     expect(calls.some((args) => args.includes("inspect") && args.includes("agent-1"))).toBe(true);
-    // Recorded, and a second Migrate is refused.
+    // Recorded; Migrate again brings only the failed one into the same host, then is refused.
     const listed = await listOldSandboxes(deps(run), () => false);
     expect(listed.sandboxes[0].migration?.host).toBe("paseo-host-app-0000000a");
-    await expect(migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => {
+    const noCreate = async (): Promise<never> => {
       throw new Error("not again");
-    })).rejects.toThrow("already migrated");
+    };
+    await expect(migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", noCreate)).rejects.toThrow("is not running");
+    writeRecord(deps(run).hosts.paths, hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"));
+    calls.length = 0;
+    const again = await migrateOldSandbox(deps(async (args, options) => (args.includes("import") ? ok(JSON.stringify({ id: "agent-2" })) : run(args, options))), {} as never, "paseo-app-00000001", noCreate);
+    expect(again).toMatchObject({ host: "paseo-host-app-0000000a", imported: 2, failed: [], uncommitted: 2 });
+    expect(calls.filter((args) => args.includes("import")).map((args) => args.at(-5))).toEqual([]);
+    await expect(migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", noCreate)).rejects.toThrow("already migrated");
+  });
+
+  it("opens again, without importing twice, a conversation whose import worked but did not open", async () => {
+    oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    let inspectWorks = false;
+    const imports: string[] = [];
+    const run = async (args: string[]) => {
+      if (args.includes("import")) {
+        imports.push(args.at(-5)!);
+        return ok(JSON.stringify({ id: "agent-1" }));
+      }
+      if (args.includes("inspect")) return inspectWorks ? ok("{}") : { code: 1, stdout: "", stderr: "B not ready" };
+      return ok();
+    };
+    const first = await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => ({
+      record: hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"),
+      uncommitted: 0,
+    }));
+    expect(first.failed).toEqual([{ provider: "claude", id: "s-1", agentId: "agent-1", error: expect.stringContaining("B not ready") }]);
+    writeRecord(deps(run).hosts.paths, hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"));
+    inspectWorks = true;
+    const again = await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => {
+      throw new Error("not again");
+    });
+    expect(again).toMatchObject({ imported: 1, failed: [] });
+    expect(imports).toEqual(["s-1"]);
+  });
+
+  it("does not copy a file that became a link after it was listed", async () => {
+    const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    const own = join(config, "projects", claudeProjectDir(workspace), "s-1");
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, "result.txt"), "fine");
+    const secret = join(root, "id_ed25519");
+    writeFileSync(secret, "private");
+    const copied: string[] = [];
+    const run = async (args: string[], options?: RunOptions) => {
+      if ((args[args.indexOf("-c") + 1] ?? "").includes("base64 -d")) copied.push(Buffer.from(options!.input!, "base64").toString("utf8"));
+      return args.includes("import") ? ok(JSON.stringify({ id: "agent-1" })) : ok();
+    };
+    const migration = await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => {
+      // The old VM swaps the file between the listing and the copy.
+      rmSync(join(own, "result.txt"));
+      symlinkSync(secret, join(own, "result.txt"));
+      return { record: hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"), uncommitted: 0 };
+    });
+    expect(migration.imported).toBe(0);
+    expect(migration.failed[0].error).toMatch(/ELOOP|not a file|link/);
+    expect(copied.some((content) => content.includes("private"))).toBe(false);
   });
 
   it("refuses a workspace that is gone, before creating anything", async () => {
@@ -341,7 +442,7 @@ describe("retiring the old model", () => {
   function fakePaseo(providers: Record<string, unknown>, profiles?: Array<{ id: string }>) {
     const archived: string[] = [];
     const patches: unknown[] = [];
-    const agents = [
+    const agents: Array<{ id: string; provider: string; archivedAt: string | null }> = [
       { id: "a-1", provider: "claude-sbx", archivedAt: null },
       { id: "a-2", provider: "codex-sbx", archivedAt: null },
       { id: "a-3", provider: "claude-sbx", archivedAt: "2026-01-01" },
@@ -350,7 +451,13 @@ describe("retiring the old model", () => {
     const paseo = {
       agents: {
         list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
-        ref: (id: string) => ({ archive: async () => void archived.push(id) }),
+        ref: (id: string) => ({
+          archive: async () => {
+            archived.push(id);
+            const agent = agents.find((item) => item.id === id);
+            if (agent) agent.archivedAt = "now";
+          },
+        }),
       },
       config: {
         get: async () => ({ config: { providers, terminalProfiles: profiles } }),
@@ -414,6 +521,27 @@ describe("retiring the old model", () => {
     expect(readRetired(paths)).toMatchObject({ archivedAgents: 2, vmsStopped: true });
   });
 
+  it("keeps the count of agents archived when the step after them fails", async () => {
+    oldSandbox("paseo-app-00000001");
+    const { paseo, archived } = fakePaseo({ "claude-sbx": { extends: "claude" } });
+    let refuse = true;
+    const flaky = {
+      ...(paseo as object),
+      config: {
+        get: async () => ({ config: { providers: { "claude-sbx": { extends: "claude" } } } }),
+        patch: async () => {
+          if (refuse) throw new Error("config busy");
+        },
+      },
+    };
+    await retireOldModel({ paths, run: async () => ok("[]") }, flaky as never);
+    expect(readRetired(paths)).toMatchObject({ archivedAgents: 2, configDone: false });
+    refuse = false;
+    await retireOldModel({ paths, run: async () => ok("[]") }, flaky as never);
+    expect(archived).toEqual(["a-1", "a-2"]);
+    expect(readRetired(paths)).toMatchObject({ archivedAgents: 2, configDone: true, vmsStopped: true });
+  });
+
   it("tries again on the next request when it failed", async () => {
     oldSandbox("paseo-app-00000001");
     const failing = {
@@ -421,7 +549,7 @@ describe("retiring the old model", () => {
       config: { get: async () => ({ config: {} }), patch: async () => undefined },
     };
     await retireOldModel({ paths, run: async () => ok("[]") }, failing as never);
-    expect(readRetired(paths)).toBeNull();
+    expect(readRetired(paths)).toMatchObject({ archivedAgents: 0, configDone: false, vmsStopped: false });
     const { paseo, archived } = fakePaseo({});
     await retireOldModel({ paths, run: async () => ok("[]") }, paseo);
     expect(archived).toEqual(["a-1", "a-2"]);
@@ -430,12 +558,19 @@ describe("retiring the old model", () => {
 });
 
 describe("the old instance's folder", () => {
-  it("stays when its sandboxd does not stop", async () => {
+  it("stays, with the last old sandbox listed, when its sandboxd does not stop; Remove again finishes", async () => {
     oldSandbox("paseo-app-00000001");
     mkdirSync(paths.stateHome, { recursive: true });
-    const run = async (args: string[]) => (args[0] === "daemon" ? { code: 1, stdout: "", stderr: "busy" } : ok());
-    expect(await removeOldSandbox({ paths, run, hosts: {} as HostDeps }, "paseo-app-00000001")).toEqual({ lastOne: true });
+    const legacy = (stops: boolean) => ({
+      paths,
+      run: async (args: string[]) => (args[0] === "daemon" && !stops ? { code: 1, stdout: "", stderr: "busy" } : ok("[]")),
+      hosts: {} as HostDeps,
+    });
+    await expect(removeOldSandbox(legacy(false), "paseo-app-00000001")).rejects.toThrow("did not stop");
     expect(existsSync(paths.stateHome)).toBe(true);
+    expect((await listOldSandboxes(legacy(false), () => false)).sandboxes).toHaveLength(1);
+    expect(await removeOldSandbox(legacy(true), "paseo-app-00000001")).toEqual({ lastOne: true });
+    expect(existsSync(paths.stateHome)).toBe(false);
   });
 });
 

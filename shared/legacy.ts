@@ -15,6 +15,8 @@ const operationViewSchema = z.object({
 const failedImportSchema = z.object({
   provider: z.enum(["claude", "codex"]),
   id: z.string(),
+  /** Set when the import worked and only opening it failed: Migrate again only opens it. */
+  agentId: z.string().nullable().default(null),
   error: z.string(),
 });
 
@@ -35,7 +37,7 @@ export const oldSandboxSchema = z.object({
   name: z.string(),
   /** The host folder its agents worked in; null for a record that does not say. */
   workspace: z.string().nullable(),
-  /** As `sbx ls` reports it in the old instance; null when it is not there (or sbx could not tell). */
+  /** As `sbx ls` reports it in the old instance; null when sbx answered and it is not there; "unknown" when sbx could not say. */
   status: z.string().nullable(),
   /** Claude conversations and Codex threads that worked in the workspace. */
   claudeSessions: z.number().int(),
@@ -60,7 +62,8 @@ export const listOldSandboxesRpc = defineRpc({
 
 /**
  * Creates a sandbox host for the old sandbox's workspace and imports the conversations that worked
- * there into its B. The old sandbox stays until Remove.
+ * there into its B. Again after some failed, it brings only those into the same host. The old
+ * sandbox stays until Remove.
  */
 export const migrateOldSandboxRpc = defineRpc({
   name: "legacy.migrate",

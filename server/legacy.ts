@@ -1,12 +1,14 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { execFile } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { listOldSandboxesRpc, migrateOldSandboxRpc, migrationSchema, removeOldSandboxRpc, type Migration, type OldSandbox } from "../shared/legacy";
 import { operationsFor, runOperation } from "./operations";
 import { GUEST_PORT } from "./hosts/daemon";
+import type { HostRecord } from "../shared/hosts";
 import { createHost, prepareHost, type CreatedHost, type HostDeps } from "./hosts/provision";
+import { readRecord } from "./hosts/records";
 import { sbxOk, type SbxResult } from "./hosts/sbx";
 
 /**
@@ -158,6 +160,11 @@ export interface Conversation {
   id: string;
   /** The folder it worked in, on the host. */
   cwd: string;
+  /**
+   * A folder the old model made on the host, above `base`. Old VMs could write below it (their
+   * config folder, the shared homes): nothing between it and a file read may be a link.
+   */
+  root: string;
   /** Files to copy, from `base` on the host to the same relative path under `target` in the VM. */
   base: string;
   files: string[];
@@ -169,14 +176,31 @@ function within(path: string, folder: string): boolean {
   return path === folder || path.startsWith(`${folder}/`);
 }
 
-/** The first bytes of a file (its first lines), without reading a large transcript whole. */
-function readHead(file: string, bytes = 256 * 1024): string | null {
+/**
+ * The first of a JSONL file's first `maxLines` lines that `pick` takes, read in chunks so a large
+ * transcript is not read whole and a long line (a pasted image) is still read to its end.
+ */
+function firstLine<T>(file: string, pick: (line: string) => T | null, maxLines = 200): T | null {
   let fd: number | null = null;
   try {
-    fd = openSync(file, "r");
-    const buffer = Buffer.alloc(bytes);
-    const read = readSync(fd, buffer, 0, bytes, 0);
-    return buffer.subarray(0, read).toString("utf8");
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const chunk = Buffer.alloc(64 * 1024);
+    let pending = "";
+    let lines = 0;
+    let position = 0;
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, position);
+      position += read;
+      pending += chunk.subarray(0, read).toString("utf8");
+      const parts = pending.split("\n");
+      pending = read === 0 ? "" : (parts.pop() ?? "");
+      for (const line of parts) {
+        const picked = pick(line);
+        if (picked !== null) return picked;
+        if (++lines >= maxLines) return null;
+      }
+      if (read === 0) return null;
+    }
   } catch {
     return null;
   } finally {
@@ -186,10 +210,8 @@ function readHead(file: string, bytes = 256 * 1024): string | null {
 
 /** The first `cwd` a JSONL file names, at the top of a line or in Codex's `session_meta` payload. */
 function firstCwd(file: string): string | null {
-  const text = readHead(file);
-  if (text === null) return null;
-  for (const line of text.split("\n").slice(0, 200)) {
-    if (!line.includes('"cwd"')) continue;
+  return firstLine(file, (line) => {
+    if (!line.includes('"cwd"')) return null;
     try {
       const entry = JSON.parse(line) as { cwd?: unknown; payload?: { cwd?: unknown } };
       if (typeof entry.cwd === "string") return entry.cwd;
@@ -197,8 +219,8 @@ function firstCwd(file: string): string | null {
     } catch {
       // a line cut mid-write: look further
     }
-  }
-  return null;
+    return null;
+  });
 }
 
 /** Claude keeps a folder's conversations in `projects/<folder with every other character as ->`. */
@@ -208,6 +230,19 @@ export function claudeProjectDir(cwd: string): string {
 
 const isFile = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 const isDirectory = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+/** Whether every folder from below `root` down to `path` is a real folder or file, not a link. */
+export function noLinksBelow(root: string, path: string): boolean {
+  const rest = relative(root, path);
+  if (rest.startsWith("..") || rest.startsWith(sep)) return false;
+  let current = root;
+  for (const part of rest.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink()) return false;
+  }
+  return true;
+}
 
 function filesUnder(folder: string): string[] {
   const found: string[] = [];
@@ -238,6 +273,7 @@ function filesUnder(folder: string): string[] {
  */
 export function claudeConversations(claudeConfigDir: string, workspace: string): Conversation[] {
   const projects = join(claudeConfigDir, "projects");
+  if (!isDirectory(projects)) return [];
   let dirs: string[] = [];
   try {
     dirs = readdirSync(projects);
@@ -247,6 +283,7 @@ export function claudeConversations(claudeConfigDir: string, workspace: string):
   const found: Conversation[] = [];
   for (const dir of dirs.sort()) {
     const folder = join(projects, dir);
+    if (!isDirectory(folder)) continue;
     let entries: string[] = [];
     try {
       entries = readdirSync(folder);
@@ -264,6 +301,7 @@ export function claudeConversations(claudeConfigDir: string, workspace: string):
         provider: "claude",
         id,
         cwd,
+        root: claudeConfigDir,
         base: folder,
         files: files.map((file) => relative(folder, file)),
         target: (newCwd) => `.claude/projects/${claudeProjectDir(newCwd)}`,
@@ -278,17 +316,22 @@ export function claudeConversations(claudeConfigDir: string, workspace: string):
  * worked in: the old shared home's (`homes/codex/sessions`, the `codex-sbx` provider's) or a
  * sandbox's own, where Codex ran as an additional CLI (`<config>/.paseo-sbx/cli/codex/codex/sessions`).
  */
-export function codexThreads(sessions: string): Conversation[] {
+export function codexThreads(root: string, sessions: string): Conversation[] {
+  if (!noLinksBelow(root, sessions)) return [];
   const found: Conversation[] = [];
   for (const file of filesUnder(sessions).sort()) {
     if (!/rollout-[^/]*\.jsonl$/.test(file)) continue;
-    type Meta = { payload?: { id?: unknown; cwd?: unknown } } | null;
-    let meta: Meta;
-    try {
-      meta = JSON.parse((readHead(file) ?? "").split("\n", 1)[0]) as Meta;
-    } catch {
-      continue;
-    }
+    const meta = firstLine(
+      file,
+      (line) => {
+        try {
+          return JSON.parse(line) as { payload?: { id?: unknown; cwd?: unknown } };
+        } catch {
+          return null;
+        }
+      },
+      1,
+    );
     const id = meta?.payload?.id;
     const cwd = meta?.payload?.cwd;
     if (typeof id !== "string" || typeof cwd !== "string") continue;
@@ -297,6 +340,7 @@ export function codexThreads(sessions: string): Conversation[] {
       provider: "codex",
       id,
       cwd,
+      root,
       base: folder,
       files: [relative(folder, file)],
       target: () => `.codex/sessions/${relative(sessions, folder).split(sep).join("/")}`,
@@ -317,11 +361,33 @@ export function cliCodexSessions(claudeConfigDir: string): string {
 export function oldConversations(record: OldRecord, sharedCodex: readonly Conversation[]): Conversation[] {
   const workspace = record.workspace;
   if (!workspace) return [];
-  const own = record.claudeConfigDir ? codexThreads(cliCodexSessions(record.claudeConfigDir)) : [];
+  const config = record.claudeConfigDir;
+  const own = config ? codexThreads(config, cliCodexSessions(config)) : [];
   return [
-    ...(record.claudeConfigDir ? claudeConversations(record.claudeConfigDir, workspace) : []),
+    ...(config ? claudeConversations(config, workspace) : []),
     ...[...sharedCodex, ...own].filter((thread) => within(thread.cwd, workspace)),
   ];
+}
+
+/**
+ * The shared home's Codex threads each old sandbox owns: a thread goes to the sandbox whose
+ * workspace holds its folder most closely (by name on a tie), so two sandboxes of one workspace
+ * neither both count it nor both migrate it.
+ */
+export function sharedCodexBySandbox(records: Map<string, OldRecord>, shared: readonly Conversation[]): Map<string, Conversation[]> {
+  const owned = new Map<string, Conversation[]>([...records.keys()].map((name) => [name, []]));
+  for (const thread of shared) {
+    let owner: string | null = null;
+    let depth = -1;
+    for (const [name, record] of [...records].sort(([a], [b]) => a.localeCompare(b))) {
+      const workspace = record.workspace;
+      if (!workspace || !within(thread.cwd, workspace) || workspace.length <= depth) continue;
+      owner = name;
+      depth = workspace.length;
+    }
+    if (owner) owned.get(owner)!.push(thread);
+  }
+  return owned;
 }
 
 /**
@@ -355,8 +421,9 @@ export function rewriteCwd(text: string, from: string, to: string): string {
 
 // Migrate ----------------------------------------------------------------------------------------
 
-function sharedCodexSessions(paths: LegacyPaths): string {
-  return join(paths.homesDir, "codex", "sessions");
+/** The shared Codex home's threads, every sandbox's. */
+function sharedCodex(paths: LegacyPaths): Conversation[] {
+  return codexThreads(paths.homesDir, join(paths.homesDir, "codex", "sessions"));
 }
 
 export interface LegacyDeps {
@@ -383,6 +450,21 @@ function recordMigration(paths: LegacyPaths, name: string, migration: Migration 
   writeJson(paths.migrations, migrations);
 }
 
+/**
+ * A file below `root` read only if it is a real file reached through real folders: checked again at
+ * copy time, since the listing may be minutes old and an old VM still running could swap it.
+ */
+function readOwnFile(root: string, path: string): Buffer {
+  if (!noLinksBelow(root, dirname(path))) throw new Error(`${path} is reached through a link: not copied`);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a file: not copied`);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -392,7 +474,7 @@ async function copyConversation(deps: LegacyDeps, sandbox: string, conversation:
   const cwd = to + conversation.cwd.slice(from.length);
   const target = conversation.target(cwd);
   for (const file of conversation.files) {
-    const content = readFileSync(join(conversation.base, file));
+    const content = readOwnFile(conversation.root, join(conversation.base, file));
     const data = file.endsWith(".jsonl") ? Buffer.from(rewriteCwd(content.toString("utf8"), from, to)) : content;
     const path = `${target}/${file}`;
     // Base64 through stdin: any file, and nothing of it on a command line.
@@ -425,18 +507,48 @@ export function importedAgentId(stdout: string): string {
   return id;
 }
 
-async function importConversation(deps: LegacyDeps, sandbox: string, conversation: Conversation, cwd: string): Promise<void> {
+async function importConversation(deps: LegacyDeps, sandbox: string, conversation: Conversation, cwd: string): Promise<string> {
   const imported = await sbxOk(
     deps.hosts.run,
     ["exec", sandbox, ...guestPaseo(deps, ["import", conversation.id, "--provider", conversation.provider, "--cwd", cwd])],
     `import ${conversation.provider} conversation ${conversation.id}`,
     { timeoutMs: 180_000 },
   );
-  const agentId = importedAgentId(imported);
-  // Opened: B can read the agent back.
+  return importedAgentId(imported);
+}
+
+/** Opened: B can read the imported agent back. */
+async function openImported(deps: LegacyDeps, sandbox: string, agentId: string): Promise<void> {
   await sbxOk(deps.hosts.run, ["exec", sandbox, ...guestPaseo(deps, ["inspect", agentId])], `open the imported agent ${agentId}`, {
     timeoutMs: 60_000,
   });
+}
+
+/**
+ * Brings conversations into a sandbox host's B: copied, imported, opened. One whose import worked
+ * but did not open (`agentId` known from an earlier try) is only opened again, never imported twice.
+ */
+async function bringConversations(
+  deps: LegacyDeps,
+  host: HostRecord,
+  conversations: readonly { conversation: Conversation; agentId: string | null }[],
+): Promise<{ imported: number; failed: Migration["failed"] }> {
+  let imported = 0;
+  const failed: Migration["failed"] = [];
+  for (const { conversation, agentId: known } of conversations) {
+    let agentId = known;
+    try {
+      if (!agentId) {
+        const cwd = await copyConversation(deps, host.name, conversation, host.source, host.staging);
+        agentId = await importConversation(deps, host.name, conversation, cwd);
+      }
+      await openImported(deps, host.name, agentId);
+      imported += 1;
+    } catch (error) {
+      failed.push({ provider: conversation.provider, id: conversation.id, agentId, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { imported, failed };
 }
 
 export function checkedOldName(name: string): string {
@@ -460,23 +572,30 @@ export async function migrateOldSandbox(
   const workspace = record.workspace;
   if (!workspace) throw new Error(`${name}'s record names no workspace: there is nothing to create a sandbox host from`);
   if (!existsSync(workspace)) throw new Error(`${workspace} is gone: there is nothing to create a sandbox host from`);
+  const records = oldRecords(deps.paths);
+  const conversations = oldConversations(record, sharedCodexBySandbox(records, sharedCodex(deps.paths)).get(name) ?? []);
   const existing = readMigrations(deps.paths)[name];
-  if (existing) throw new Error(`${name} was already migrated to ${existing.host}`);
-  const conversations = oldConversations(record, codexThreads(sharedCodexSessions(deps.paths)));
-  const created = await create(workspace);
-  const host = created.record;
-  let imported = 0;
-  const failed: Migration["failed"] = [];
-  for (const conversation of conversations) {
-    try {
-      const cwd = await copyConversation(deps, host.name, conversation, host.source, host.staging);
-      await importConversation(deps, host.name, conversation, cwd);
-      imported += 1;
-    } catch (error) {
-      failed.push({ provider: conversation.provider, id: conversation.id, error: error instanceof Error ? error.message : String(error) });
-    }
+  if (existing) {
+    // Again after some failed: only those, into the host the first Migrate created.
+    if (existing.failed.length === 0) throw new Error(`${name} was already migrated to ${existing.host}`);
+    const host = readRecord(deps.hosts.paths, existing.host);
+    if (host?.state !== "active") throw new Error(`${existing.host} is not running: start it, then Migrate again`);
+    const retry = existing.failed.flatMap((failure) => {
+      const conversation = conversations.find((item) => item.provider === failure.provider && item.id === failure.id);
+      return conversation ? [{ conversation, agentId: failure.agentId }] : [];
+    });
+    const result = await bringConversations(deps, host, retry);
+    const migration: Migration = { ...existing, at: Date.now(), imported: existing.imported + result.imported, failed: result.failed };
+    recordMigration(deps.paths, name, migration);
+    return migration;
   }
-  const migration: Migration = { host: host.name, at: Date.now(), imported, failed, uncommitted: created.uncommitted };
+  const created = await create(workspace);
+  const result = await bringConversations(
+    deps,
+    created.record,
+    conversations.map((conversation) => ({ conversation, agentId: null })),
+  );
+  const migration: Migration = { host: created.record.name, at: Date.now(), ...result, uncommitted: created.uncommitted };
   recordMigration(deps.paths, name, migration);
   return migration;
 }
@@ -497,9 +616,9 @@ export async function listOldSandboxes(
     error = cause instanceof Error ? cause.message : String(cause);
   }
   const migrations = readMigrations(deps.paths);
-  const sharedCodex = codexThreads(sharedCodexSessions(deps.paths));
+  const shared = sharedCodexBySandbox(records, sharedCodex(deps.paths));
   const sandboxes = [...records].map(([name, record]): OldSandbox => {
-    const conversations = oldConversations(record, sharedCodex);
+    const conversations = oldConversations(record, shared.get(name) ?? []);
     return {
       name,
       workspace: record.workspace ?? null,
@@ -562,30 +681,41 @@ export async function removeOldSandbox(deps: LegacyDeps, name: string): Promise<
   for (const leftover of [...oldRecords(deps.paths, true).keys(), ...catalogNames(deps.paths)]) {
     if (leftover !== name) await removeOldVm(deps.run, leftover);
   }
+  // The old instance itself (its images and sandboxd's data), once its sandboxd has stopped (sbx
+  // answers 0 when none runs); a failure leaves the record too, for Remove again.
+  const stopped = await deps.run(["daemon", "stop"], 120_000);
+  if (stopped.code !== 0) {
+    throw new Error(`the old instance's sandboxd did not stop (exit ${stopped.code}): ${(stopped.stderr || stopped.stdout).trim()}`);
+  }
+  rmSync(deps.paths.stateHome, { recursive: true, force: true });
   for (const path of deps.paths.leftovers) rmSync(path, { recursive: true, force: true });
-  rmSync(deps.paths.stateDir, { recursive: true, force: true });
   rmSync(deps.paths.claudeConfigs, { recursive: true, force: true });
   rmSync(deps.paths.migrations, { force: true });
-  // The old instance itself (its images and sandboxd's data), once its sandboxd has stopped.
-  const stopped = await deps.run(["daemon", "stop"], 120_000);
-  if (stopped.code === 0) rmSync(deps.paths.stateHome, { recursive: true, force: true });
-  else console.warn(`[paseo-sbx] the old instance's sandboxd did not stop, its folder stays: ${(stopped.stderr || stopped.stdout).trim()}`);
+  rmSync(deps.paths.stateDir, { recursive: true, force: true });
   return { lastOne: true };
 }
 
 // Retire -----------------------------------------------------------------------------------------
 
+/** The retirement's steps, each recorded once done; until then each request tries the rest again. */
 interface Retired {
   at: number;
+  /** Agents archived so far, counted as each one is. */
   archivedAgents: number;
-  /** The old VMs were stopped; until then each request tries again. */
+  /** Every old agent archived and the providers and the terminal profile retired. */
+  configDone: boolean;
   vmsStopped: boolean;
 }
 
 export function readRetired(paths: LegacyPaths): Retired | null {
   const stored = readJson(paths.retired) as Partial<Retired> | null;
   return stored && typeof stored.at === "number"
-    ? { at: stored.at, archivedAgents: stored.archivedAgents ?? 0, vmsStopped: stored.vmsStopped === true }
+    ? {
+        at: stored.at,
+        archivedAgents: stored.archivedAgents ?? 0,
+        configDone: stored.configDone === true,
+        vmsStopped: stored.vmsStopped === true,
+      }
     : null;
 }
 
@@ -594,7 +724,7 @@ function ranOldModel(paths: LegacyPaths): boolean {
   return [paths.stateDir, paths.catalogDir, join(paths.root, "bin")].some((path) => existsSync(path));
 }
 
-async function archiveOldAgents(paseo: PaseoApi): Promise<number> {
+async function archiveOldAgents(paseo: PaseoApi, archived: () => void): Promise<void> {
   const old = new Set<string>(OLD_PROVIDERS);
   const ids: string[] = [];
   let cursor: string | undefined;
@@ -606,8 +736,10 @@ async function archiveOldAgents(paseo: PaseoApi): Promise<number> {
     if (!page.pageInfo.hasMore || !page.pageInfo.nextCursor) break;
     cursor = page.pageInfo.nextCursor;
   }
-  for (const id of ids) await paseo.agents.ref(id).archive();
-  return ids.length;
+  for (const id of ids) {
+    await paseo.agents.ref(id).archive();
+    archived();
+  }
 }
 
 /**
@@ -655,15 +787,19 @@ export function retireOldModel(deps: Pick<LegacyDeps, "paths" | "run">, paseo: P
   const before = readRetired(deps.paths);
   if (before?.vmsStopped || !ranOldModel(deps.paths)) return Promise.resolve();
   retiring ??= (async () => {
-    let retired = before;
-    if (!retired) {
-      const archivedAgents = await archiveOldAgents(paseo);
-      await retireConfig(paseo);
-      retired = { at: Date.now(), archivedAgents, vmsStopped: false };
+    let retired: Retired = before ?? { at: Date.now(), archivedAgents: 0, configDone: false, vmsStopped: false };
+    const save = (patch: Partial<Retired>) => {
+      retired = { ...retired, ...patch };
       writeJson(deps.paths.retired, retired);
+    };
+    if (!retired.configDone) {
+      save({});
+      await archiveOldAgents(paseo, () => save({ archivedAgents: retired.archivedAgents + 1 }));
+      await retireConfig(paseo);
+      save({ configDone: true });
     }
     await stopOldVms(deps.run);
-    writeJson(deps.paths.retired, { ...retired, vmsStopped: true } satisfies Retired);
+    save({ vmsStopped: true });
   })()
     .catch((error: unknown) => console.warn(`[paseo-sbx] retiring the old model: ${error instanceof Error ? error.message : error}`))
     .finally(() => {

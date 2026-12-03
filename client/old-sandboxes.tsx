@@ -87,9 +87,9 @@ export function OldSandboxesSection({
                 {host?.state === "active" && host.serverId && host.workspaceId ? (
                   <Button label="Open" small onPress={() => open(host)} theme={theme} />
                 ) : null}
-                {!sandbox.migration && sandbox.workspace ? (
+                {(!sandbox.migration || sandbox.migration.failed.length > 0) && sandbox.workspace ? (
                   <Button
-                    label="Migrate"
+                    label={sandbox.migration ? "Retry failed" : "Migrate"}
                     small
                     kind="primary"
                     busy={busyFor(migrate, sandbox.name)}
