@@ -38,7 +38,7 @@ With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHR
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. After the upgrade, the plugin archives those agents, turns the providers off, removes the **Sandbox terminal** profile and stops the old VMs. **Sandboxes of the old model**, in **Sandbox hosts**, lists each old sandbox: **Migrate** creates a sandbox host for its workspace and imports its Claude conversations there; **Remove** deletes the old sandbox and its conversations, and with the last one, the old model's leftovers. Old sandboxes stay until you remove them. The old settings go, except the keep-alive, the network and MCP settings of sandbox hosts, and the Kubernetes and additional-CLI settings.
+Versions before sandbox hosts ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. After the upgrade, the plugin archives those agents, turns the providers off, removes the **Sandbox terminal** profile and stops the old VMs. **Sandboxes of the old model**, in **Sandbox hosts**, lists each old sandbox: **Migrate** creates a sandbox host for its workspace and imports its Claude conversations there; **Remove** deletes the old sandbox and its conversations, and with the last one, the old model's leftovers. Old sandboxes stay until you remove them. The old settings go, except the Kubernetes and additional-CLI settings; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Limits
 
