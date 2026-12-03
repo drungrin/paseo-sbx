@@ -108,7 +108,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     .filter((record) => record.state === "active" || record.state === "stopped")
     .sort((a, b) => b.createdAt - a.createdAt);
   const archived = hosts.filter((record) => record.state === "archived").sort((a, b) => b.createdAt - a.createdAt);
-  // An archived host keeps its VM and its rules, so its network can be seen too.
+  // An archived host keeps its VM, its rules, its MCP set and its secrets: each section opens on it too.
   const panelRecord = [...existing, ...archived].find((record) => record.name === panel?.name) ?? null;
   // Start opens the workspace it brings back, like a creation, while the screen is open.
   const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });

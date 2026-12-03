@@ -193,7 +193,15 @@ export async function createHost(
     // The sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
     // create` refuses an unknown name); one it does not is tried after creation, which shows why.
     const wantedServers = await deps.mcpServers(source.root);
-    const known = wantedServers.length > 0 ? new Set(await registeredHostMcp(deps.run)) : new Set<string>();
+    // A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
+    const known = new Set(
+      wantedServers.length > 0
+        ? await registeredHostMcp(deps.run).catch((error: unknown) => {
+            console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
+            return [] as string[];
+          })
+        : [],
+    );
     const servers = [...new Set(wantedServers)].filter((server) => known.has(server));
     let record = writeRecord(deps.paths, {
       name,

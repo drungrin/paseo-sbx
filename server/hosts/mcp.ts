@@ -111,7 +111,7 @@ export async function addHostMcp(run: SbxRunner, input: NewHostMcp): Promise<Hos
   // Its sign-in token or API key travels in every request.
   if (url.protocol !== "https:") throw new Error("Only https:// servers: their sign-in or API key travels with every request");
   if (input.apiKey && !MCP_HEADER_PATTERN.test(input.apiKey.header)) throw new Error("The header name takes letters, digits and dashes");
-  if (input.apiKey && !input.apiKey.value.trim()) throw new Error("The API key is empty");
+  if (input.apiKey && (!input.apiKey.value.trim() || /[\r\n]/.test(input.apiKey.value.trim()))) throw new Error("The API key must be one line, not empty");
   if ((await registered(run)).some((entry) => entry.name === input.name)) throw new Error(`A server named ${input.name} is already registered`);
   const args = ["mcp", "add", input.name, "--url", url.href, "--skip-auth"];
   if (input.apiKey) {
@@ -144,9 +144,12 @@ export function staticMcp(wanted: readonly string[]): string {
   return wanted.length > 0 ? [...new Set(wanted)].join(",") : "none";
 }
 
-/** sbx's answer for a server the sandbox does not have (any other failure is a failure). */
+/**
+ * sbx's answer for a server the sandbox does not have. Any other failure is one, "is not registered"
+ * included: a server removed from sbx while loaded may still be in the sandbox's gateway.
+ */
 function notLoaded(name: string, output: string): boolean {
-  return output.includes(`"${name}" is not loaded`) || output.includes(`"${name}" is not registered`);
+  return output.includes(`"${name}" is not loaded`);
 }
 
 const applyErrors = new Map<string, string>();
@@ -200,13 +203,21 @@ async function applyNow(
       updateRecord(paths, sandbox, { mcp: current });
       unloaded.push(name);
     }
+    // One server sbx refuses does not keep the others out; the first refusal is reported.
+    let refused: unknown = null;
     for (const name of [...new Set(wanted)].filter((entry) => !current.includes(entry))) {
-      if (!MCP_NAME_PATTERN.test(name)) throw new Error(`not an MCP server name: ${JSON.stringify(name)}`);
-      await sbxOk(run, ["mcp", "load", name, "--sandbox", sandbox], `sbx mcp load ${name}`, { timeoutMs: 120_000 });
+      try {
+        if (!MCP_NAME_PATTERN.test(name)) throw new Error(`not an MCP server name: ${JSON.stringify(name)}`);
+        await sbxOk(run, ["mcp", "load", name, "--sandbox", sandbox], `sbx mcp load ${name}`, { timeoutMs: 120_000 });
+      } catch (error) {
+        refused ??= error;
+        continue;
+      }
       current = [...current, name];
       updateRecord(paths, sandbox, { mcp: current });
       loaded.push(name);
     }
+    if (refused) throw refused;
     applyErrors.delete(sandbox);
   } catch (error) {
     applyErrors.set(sandbox, error instanceof Error ? error.message : String(error));

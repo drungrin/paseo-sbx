@@ -107,12 +107,12 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
       {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
       {mcp.error ? <Note tone="danger" theme={theme}>{errorMessage(mcp.error)}</Note> : null}
 
-      <AddServer theme={theme} onAdded={(name) => turn(name, true)} />
+      <AddServer theme={theme} saving={pending} onAdded={(name) => turn(name, true)} />
     </Section>
   );
 }
 
-function AddServer({ theme, onAdded }: { theme: Theme; onAdded(name: string): void }) {
+function AddServer({ theme, saving, onAdded }: { theme: Theme; saving: boolean; onAdded(name: string): void }) {
   const add = useAddHostMcp();
   const [url, setUrl] = useState("");
   const [name, setName] = useState<string | null>(null);
@@ -126,7 +126,7 @@ function AddServer({ theme, onAdded }: { theme: Theme; onAdded(name: string): vo
   const complete = url.trim() !== "" && shownName !== "" && !nameError && (auth === "oauth" || (key.trim() !== "" && header !== "" && !headerError));
 
   function submit() {
-    if (!complete || add.isPending) return;
+    if (!complete || add.isPending || saving) return;
     add.mutate(
       { name: shownName, url: url.trim(), apiKey: auth === "api-key" ? { header: header.trim(), value: key } : null },
       {
@@ -168,7 +168,7 @@ function AddServer({ theme, onAdded }: { theme: Theme; onAdded(name: string): vo
         <Note theme={theme}>A server that asks for a sign-in shows the command for it once it is registered.</Note>
       )}
       <Actions>
-        <Button label="Register and turn on" small kind="primary" busy={add.isPending} disabled={!complete} onPress={submit} theme={theme} />
+        <Button label="Register and turn on" small kind="primary" busy={add.isPending} disabled={!complete || saving} onPress={submit} theme={theme} />
       </Actions>
       {add.error ? <Note tone="danger" theme={theme}>{errorMessage(add.error)}</Note> : null}
     </View>

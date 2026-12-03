@@ -721,6 +721,36 @@ describe("MCP", () => {
     expect(calls.some((args) => args[0] === "secret")).toBe(false);
   });
 
+  it("loads the others when sbx refuses one, and reports the refusal", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa" }));
+    results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa", "gone", "zed"])).rejects.toThrow(/gone/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "zed"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
+  });
+
+  it("keeps a server sbx no longer registers when its unload is refused: it may still be in the gateway", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/not registered/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+  });
+
+  it("does not remove a server from sbx while a sandbox could not unload it", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/docker socket/);
+    expect(calls.some((args) => args[1] === "rm")).toBe(false);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+  });
+
+  it("refuses a multi-line API key before calling sbx", async () => {
+    results["mcp ls"] = ok("[]");
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: "a\nX-Other: y" } })).rejects.toThrow(/one line/);
+    expect(calls.some((args) => args[1] === "add" || args[0] === "secret")).toBe(false);
+  });
+
   it("takes only sbx's own answer for a server the sandbox lacks as an unload done", async () => {
     writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
     results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
@@ -1828,6 +1858,20 @@ exec "${realGit}" "$@"
     expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki");
     expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
     expect(mcpApplyError(name)).toMatch(/gone/);
+  });
+
+  it("creates the sandbox with no fixed set when sbx cannot list its servers, and tries them after", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async () => ["deepwiki"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[0] === "mcp" && args[1] === "ls" ? (calls.push(args), { code: 1, stdout: "", stderr: "error: sandboxd busy" }) : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("none");
+    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", name]);
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
   });
 
   it("catches up with MCP servers changed while the host was being created", async () => {
