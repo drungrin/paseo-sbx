@@ -23,8 +23,34 @@ import {
   stopHostRpc,
   unpublishHostPortRpc,
 } from "../shared/hosts";
-import { sandboxSettings } from "../shared/settings";
-import { saveSettings, useAwaitOperation } from "./queries";
+import { listOldSandboxesRpc, migrateOldSandboxRpc, migrationSchema, removeOldSandboxRpc } from "../shared/legacy";
+import { getOperationRpc, type OperationView } from "../shared/operations";
+import { sandboxSettings, type SandboxSettings } from "../shared/settings";
+
+/** Waits for an operation that came back as running, polling `operation.get`. */
+export function useAwaitOperation() {
+  const get = useRpc(getOperationRpc);
+  return async (start: OperationView): Promise<OperationView["result"]> => {
+    let operation: OperationView | null = start;
+    while (operation?.status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      operation = await get({ id: operation.id });
+    }
+    if (!operation) throw new Error("The operation was lost: the plugin restarted. Check the sandbox and try again.");
+    if (operation.status === "failed") throw new Error(operation.error ?? "The operation failed.");
+    return operation.result;
+  };
+}
+
+/** Saves the settings against the revision the screen read. */
+export async function saveSettings(
+  settings: { revision: string; save(values: SandboxSettings, revision: string): Promise<boolean> },
+  values: SandboxSettings,
+): Promise<void> {
+  if (!(await settings.save(values, settings.revision))) {
+    throw new Error("The settings were not saved: they changed elsewhere or are invalid. Reload and try again.");
+  }
+}
 
 /** Sandbox hosts; polled fast while one is being created (or `creating`), so its step stays current. */
 export function useHostRecords(creating = false) {
@@ -296,5 +322,39 @@ export function useUnpublishHostPort() {
   return useMutation({
     mutationFn: async (input: PortInput) => awaitOperation(await unpublish(input)),
     onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
+  });
+}
+
+/** The old model's sandboxes left on this host; polled while a Migrate or Remove runs. */
+export function useOldSandboxes() {
+  const list = useRpc(listOldSandboxesRpc);
+  return useQuery({
+    queryKey: ["old-sandboxes"],
+    queryFn: () => list({}),
+    refetchInterval: (query) => (query.state.data?.sandboxes.some((sandbox) => sandbox.busy) ? 3000 : 30_000),
+  });
+}
+
+/** Migrates an old sandbox into a new sandbox host; can take minutes (creation, then the imports). */
+export function useMigrateOldSandbox() {
+  const migrate = useRpc(migrateOldSandboxRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) => migrationSchema.parse(await awaitOperation(await migrate({ name }))),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["old-sandboxes"] });
+      invalidateHost(client);
+    },
+  });
+}
+
+export function useRemoveOldSandbox() {
+  const remove = useRpc(removeOldSandboxRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) => awaitOperation(await remove({ name })),
+    onSettled: () => void client.invalidateQueries({ queryKey: ["old-sandboxes"] }),
   });
 }

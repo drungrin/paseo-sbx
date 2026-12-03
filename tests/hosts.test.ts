@@ -2257,6 +2257,7 @@ exec "${realGit}" "$@"
       async () => ({}),
     );
     expect(handled).toEqual([
+      "operation.get",
       "hosts.docker-status",
       "hosts.docker-sign-in",
       "hosts.docker-sign-in-cancel",

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { OperationView } from "../shared/rpc";
+import type { OperationView } from "../shared/operations";
 
 interface Operation {
   view: OperationView;
