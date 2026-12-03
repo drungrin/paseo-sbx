@@ -111,7 +111,7 @@ export function registerHostHandlers(
           ...record,
           creating: isCreating(record.name),
           // Null while git cannot tell (a host from before the key was recorded): asked again next poll.
-          repository: await repositoryOf(record).catch(() => null),
+          repository: await repositoryOf(deps.paths, record).catch(() => null),
         })),
       ),
     };
@@ -227,7 +227,7 @@ export async function reconcileNetwork(
   for (const record of listRecords(deps.paths)) {
     if (!WITH_SANDBOX.has(record.state)) continue;
     try {
-      const repository = await repositoryOf(record);
+      const repository = await repositoryOf(deps.paths, record);
       if (repositories && !repositories.has(repository) && !rulesApplyError(record.name)) continue;
       const changed = await applyRepositoryRules(deps.run, record.name, rules(repository), gatewayRuleOf(record));
       if (changed.added.length + changed.removed.length > 0) {

@@ -1,6 +1,8 @@
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
+import type { HostPaths } from "./paths";
+import { updateRecord } from "./records";
 import { git } from "./staging";
 
 function canonical(path: string): string {
@@ -27,16 +29,23 @@ const resolved = new Map<string, string>();
 
 /**
  * A sandbox host's repository key: the one recorded at creation, else worked out from its source
- * (hosts created before it was recorded) and kept for this process. Throws when git cannot tell
- * while the source is still there (a passing failure: a lock, a timeout), so a reconcile skips the
+ * (hosts created before it was recorded). A `git:` key found that way is written to the record, so
+ * the host keeps it once its worktree is gone; a `dir:` one (the source is gone) is kept for this
+ * process. Throws when git cannot tell while the source is still there, so a reconcile skips the
  * host this round rather than apply another key's rules to it.
  */
-export async function repositoryOf(record: Pick<HostRecord, "repository" | "source">): Promise<string> {
+export async function repositoryOf(paths: HostPaths, record: Pick<HostRecord, "name" | "repository" | "source">): Promise<string> {
   if (record.repository) return record.repository;
   const known = resolved.get(record.source);
   if (known) return known;
   const key = await repositoryKey(record.source);
-  if (key.startsWith("dir:") && existsSync(record.source)) {
+  if (key.startsWith("git:")) {
+    try {
+      updateRecord(paths, record.name, { repository: key });
+    } catch {
+      // Removed meanwhile: nothing to keep it on.
+    }
+  } else if (existsSync(record.source)) {
     throw new Error(`git could not tell the repository of ${record.source}: try again`);
   }
   resolved.set(record.source, key);

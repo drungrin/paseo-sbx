@@ -253,7 +253,7 @@ export async function reconcileMcp(
   for (const record of listRecords(deps.paths)) {
     if (!WITH_SANDBOX.has(record.state)) continue;
     try {
-      const repository = await repositoryOf(record);
+      const repository = await repositoryOf(deps.paths, record);
       if (repositories && !repositories.has(repository) && !mcpApplyError(record.name)) continue;
       const changed = await applyHostMcp(deps.run, deps.paths, record.name, servers(repository));
       if (changed.loaded.length + changed.unloaded.length > 0) {
@@ -284,7 +284,7 @@ export async function removeHostMcp(
   for (const record of listRecords(deps.paths)) {
     if (WITH_SANDBOX.has(record.state) && record.mcp.includes(name)) {
       try {
-        await applyHostMcp(deps.run, deps.paths, record.name, choices[await repositoryOf(record)] ?? []);
+        await applyHostMcp(deps.run, deps.paths, record.name, choices[await repositoryOf(deps.paths, record)] ?? []);
       } catch (error) {
         // Only a failure that left it loaded keeps it registered; another server's is the host's own.
         if (readRecord(deps.paths, record.name)?.mcp.includes(name)) throw error;

@@ -1710,7 +1710,7 @@ exec "${realGit}" "$@"
     expect(started.error).toMatch(/ports not checked after Start: .*timed out/);
   });
 
-  it("skips a host from before the repository key while git cannot tell, and applies its rules once it can", async () => {
+  it("skips a host from before the repository key while git cannot tell, then applies its rules and records the key", async () => {
     const bin = join(root, "fake-bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -1728,8 +1728,11 @@ exec "${realGit}" "$@"
       process.env.PATH = path;
     }
     expect(calls).toEqual([]);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.repository).toBeNull();
     await reconcileNetwork(deps, rules);
     expect(calls.filter((args) => args[1] === "allow").map((args) => args[5])).toEqual(["shared.example"]);
+    // Kept on the record, so the host keeps its repository's rules once its worktree is gone.
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.repository).toBe(repoKey());
   });
 
   it("never gives a new host a port another host holds, even a stopped one", async () => {
