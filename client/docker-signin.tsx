@@ -5,8 +5,7 @@ import { Text } from "react-native";
 import { errorMessage } from "./format";
 import { StatusChip } from "./frame";
 import { useDockerSignIn, useDockerStatus } from "./host-queries";
-import { Actions, Button, mono, Note, Section, text, type Theme } from "./kit";
-import { Step } from "./mcp";
+import { Actions, Button, mono, Note, Section, Step, text, type Theme } from "./kit";
 
 /**
  * The sandbox instance's own Docker sign-in, shown while it is missing or under way. Docker's device

@@ -8,6 +8,7 @@ import { DockerSignInSection } from "./docker-signin";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import { HostSecretsSection } from "./host-secrets";
+import { OldSandboxesSection } from "./old-sandboxes";
 import {
   useCancelHost,
   useHostDetails,
@@ -330,6 +331,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       theme={theme}
     >
       <DockerSignInSection theme={theme} />
+      <OldSandboxesSection hosts={hosts} open={open} theme={theme} />
       <InProgressSection hosts={hosts} theme={theme} />
       <Section title="Hosts" theme={theme}>
         {records.data && listed.length === 0 ? <Note theme={theme}>No sandbox host yet.</Note> : null}
