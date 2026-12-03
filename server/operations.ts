@@ -57,9 +57,3 @@ export function getOperation(id: string): OperationView | null {
   prune();
   return operations.get(id)?.view ?? null;
 }
-
-/** Operations on these targets that are running or finished within the last ten minutes. */
-export function operationsFor(targets: readonly string[]): OperationView[] {
-  prune();
-  return [...operations.values()].map((operation) => operation.view).filter((view) => targets.includes(view.target));
-}
