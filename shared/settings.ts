@@ -154,6 +154,11 @@ export const sandboxSettingsSchema = z.object({
   repos: z.record(z.string(), repoConfigSchema).default({}),
   /** Keyed by the version 1 sandbox key; shown in the Docker Sandboxes screen until resolved. */
   legacyOverrides: z.record(z.string(), legacyOverrideSchema).default({}),
+  /**
+   * Sandbox hosts: minutes a VM keeps running once its B has no agent left (archived agents do not
+   * count); then it stops and Start brings it back. 0 keeps it running.
+   */
+  hostKeepAliveMinutes: z.number().int().min(0).default(30),
   memoryAlert: memoryAlertSchema.default({ psiPercent: 10, availablePercent: 15 }),
   diskAlert: diskAlertSchema.default({ availablePercent: 10 }),
 });

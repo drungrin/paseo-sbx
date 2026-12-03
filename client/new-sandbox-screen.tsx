@@ -6,7 +6,7 @@ import type { HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, ConfirmButton, Field, ListRow, Note, Section, text, type Theme } from "./kit";
-import { useCancelHost, useCreateHost, useHostBranches, useHostRecords, useRemoveHost } from "./host-queries";
+import { useCancelHost, useCreateHost, useHostBranches, useHostRecords, useRemoveHost, useStartHost, useStopHost } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
 function parseCount(value: string, min: number): number | null | "invalid" {
@@ -51,6 +51,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const branches = useHostBranches(source);
   const cancel = useCancelHost();
   const remove = useRemoveHost();
+  const start = useStartHost();
+  const stop = useStopHost();
 
   // A newly chosen repository starts from its current branch; a refetch never undoes the user's pick.
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
@@ -94,6 +96,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const existing = hosts
     .filter((record) => record.state === "active" || record.state === "stopped")
     .sort((a, b) => b.createdAt - a.createdAt);
+  const archived = hosts.filter((record) => record.state === "archived").sort((a, b) => b.createdAt - a.createdAt);
+  // Start opens the workspace it brings back, like a creation, while the screen is open.
+  const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });
   const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
 
   return (
@@ -266,12 +271,19 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               key={record.name}
               first={index === 0}
               title={`${baseName(record.source)}/${record.branch}`}
-              detail={`${record.state === "stopped" ? "Stopped · " : ""}staging clone: ${record.staging}`}
+              detail={`${record.state === "stopped" ? "Stopped · " : ""}staging clone: ${record.staging}${record.error ? ` · ${record.error}` : ""}`}
               aside={
                 <>
-                  {record.serverId && record.workspaceId ? (
-                    <Button label="Open" small onPress={() => open(record)} theme={theme} />
-                  ) : null}
+                  {record.state === "stopped" ? (
+                    <Button label="Start" small busy={busy(start, record.name)} onPress={() => startAndOpen(record.name)} theme={theme} />
+                  ) : (
+                    <>
+                      {record.serverId && record.workspaceId ? (
+                        <Button label="Open" small onPress={() => open(record)} theme={theme} />
+                      ) : null}
+                      <Button label="Stop" small busy={busy(stop, record.name)} onPress={() => stop.mutate(record.name)} theme={theme} />
+                    </>
+                  )}
                   <ConfirmButton
                     label="Remove"
                     confirmLabel="Remove the VM and its work"
@@ -286,11 +298,42 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             />
           ))}
           <Note theme={theme}>
-            Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you want to keep
-            first (How this works, at the bottom of this screen).
+            Stop keeps everything and frees the VM's memory; one without agents stops by itself after the keep-alive (plugin
+            settings). Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you
+            want to keep first (How this works, at the bottom of this screen).
           </Note>
         </Section>
       ) : null}
+
+      {archived.length > 0 ? (
+        <Section title="Archived sandboxes" theme={theme}>
+          {archived.map((record, index) => (
+            <ListRow
+              key={record.name}
+              first={index === 0}
+              title={`${baseName(record.source)}/${record.branch}`}
+              detail={`All its workspaces were archived · staging clone: ${record.staging}`}
+              aside={
+                <>
+                  <Button label="Restore" small busy={busy(start, record.name)} onPress={() => startAndOpen(record.name)} theme={theme} />
+                  <ConfirmButton
+                    label="Remove"
+                    confirmLabel="Remove the VM and its work"
+                    small
+                    busy={busy(remove, record.name)}
+                    onConfirm={() => remove.mutate(record.name)}
+                    theme={theme}
+                  />
+                </>
+              }
+              theme={theme}
+            />
+          ))}
+          <Note theme={theme}>Restore starts the VM and opens the workspace on its clone again, with its agents' history.</Note>
+        </Section>
+      ) : null}
+      {start.error ? <Note tone="danger" theme={theme}>{errorMessage(start.error)}</Note> : null}
+      {stop.error ? <Note tone="danger" theme={theme}>{errorMessage(stop.error)}</Note> : null}
       {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
     </Frame>
   );

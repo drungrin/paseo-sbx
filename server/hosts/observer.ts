@@ -1,0 +1,115 @@
+import { runOperation } from "../operations";
+import { isCreating, stopHost, type HostDeps, type HostsApi } from "./provision";
+import { listRecords } from "./records";
+
+/** What a sandbox host's B holds now: workspaces and agents that are not archived. */
+export interface HostActivity {
+  workspaces: number;
+  agents: number;
+}
+
+export type ActivityProbe = (hosts: HostsApi, serverId: string) => Promise<HostActivity>;
+
+export const probeActivity: ActivityProbe = async (hosts, serverId) => {
+  const b = await hosts.client(serverId);
+  try {
+    const workspaces = await b.workspaces.list({ includeBackground: true });
+    const agents = await b.agents.list({ scope: "active", includeBackground: true });
+    return { workspaces: workspaces.entries.length, agents: agents.entries.length };
+  } finally {
+    await b.dispose().catch(() => undefined);
+  }
+};
+
+/** Archiving a workspace offers Undo for a moment: an emptied host waits this long first. */
+export const ARCHIVE_GRACE_MS = 2 * 60_000;
+
+/**
+ * Watches the active sandbox hosts through this daemon's API (`attach`, from any RPC: the plugin
+ * has no API of its own before one): a host whose B has no workspace left for `ARCHIVE_GRACE_MS`
+ * is archived, and one with no agent left for the keep-alive is stopped. A host that cannot be
+ * reached is left alone.
+ */
+export class HostObserver {
+  private hosts: HostsApi | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  private readonly emptySince = new Map<string, number>();
+  private readonly idleSince = new Map<string, number>();
+
+  constructor(
+    private readonly deps: HostDeps,
+    private readonly keepAliveMinutes: () => Promise<number>,
+    private readonly probe: ActivityProbe = probeActivity,
+    private readonly intervalMs = 60_000,
+    private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
+  ) {}
+
+  /** Gives the observer this daemon's API; the first call starts it. */
+  attach(hosts: HostsApi): void {
+    this.hosts = hosts;
+    if (!this.timer) this.timer = setInterval(() => void this.tick(), this.intervalMs);
+  }
+
+  get watching(): boolean {
+    return this.timer !== null;
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  async tick(now: number = Date.now()): Promise<void> {
+    const hosts = this.hosts;
+    if (!hosts || this.running) return;
+    this.running = true;
+    try {
+      const active = listRecords(this.deps.paths).filter((record) => record.state === "active" && record.serverId && !isCreating(record.name));
+      for (const name of [...this.emptySince.keys(), ...this.idleSince.keys()]) {
+        if (!active.some((record) => record.name === name)) {
+          this.emptySince.delete(name);
+          this.idleSince.delete(name);
+        }
+      }
+      for (const record of active) {
+        let activity: HostActivity;
+        try {
+          activity = await this.probe(hosts, record.serverId!);
+        } catch {
+          continue;
+        }
+        if (activity.workspaces === 0) {
+          const since = this.emptySince.get(record.name) ?? now;
+          this.emptySince.set(record.name, since);
+          if (now - since >= ARCHIVE_GRACE_MS) await this.stopIt(hosts, record.name, "archived");
+          continue;
+        }
+        this.emptySince.delete(record.name);
+        if (activity.agents > 0) {
+          this.idleSince.delete(record.name);
+          continue;
+        }
+        const keepAlive = await this.keepAliveMinutes();
+        if (keepAlive <= 0) continue;
+        const since = this.idleSince.get(record.name) ?? now;
+        this.idleSince.set(record.name, since);
+        if (now - since >= keepAlive * 60_000) await this.stopIt(hosts, record.name, "stopped");
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async stopIt(hosts: HostsApi, name: string, to: "stopped" | "archived"): Promise<void> {
+    this.emptySince.delete(name);
+    this.idleSince.delete(name);
+    try {
+      // An operation like the user's own Stop: it waits for nothing else on this host to run.
+      const view = await runOperation("stop-host", name, () => stopHost(this.deps, hosts, name, to));
+      this.log(`${name}: ${to === "archived" ? "archiving: no workspace left on it" : "stopping: no agent left on it"} (${view.status})`);
+    } catch (error) {
+      this.log(`${name}: could not stop it: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+}

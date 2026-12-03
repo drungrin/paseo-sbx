@@ -28,7 +28,13 @@ export const hostRecordSchema = z.object({
   gatewayPlaceholder: z.string().nullable(),
   /** `ANTHROPIC_BASE_URL` given to B's agents. */
   gatewayBaseUrl: z.string().nullable(),
-  state: z.enum(["provisioning", "active", "stopped", "failed"]),
+  /**
+   * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
+   * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
+   * workspace again, which B brings back with its agents' history). failed: a creation or removal
+   * that could not finish (Remove).
+   */
+  state: z.enum(["provisioning", "active", "stopped", "archived", "failed"]),
   /** What a creation is doing now; only meaningful while provisioning. */
   step: z.string().nullable().default(null),
   /** The workspace the creation opened on B. */
@@ -73,10 +79,28 @@ export const listHostsRpc = defineRpc({
   }),
 });
 
+/** Starts a stopped or archived sandbox host; an archived one has its clone's workspace opened again. */
 export const startHostRpc = defineRpc({
   name: "hosts.start",
   input: z.object({ name: z.string() }),
   output: operationViewSchema,
+});
+
+/** Stops a sandbox host's VM and disables its registration; its workspaces and clone stay. */
+export const stopHostRpc = defineRpc({
+  name: "hosts.stop",
+  input: z.object({ name: z.string() }),
+  output: operationViewSchema,
+});
+
+/**
+ * Called by the client when the app connects: hands this daemon's API to the plugin, which needs it
+ * to watch the sandbox hosts' activity (stop idle ones, archive emptied ones).
+ */
+export const reconcileHostsRpc = defineRpc({
+  name: "hosts.reconcile",
+  input: z.object({}),
+  output: z.object({ watching: z.boolean() }),
 });
 
 /** Stops a creation that is still running; it undoes what it did, as a failed one does. */

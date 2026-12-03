@@ -1,6 +1,6 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc } from "../shared/hosts";
+import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc, startHostRpc, stopHostRpc } from "../shared/hosts";
 import { useAwaitOperation } from "./queries";
 
 /** Sandbox hosts; polled fast while one is being created (or `creating`), so its step stays current. */
@@ -56,6 +56,33 @@ export function useCancelHost() {
       const { cancelled } = await cancel({ name });
       if (!cancelled) throw new Error("It was not running any more: it had already finished or stopped.");
     },
+    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+  });
+}
+
+export interface StartedSandboxHost {
+  name: string;
+  serverId: string | null;
+  workspaceId: string | null;
+}
+
+/** Starts a stopped or archived sandbox host (an archived one has its workspace opened again). */
+export function useStartHost() {
+  const start = useRpc(startHostRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) => (await awaitOperation(await start({ name }))) as unknown as StartedSandboxHost,
+    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+  });
+}
+
+export function useStopHost() {
+  const stop = useRpc(stopHostRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) => awaitOperation(await stop({ name })),
     onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
   });
 }

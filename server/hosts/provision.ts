@@ -7,7 +7,7 @@ import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from ".
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance } from "./instance";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { ensurePaseoLink } from "./paseo-install";
+import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
 import { hostName, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
@@ -174,7 +174,7 @@ export async function createHost(
   creating.set(name, controller);
   try {
     await ensureInstance(deps.run);
-    const paseoLink = ensurePaseoLink(deps.paths, deps.paseoInstall());
+    const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
@@ -215,13 +215,13 @@ export async function createHost(
       const create = ["create", "--clone", "--name", name, "--static-mcp", "none", "--no-progress"];
       if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
       if (input.cpus) create.push("--cpus", String(input.cpus));
-      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoLink}:ro`);
+      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoRuntime}:ro`);
       await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
 
       step("Checking the VM's mounts");
       const problems = mountProblems(
         inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-        [{ path: paseoLink, readOnly: true }],
+        [{ path: paseoRuntime, readOnly: true }],
       );
       if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
@@ -340,30 +340,67 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
 }
 
 /**
- * Starts a sandbox host's B (and its VM) and re-enables its registration. Only a complete host
- * starts: one whose creation or removal failed is removed and created again. If this Start brought
- * B up and a step fails, B is stopped (no restarts in the background) and the record keeps the
- * error; a B that was already running is left as it was.
+ * Starts a sandbox host's B (and its VM, which `sbx exec` starts) and re-enables its registration.
+ * An archived host also has its clone's workspace opened again (B brings back the archived one, with
+ * its agents' history; seen with Paseo 0.18.2), since none is left open. Only a complete
+ * host starts: one whose creation or removal failed is removed and created again. If this Start
+ * brought B up and a step fails, B is stopped (no restarts in the background) and the record keeps
+ * the error; a B that was already running is left as it was.
  */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
-  if ((record.state !== "active" && record.state !== "stopped") || !record.registrationId) {
+  const startable = record.state === "active" || record.state === "stopped" || record.state === "archived";
+  if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
   const wasRunning = deps.daemons.isRunning(name);
+  let workspaceId = record.workspaceId;
   try {
     deps.daemons.start(record);
     await deps.waitHealthy(record.port);
     await hosts.update(record.registrationId, { enabled: true });
+    if (record.state === "archived") {
+      await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);
+      const b = await hosts.client(record.serverId);
+      try {
+        workspaceId = (await b.workspaces.open({ cwd: record.staging })).id;
+      } finally {
+        await b.dispose().catch(() => undefined);
+      }
+    }
   } catch (error) {
     if (!wasRunning) {
       deps.daemons.stop(name);
-      updateRecord(deps.paths, name, { state: "stopped", error: `starting it: ${message(error)}` });
+      updateRecord(deps.paths, name, { error: `starting it: ${message(error)}` });
     }
     throw error;
   }
-  return updateRecord(deps.paths, name, { state: "active", error: null });
+  return updateRecord(deps.paths, name, { state: "active", workspaceId, error: null });
+}
+
+/**
+ * Stops a sandbox host: B, the VM (`sbx stop`; disks, clone and B's history stay) and its
+ * registration, disabled so the app does not keep trying it. `archived` marks one whose workspaces
+ * were all archived, which Start opens again.
+ */
+export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to: "stopped" | "archived" = "stopped"): Promise<HostRecord> {
+  const record = readRecord(deps.paths, name);
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  if (record.state !== "active" && !(record.state === "stopped" && to === "archived")) {
+    throw new Error(`sandbox host ${name} is ${record.state}: only a running one stops`);
+  }
+  deps.daemons.stop(name);
+  await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  let stopped = updateRecord(deps.paths, name, { state: to, workspaceId: to === "archived" ? null : record.workspaceId, error: null });
+  if (record.registrationId) {
+    try {
+      await hosts.update(record.registrationId, { enabled: false });
+    } catch (error) {
+      stopped = updateRecord(deps.paths, name, { error: `disabling its registration: ${message(error)}` });
+    }
+  }
+  return stopped;
 }
 
 /** At plugin start, without `paseo`: B daemons of active sandbox hosts run again. */
