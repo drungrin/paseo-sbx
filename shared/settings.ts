@@ -159,6 +159,12 @@ export const sandboxSettingsSchema = z.object({
    * count); then it stops and Start brings it back. 0 keeps it running.
    */
   hostKeepAliveMinutes: z.number().int().min(0).default(30),
+  /**
+   * Sandbox hosts: network destinations each repository's sandboxes may reach, keyed by the
+   * repository or worktree path they were created from, beyond the kit's own rules and the Claude
+   * gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
+   */
+  hostNetwork: z.record(z.string(), z.array(z.string().regex(/^[^\s,]+$/))).default({}),
   memoryAlert: memoryAlertSchema.default({ psiPercent: 10, availablePercent: 15 }),
   diskAlert: diskAlertSchema.default({ availablePercent: 10 }),
 });

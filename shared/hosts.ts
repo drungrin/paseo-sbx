@@ -124,6 +124,30 @@ export const hostBranchesRpc = defineRpc({
   }),
 });
 
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "repository"]) });
+
+/**
+ * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to
+ * reach and was refused. The repository's rules themselves live in the plugin settings
+ * (`hostNetwork`, keyed by `source`); changing them there reaches its sandboxes.
+ */
+export const hostNetworkRpc = defineRpc({
+  name: "hosts.network",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    source: z.string(),
+    rules: z.array(ruleSchema),
+    blocked: z.array(z.object({ host: z.string(), count: z.number(), lastSeen: z.string().nullable(), reason: z.string() })),
+  }),
+});
+
+/** Whether a sandbox host may reach a destination now, as sbx's policy decides. */
+export const checkHostAccessRpc = defineRpc({
+  name: "hosts.check-access",
+  input: z.object({ name: z.string(), target: z.string().min(1) }),
+  output: z.object({ target: z.string(), allowed: z.boolean(), reason: z.string() }),
+});
+
 export const removeHostRpc = defineRpc({
   name: "hosts.remove",
   input: z.object({ name: z.string() }),

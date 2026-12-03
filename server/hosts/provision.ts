@@ -6,6 +6,7 @@ import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
+import { reconcileSandboxRules } from "./network";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
@@ -24,6 +25,8 @@ export interface HostDeps {
   readGateway: () => Gateway | null;
   freePort: () => Promise<number>;
   waitHealthy: (port: number) => Promise<void>;
+  /** The network rules of the repository a sandbox host is created from (plugin settings). */
+  networkRules: (source: string) => Promise<string[]>;
   now?: () => number;
   /** How long a new registration may take to come online. */
   onlineTimeoutMs?: number;
@@ -234,6 +237,11 @@ export async function createHost(
         step("Letting the VM reach the Claude gateway");
         const placeholder = await installGateway(deps.run, name, gateway);
         record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayPlaceholder: placeholder });
+      }
+      const rules = await deps.networkRules(source.root);
+      if (rules.length > 0) {
+        step("Opening the repository's network rules");
+        await reconcileSandboxRules(deps.run, name, rules, gateway?.rule ?? null);
       }
 
       step("Starting Paseo in the VM");

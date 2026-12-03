@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
-import { installGateway, readGateway } from "../server/hosts/gateway";
-import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
+import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
+import { blockedDestinations, checkAccess, reconcileSandboxRules, sandboxRules } from "../server/hosts/network";
+import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import {
   applyInstanceSettings,
   ensureInstance,
@@ -365,6 +366,106 @@ describe("gateway", () => {
     expect(calls[0].args).toEqual(["policy", "allow", "network", "--sandbox", "sbx-1", "172.17.0.1:8317"]);
     expect(calls[1].args).not.toContain("sk-real");
     expect(calls[1].input).toBe("sk-real");
+  });
+});
+
+describe("network", () => {
+  const listed = (rules: object[]) => JSON.stringify({ rules });
+  const kit = {
+    scope: "sandbox:s",
+    resource_type: "network",
+    decision: "allow",
+    resources: ["api.anthropic.com:443", "deb.debian.org:80"],
+    provenance: { created_via: "provisioned" },
+  };
+  const added = (resource: string, scope = "sandbox:s") => ({
+    scope,
+    resource_type: "network",
+    decision: "allow",
+    resources: [resource],
+    provenance: { created_via: "added" },
+  });
+
+  it("tells the kit's, the gateway's and the repository's rules apart", () => {
+    const rules = sandboxRules(
+      listed([
+        kit,
+        added("172.17.0.1:8317"),
+        added("registry.npmjs.org:443"),
+        added("other.example", "sandbox:t"),
+        { scope: "global", resource_type: "network", decision: "deny", resources: ["**"] },
+      ]),
+      "s",
+      "172.17.0.1:8317",
+    );
+    expect(rules).toEqual([
+      { resource: "api.anthropic.com:443", source: "kit" },
+      { resource: "deb.debian.org:80", source: "kit" },
+      { resource: "172.17.0.1:8317", source: "gateway" },
+      { resource: "registry.npmjs.org:443", source: "repository" },
+    ]);
+  });
+
+  it("adds the repository's missing rules and removes the ones it dropped, one per resource", async () => {
+    const calls: string[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      if (args[1] === "ls") return ok(listed([kit, added("localhost:4000"), added("old.example"), added("keep.example")]));
+      if (args[1] === "rm") return { code: 1, stdout: "", stderr: "error: remove network rule: remove-resource: not found" };
+      return ok();
+    };
+    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], "localhost:4000");
+    expect(changed).toEqual({ added: ["*.npmjs.org"], removed: ["old.example"] });
+    expect(calls).toEqual([
+      "policy ls s --json",
+      "policy allow network --sandbox s *.npmjs.org",
+      "policy rm network --sandbox s --resource old.example -f",
+    ]);
+    await expect(reconcileSandboxRules(run, "s", ["a b"], null)).rejects.toThrow(/not a network rule/);
+  });
+
+  it("reports a removal sbx refuses for another reason", async () => {
+    const run: SbxRunner = async (args) =>
+      args[1] === "ls" ? ok(listed([added("old.example")])) : { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+    await expect(reconcileSandboxRules(run, "s", [], null)).rejects.toThrow(/sandboxd is not running/);
+  });
+
+  it("checks access and reads the blocked destinations of sbx 0.54", async () => {
+    const run: SbxRunner = async (args) => {
+      // sbx 0.54 exits 1 for a blocked destination, with the JSON on stdout.
+      if (args[1] === "check" && args.at(-1) === "example.com:443") {
+        return { code: 1, stdout: JSON.stringify({ allowed: false, reason: "No matching allow rule (default deny)", target: "example.com:443" }), stderr: "" };
+      }
+      if (args[1] === "check" && args.at(-1) === "down.example") return { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+      return ok(
+        JSON.stringify({
+          allowed: [{ sandbox_id: "s", host: "deb.debian.org:80", count: 1 }],
+          blocked: [
+            { sandbox_id: "s", host: "registry.npmjs.org:443", count: 1, last_seen: "2026-12-02T22:26:59.25Z", reason: "No matching allow rule (default deny)" },
+            { sandbox_id: "s", host: "example.com:443", count: 3, last_seen: "2026-12-02T22:27:10.00Z", reason: "No matching allow rule (default deny)" },
+            { sandbox_id: "t", host: "elsewhere.example:443", count: 1, last_seen: "2026-12-02T23:00:00Z", reason: "" },
+          ],
+        }),
+      );
+    };
+    await expect(checkAccess(run, "s", "example.com:443")).resolves.toEqual({
+      target: "example.com:443",
+      allowed: false,
+      reason: "No matching allow rule (default deny)",
+    });
+    await expect(checkAccess(run, "s", "a b")).rejects.toThrow(/not a host/);
+    await expect(checkAccess(run, "s", "down.example")).rejects.toThrow(/sandboxd is not running/);
+    expect((await blockedDestinations(run, "s")).map((entry) => [entry.host, entry.count])).toEqual([
+      ["example.com:443", 3],
+      ["registry.npmjs.org:443", 1],
+    ]);
+  });
+
+  it("finds the gateway's rule from the base URL a host records", () => {
+    expect(gatewayRuleOf("http://172.17.0.1:8317/")).toBe("172.17.0.1:8317");
+    expect(gatewayRuleOf("http://host.docker.internal:4000/")).toBe("localhost:4000");
+    expect(gatewayRuleOf("https://gw.example/")).toBe("gw.example:443");
+    expect(gatewayRuleOf(null)).toBeNull();
   });
 });
 
@@ -732,6 +833,7 @@ describe("provisioning", () => {
       readGateway: () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" }),
       freePort: async () => 41234,
       waitHealthy: async () => undefined,
+      networkRules: async () => [],
       onlineTimeoutMs: 1500,
     };
   });
@@ -1303,6 +1405,25 @@ exec "${realGit}" "$@"
     expect(started).toBe(true);
   });
 
+  it("opens the repository's network rules at creation, after the gateway", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.networkRules = async (source) => (source === repo ? ["registry.npmjs.org:443"] : []);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const allows = calls.filter((args) => args[0] === "policy" && args[1] === "allow").map((args) => args.at(-1));
+    expect(allows).toEqual(["172.17.0.1:8317", "registry.npmjs.org:443"]);
+    expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "registry.npmjs.org:443"]);
+  });
+
+  it("brings only the changed repositories' hosts with a sandbox to their rules", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", source: "/src/a", state: "stopped" }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", source: "/src/b" }));
+    writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/a", state: "failed" }));
+    await reconcileNetwork(deps, (source) => (source === "/src/a" ? ["a.example"] : ["b.example"]), new Set(["/src/a"]));
+    const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+    expect(allows).toEqual([["paseo-host-a-0000000a", "a.example"]]);
+  });
+
   it("registers its RPCs", () => {
     const handled: string[] = [];
     registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps, new HostObserver(deps, async () => 30));
@@ -1314,6 +1435,8 @@ exec "${realGit}" "$@"
       "hosts.reconcile",
       "hosts.start",
       "hosts.stop",
+      "hosts.network",
+      "hosts.check-access",
       "hosts.remove",
     ]);
   });

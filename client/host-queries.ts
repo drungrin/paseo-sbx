@@ -1,7 +1,18 @@
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { cancelHostRpc, createHostRpc, hostBranchesRpc, listHostsRpc, removeHostRpc, startHostRpc, stopHostRpc } from "../shared/hosts";
-import { useAwaitOperation } from "./queries";
+import {
+  cancelHostRpc,
+  checkHostAccessRpc,
+  createHostRpc,
+  hostBranchesRpc,
+  hostNetworkRpc,
+  listHostsRpc,
+  removeHostRpc,
+  startHostRpc,
+  stopHostRpc,
+} from "../shared/hosts";
+import { sandboxSettings } from "../shared/settings";
+import { saveSettings, useAwaitOperation } from "./queries";
 
 /** Sandbox hosts; polled fast while one is being created (or `creating`), so its step stays current. */
 export function useHostRecords(creating = false) {
@@ -95,4 +106,42 @@ export function useRemoveHost() {
     mutationFn: async (name: string) => awaitOperation(await remove({ name })),
     onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
   });
+}
+
+/** A sandbox host's rules (by source) and blocked destinations, while its Network section is open. */
+export function useHostNetwork(name: string | null) {
+  const get = useRpc(hostNetworkRpc);
+  return useQuery({
+    queryKey: ["host-network", name],
+    queryFn: () => get({ name: name! }),
+    enabled: name !== null,
+    refetchInterval: 5000,
+  });
+}
+
+export function useCheckHostAccess() {
+  const check = useRpc(checkHostAccessRpc);
+  return useMutation({ mutationFn: (input: { name: string; target: string }) => check(input) });
+}
+
+/**
+ * The network rules of the repository a sandbox host was created from (plugin settings,
+ * `hostNetwork`), and a save that replaces them; the server applies them to every sandbox host of
+ * that repository.
+ */
+export function useRepositoryRules(source: string | null) {
+  const settings = useSettings(sandboxSettings);
+  const client = useQueryClient();
+  const rules = settings.status === "ready" && source ? (settings.values.hostNetwork[source] ?? []) : [];
+  const save = useMutation({
+    mutationFn: async (next: string[]) => {
+      if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
+      const hostNetwork = { ...settings.values.hostNetwork, [source]: [...new Set(next)] };
+      if (hostNetwork[source].length === 0) delete hostNetwork[source];
+      await saveSettings(settings, { ...settings.values, hostNetwork });
+    },
+    // The server applies the change right after the save; the section's next poll shows it.
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-network"] }),
+  });
+  return { ready: settings.status === "ready", rules, save };
 }

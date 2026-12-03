@@ -64,6 +64,17 @@ export function readGateway(env: NodeJS.ProcessEnv = process.env, home = homedir
   };
 }
 
+/**
+ * The network rule `readGateway` gave a gateway, from the base URL a sandbox host records: a
+ * loopback gateway is `host.docker.internal` in the URL and `localhost` in sbx's policy.
+ */
+export function gatewayRuleOf(baseUrl: string | null): string | null {
+  if (!baseUrl) return null;
+  const url = new URL(baseUrl);
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return `${url.hostname === "host.docker.internal" ? "localhost" : url.hostname}:${port}`;
+}
+
 const PLACEHOLDER = /sbx-cs-[A-Za-z0-9]+/;
 
 /**

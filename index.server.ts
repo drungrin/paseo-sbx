@@ -16,7 +16,7 @@ import { syncStarship } from "./server/starship";
 import { reconcileRecreatingMarkers } from "./server/state";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
-import { registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
+import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
 import { instanceSecured } from "./server/hosts/instance";
 import { HostObserver } from "./server/hosts/observer";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
@@ -82,10 +82,23 @@ export default function contribute(server: PluginServerContext) {
     readGateway: () => readGateway(),
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
+    networkRules: async (source) => (await readSettings()).hostNetwork[source] ?? [],
   };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
   registerHostHandlers(server, hostDeps, hostObserver);
   void startHostRuntime(hostDeps);
+
+  // A repository's network rules reach its sandbox hosts as soon as they change (and once at start,
+  // for changes made while the plugin was not running), one round after another.
+  let hostNetwork: Record<string, string[]> | null = null;
+  let networking = Promise.resolve();
+  function applyHostNetwork(next: Record<string, string[]>) {
+    const before = hostNetwork;
+    hostNetwork = next;
+    const changed = before === null ? undefined : changedKeys(before, next);
+    if (changed && changed.size === 0) return;
+    networking = networking.then(() => reconcileNetwork(hostDeps, (source) => next[source] ?? [], changed));
+  }
 
   // A changed MCP choice reaches the existing sandboxes at once, one change after another. The
   // choices at startup are only recorded: launches bring each sandbox to them (the wrapper).
@@ -99,9 +112,11 @@ export default function contribute(server: PluginServerContext) {
     void updateGsdSessions(state.values);
     void syncStarship(paths, state.values.starship);
     syncCliTools(paths, cliWanted(state.values));
+    if (hostNetwork === null) applyHostNetwork(state.values.hostNetwork);
   });
   const unsubscribe = settings.subscribe((state) => {
     if (state.status !== "ready") return;
+    applyHostNetwork(state.values.hostNetwork);
     void syncStarship(paths, state.values.starship);
     // Turning an additional CLI on, for every repository or one, is the consent to download it.
     syncCliTools(paths, cliWanted(state.values));
@@ -124,4 +139,10 @@ export default function contribute(server: PluginServerContext) {
     hostObserver.stop();
     hostDeps.daemons.stopAll();
   };
+}
+
+/** Keys whose list differs between two records of lists. */
+function changedKeys(before: Record<string, string[]>, after: Record<string, string[]>): Set<string> {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return new Set([...keys].filter((key) => JSON.stringify(before[key] ?? []) !== JSON.stringify(after[key] ?? [])));
 }

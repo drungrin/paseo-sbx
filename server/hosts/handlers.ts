@@ -2,6 +2,8 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   cancelHostRpc,
+  checkHostAccessRpc,
+  hostNetworkRpc,
   createHostRpc,
   hostBranchesRpc,
   listHostsRpc,
@@ -11,11 +13,13 @@ import {
   stopHostRpc,
 } from "../../shared/hosts";
 import { runOperation } from "../operations";
+import { gatewayRuleOf } from "./gateway";
+import { blockedDestinations, checkAccess, listSandboxRules, reconcileSandboxRules } from "./network";
 import type { HostObserver } from "./observer";
 import { applyInstanceSettings, setInstanceReady } from "./instance";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
-import { isHostName, listRecords, updateRecord } from "./records";
+import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { inspectSource, listBranches } from "./staging";
 
 function checkedName(name: string): string {
@@ -72,6 +76,18 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
       return { name: record.name };
     });
   });
+  server.handle(hostNetworkRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    const [rules, blocked] = await Promise.all([
+      listSandboxRules(deps.run, name, gatewayRuleOf(record.gatewayBaseUrl)),
+      blockedDestinations(deps.run, name),
+    ]);
+    return { source: record.source, rules, blocked };
+  });
+  server.handle(checkHostAccessRpc, async ({ name, target }) => {
+    existingRecord(deps, name);
+    return checkAccess(deps.run, name, target.trim());
+  });
   server.handle(removeHostRpc, async ({ name }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("remove-host", checkedName(name), async () => {
@@ -79,6 +95,38 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
       return { name };
     });
   });
+}
+
+function existingRecord(deps: HostDeps, name: string) {
+  const record = readRecord(deps.paths, checkedName(name));
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  return record;
+}
+
+/** States whose sandbox exists in sbx and keeps its rules (a stopped VM keeps its policy too). */
+const WITH_SANDBOX = new Set(["active", "stopped", "archived"]);
+
+/**
+ * Brings the sandbox hosts of the given repositories (all when `sources` is omitted) to their
+ * repository's rules (`rules(source)`). One host's failure is logged and the others go on.
+ */
+export async function reconcileNetwork(
+  deps: Pick<HostDeps, "paths" | "run">,
+  rules: (source: string) => readonly string[],
+  sources?: ReadonlySet<string>,
+): Promise<void> {
+  for (const record of listRecords(deps.paths)) {
+    if (!WITH_SANDBOX.has(record.state) || isCreating(record.name)) continue;
+    if (sources && !sources.has(record.source)) continue;
+    try {
+      const changed = await reconcileSandboxRules(deps.run, record.name, rules(record.source), gatewayRuleOf(record.gatewayBaseUrl));
+      if (changed.added.length + changed.removed.length > 0) {
+        console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
+      }
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: applying its repository's network rules: ${error instanceof Error ? error.message : error}`);
+    }
+  }
 }
 
 /**
