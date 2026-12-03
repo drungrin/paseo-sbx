@@ -1,17 +1,8 @@
 {
   "id": "paseo-sbx",
   "name": "Docker Sandboxes",
-  "description": "Run each workspace's Claude and Codex agents in its own Docker Sandboxes microVM.",
-  "media": [
-    "docs/screenshots/panel-overview.png",
-    "docs/screenshots/sandboxes-overview.png",
-    "docs/screenshots/panel-services.png",
-    "docs/screenshots/panel-template.png",
-    "docs/screenshots/sandboxes-agents.png",
-    "docs/screenshots/sandboxes-mcp.png",
-    "docs/screenshots/panel-phone.png"
-  ],
+  "description": "Give each sandboxed workspace its own Docker Sandboxes microVM with a Paseo daemon inside, connected to yours as a host.",
   "requirements": {
-    "paseo": ">=0.13.0"
+    "paseo": ">=0.18.0"
   }
 }

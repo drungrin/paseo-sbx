@@ -1,0 +1,353 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * A sandbox host: one Docker Sandboxes microVM running its own Paseo daemon (host B), registered on
+ * this daemon (host A) as a connected host. Recorded on the host side only. `serverId` is the one
+ * field that comes from B, which reports it: treat it as untrusted, never as an identity.
+ */
+/** The step a cancelled creation shows while it undoes what it did. */
+export const CANCELLING = "Cancelling: removing what was created";
+
+export const hostRecordSchema = z.object({
+  /** sbx sandbox name. */
+  name: z.string(),
+  /** The repository or worktree the user picked, on the host. */
+  source: z.string(),
+  /** Branch the clone is on: the new branch when one was asked for, else the base branch. */
+  branch: z.string(),
+  /** Host-side staging clone given to `sbx create --clone` (tracked files and history). */
+  staging: z.string(),
+  /** Host loopback port B is published on. */
+  port: z.number().int(),
+  /** Connected-host registration on this daemon, once added. */
+  registrationId: z.string().nullable(),
+  /** B's server id, once it came online, as B reports it (untrusted). */
+  serverId: z.string().nullable(),
+  /** Placeholder sbx's proxy swaps for the gateway token; not a secret. Null without a gateway. */
+  gatewayPlaceholder: z.string().nullable(),
+  /** `ANTHROPIC_BASE_URL` given to B's agents. */
+  gatewayBaseUrl: z.string().nullable(),
+  /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
+  gatewayRule: z.string().nullable().default(null),
+  /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
+  mcp: z.array(z.string()).default([]),
+  /**
+   * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
+   * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
+   * workspace again, which B brings back with its agents' history). failed: a creation or removal
+   * that could not finish (Remove).
+   */
+  state: z.enum(["provisioning", "active", "stopped", "archived", "failed"]),
+  /** What a creation is doing now; only meaningful while provisioning. */
+  step: z.string().nullable().default(null),
+  /** The workspace the creation opened on B. */
+  workspaceId: z.string().nullable().default(null),
+  error: z.string().nullable(),
+  createdAt: z.number(),
+});
+export type HostRecord = z.infer<typeof hostRecordSchema>;
+
+const operationViewSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  target: z.string(),
+  status: z.enum(["running", "done", "failed"]),
+  error: z.string().nullable(),
+  result: z.json().nullable(),
+  startedAt: z.number(),
+});
+
+export const createHostRpc = defineRpc({
+  name: "hosts.create",
+  input: z.object({
+    /** Absolute path of a git repository or worktree on the host. */
+    source: z.string().min(1),
+    /** Branch to start from; the source's current branch when omitted. */
+    branch: z.string().min(1).optional(),
+    /** A new branch cut from `branch` in the sandbox's clone; the source repository is not touched. */
+    newBranch: z.string().min(1).optional(),
+    memoryMiB: z.number().int().min(512).optional(),
+    /** 0 or omitted: sbx's default. */
+    cpus: z.number().int().min(0).optional(),
+  }),
+  output: operationViewSchema,
+});
+
+export const listHostsRpc = defineRpc({
+  name: "hosts.list",
+  input: z.object({}),
+  output: z.object({
+    /** `creating`: a creation runs in this process now (Cancel applies; otherwise Remove does). */
+    hosts: z.array(hostRecordSchema.extend({ creating: z.boolean() })),
+  }),
+});
+
+/** Starts a stopped or archived sandbox host; an archived one has its clone's workspace opened again. */
+export const startHostRpc = defineRpc({
+  name: "hosts.start",
+  input: z.object({ name: z.string() }),
+  output: operationViewSchema,
+});
+
+/** Stops a sandbox host's VM and disables its registration; its workspaces and clone stay. */
+export const stopHostRpc = defineRpc({
+  name: "hosts.stop",
+  input: z.object({ name: z.string() }),
+  output: operationViewSchema,
+});
+
+/**
+ * Called by the client while the New sandbox sidebar item is mounted (at mount, then every minute,
+ * so a restarted plugin gets it back): hands this daemon's API to the plugin, which needs it to watch
+ * the sandbox hosts' activity (stop idle ones, archive emptied ones).
+ */
+export const reconcileHostsRpc = defineRpc({
+  name: "hosts.reconcile",
+  input: z.object({}),
+  output: z.object({ watching: z.boolean() }),
+});
+
+/** Stops a creation that is still running; it undoes what it did, as a failed one does. */
+export const cancelHostRpc = defineRpc({
+  name: "hosts.cancel",
+  input: z.object({ name: z.string() }),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
+/** The branches a sandbox host can start from in a repository on this host. */
+export const hostBranchesRpc = defineRpc({
+  name: "hosts.branches",
+  input: z.object({ source: z.string().min(1) }),
+  output: z.object({
+    root: z.string(),
+    current: z.string().nullable(),
+    branches: z.array(z.string()),
+    /** Tracked files with uncommitted changes: they stay out of the sandbox. */
+    uncommitted: z.number(),
+  }),
+});
+
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "repository"]) });
+
+/**
+ * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to
+ * reach and was refused. The repository's rules themselves live in the plugin settings
+ * (`hostNetwork`, keyed by `source`); changing them there reaches its sandboxes.
+ */
+export const hostNetworkRpc = defineRpc({
+  name: "hosts.network",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    source: z.string(),
+    rules: z.array(ruleSchema),
+    blocked: z.array(z.object({ host: z.string(), count: z.number(), lastSeen: z.string().nullable(), reason: z.string() })),
+    /** Why the repository's rules could not be applied to this host last time, until they are. */
+    applyError: z.string().nullable(),
+  }),
+});
+
+/** Whether a sandbox host may reach a destination now, as sbx's policy decides. */
+export const checkHostAccessRpc = defineRpc({
+  name: "hosts.check-access",
+  input: z.object({ name: z.string(), target: z.string().min(1) }),
+  output: z.object({ target: z.string(), allowed: z.boolean(), reason: z.string() }),
+});
+
+export const removeHostRpc = defineRpc({
+  name: "hosts.remove",
+  input: z.object({ name: z.string() }),
+  output: operationViewSchema,
+});
+
+/**
+ * The sandbox instance's own Docker sign-in, by Docker's device flow: open `url` on any device and
+ * confirm `code` there. `state` follows it to the end.
+ */
+export const dockerSignInViewSchema = z.object({
+  id: z.string(),
+  state: z.enum(["waiting", "done", "failed", "cancelled"]),
+  url: z.string().nullable(),
+  code: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type DockerSignInView = z.infer<typeof dockerSignInViewSchema>;
+
+/** Whether the sandbox instance is signed in to Docker (null: sbx could not tell, see `problem`). */
+export const dockerStatusRpc = defineRpc({
+  name: "hosts.docker-status",
+  input: z.object({}),
+  output: z.object({
+    signedIn: z.boolean().nullable(),
+    problem: z.string().nullable(),
+    signIn: dockerSignInViewSchema.nullable(),
+  }),
+});
+
+/** Starts the sandbox instance's Docker sign-in, or returns the one under way. */
+export const dockerSignInRpc = defineRpc({
+  name: "hosts.docker-sign-in",
+  input: z.object({}),
+  output: dockerSignInViewSchema,
+});
+
+export const dockerSignInCancelRpc = defineRpc({
+  name: "hosts.docker-sign-in-cancel",
+  input: z.object({}),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
+const mcpServerSchema = z.object({
+  name: z.string(),
+  url: z.string().nullable(),
+  /** sbx's status: "ready", "needs-auth", "needs-secret", or one it adds later. */
+  status: z.string(),
+  detail: z.string().nullable(),
+  /** The command that fixes its status, as sbx names it, to run against the sandbox-host instance. */
+  nextStep: z.string().nullable(),
+  auth: z.enum(["none", "api-key", "oauth"]),
+});
+export type HostMcpServer = z.infer<typeof mcpServerSchema>;
+
+/**
+ * The MCP servers registered in the sandbox-host instance, and what one host has loaded. Which ones
+ * a repository's sandboxes load lives in the plugin settings (`hostMcp`, keyed by `source`).
+ */
+export const hostMcpRpc = defineRpc({
+  name: "hosts.mcp",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    source: z.string(),
+    servers: z.array(mcpServerSchema),
+    /** False when sbx's list itself could not be read: `servers` then says nothing about what is registered. */
+    listed: z.boolean(),
+    /** What sbx printed that the plugin could not read (its output format changed), if anything. */
+    unrecognized: z.string().nullable(),
+    loaded: z.array(z.string()),
+    /** Why the repository's servers could not be applied to this host last time, until they are. */
+    applyError: z.string().nullable(),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
+/** Registers a remote MCP server in the sandbox-host instance (no sign-in: an OAuth one waits for it). */
+export const addHostMcpRpc = defineRpc({
+  name: "hosts.mcp-add",
+  input: z.object({
+    name: z.string(),
+    url: z.string(),
+    /** Sent in `header` on every request; the value goes to sbx's secret store only. */
+    apiKey: z.object({ header: z.string(), value: z.string().min(1) }).nullable(),
+  }),
+  output: mcpServerSchema,
+});
+
+/** Removes a server from the sandbox-host instance, once no repository loads it. */
+export const removeHostMcpRpc = defineRpc({
+  name: "hosts.mcp-remove",
+  input: z.object({ name: z.string() }),
+  output: z.object({ removed: z.boolean() }),
+});
+
+/** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */
+export const SECRET_SERVICES = [
+  "anthropic",
+  "copilot",
+  "cursor",
+  "devin",
+  "droid",
+  "github",
+  "google",
+  "groq",
+  "mistral",
+  "nebius",
+  "openai",
+  "openrouter",
+  "xai",
+] as const;
+
+const secretServiceSchema = z.enum(SECRET_SERVICES);
+
+/**
+ * The service secrets that apply to a sandbox host: the ones scoped to it, and the global ones of
+ * the sandbox-host instance's secret store. Names only: sbx never shows a value.
+ */
+export const hostSecretsRpc = defineRpc({
+  name: "hosts.secrets",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    sandbox: z.array(z.string()),
+    global: z.array(z.string()),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
+/** Stores a service secret for one sandbox host only; the value goes to sbx through stdin. */
+export const setHostSecretRpc = defineRpc({
+  name: "hosts.secret-set",
+  input: z.object({ name: z.string(), service: secretServiceSchema, value: z.string().min(1) }),
+  output: z.object({ stored: z.boolean() }),
+});
+
+/** Removes a service secret scoped to one sandbox host. */
+export const removeHostSecretRpc = defineRpc({
+  name: "hosts.secret-remove",
+  input: z.object({ name: z.string(), service: secretServiceSchema }),
+  output: z.object({ removed: z.boolean() }),
+});
+
+const hostPortSchema = z.object({
+  hostIp: z.string(),
+  hostPort: z.number().int(),
+  sandboxPort: z.number().int(),
+  protocol: z.string(),
+  /** B's own publication, through which this daemon reaches the host: never unpublished here. */
+  paseo: z.boolean(),
+});
+export type HostPort = z.infer<typeof hostPortSchema>;
+
+const hostDetailsSchema = z.object({
+  /** Whether sbx has the sandbox; null when `sbx ls` could not tell. */
+  exists: z.boolean().nullable(),
+  /** sbx's status ("running", "stopped", ...). */
+  status: z.string().nullable(),
+  cpus: z.number().nullable(),
+  memoryMiB: z.number().nullable(),
+  /** The image the VM runs. */
+  image: z.string().nullable(),
+  /** Host disk the sandbox takes beyond the shared image: its filesystem's changes and its Docker volume. */
+  disk: z.object({ filesystemBytes: z.number().nullable(), dockerBytes: z.number().nullable() }).nullable(),
+  /** Published ports; a stopped VM lists none (sbx keeps them and publishes them again when it starts). */
+  ports: z.array(hostPortSchema),
+  /** sbx calls that failed: their part of the view is empty. */
+  problems: z.array(z.string()),
+});
+export type HostDetails = z.infer<typeof hostDetailsSchema>;
+
+/** A sandbox host as sbx sees it now (status, resources, image, disk, ports); never starts its VM. */
+export const hostDetailsRpc = defineRpc({
+  name: "hosts.details",
+  input: z.object({ name: z.string() }),
+  output: hostDetailsSchema,
+});
+
+const portInput = z.object({
+  name: z.string(),
+  sandboxPort: z.number().int().min(1).max(65535),
+  hostPort: z.number().int().min(1).max(65535),
+});
+
+/** Publishes a port of an active sandbox host's VM on this host's loopback, at the port chosen. */
+export const publishHostPortRpc = defineRpc({
+  name: "hosts.port-publish",
+  input: portInput,
+  output: operationViewSchema,
+});
+
+export const unpublishHostPortRpc = defineRpc({
+  name: "hosts.port-unpublish",
+  input: portInput,
+  output: operationViewSchema,
+});

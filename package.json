@@ -10,21 +10,14 @@
     "index.server.tsx",
     "client/",
     "server/",
-    "shared/",
-    "docs/screenshots/panel-overview.png",
-    "docs/screenshots/sandboxes-overview.png",
-    "docs/screenshots/panel-services.png",
-    "docs/screenshots/panel-template.png",
-    "docs/screenshots/sandboxes-agents.png",
-    "docs/screenshots/sandboxes-mcp.png",
-    "docs/screenshots/panel-phone.png"
+    "shared/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "^0.13.2",
+    "@getpaseo/plugin": "^0.18.2",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
@@ -34,7 +27,7 @@
     "vitest": "4.1.11",
     "zod": "^4.4.3"
   },
-  "description": "Run each Paseo workspace's Claude and Codex agents in its own Docker Sandboxes microVM.",
+  "description": "Give each Paseo workspace its own Docker Sandboxes microVM with a Paseo daemon inside, connected to yours as a host.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/drungrin/paseo-sbx.git"

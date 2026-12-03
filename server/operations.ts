@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { OperationView } from "../shared/rpc";
+import type { OperationView } from "../shared/operations";
 
 interface Operation {
   view: OperationView;
@@ -18,8 +18,8 @@ function prune(): void {
 
 /**
  * Runs a sandbox operation in the plugin process and waits up to `waitMs` for it. The daemon
- * fails a plugin RPC after 30 s while its handler keeps running, and a first sandbox creation
- * (image pull), a template save or a recreation can take longer: a slower operation returns as
+ * fails a plugin RPC after 30 s while its handler keeps running, and a sandbox host's creation
+ * (image pull, clone) or a Migrate can take longer: a slower operation returns as
  * running and the client polls `operation.get`. One operation per target at a time.
  */
 export async function runOperation(

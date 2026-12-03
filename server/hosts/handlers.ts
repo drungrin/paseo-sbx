@@ -1,0 +1,324 @@
+import { join } from "node:path";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  addHostMcpRpc,
+  cancelHostRpc,
+  checkHostAccessRpc,
+  hostNetworkRpc,
+  createHostRpc,
+  dockerSignInCancelRpc,
+  dockerSignInRpc,
+  dockerStatusRpc,
+  hostBranchesRpc,
+  hostDetailsRpc,
+  hostMcpRpc,
+  hostSecretsRpc,
+  listHostsRpc,
+  publishHostPortRpc,
+  reconcileHostsRpc,
+  removeHostMcpRpc,
+  removeHostRpc,
+  removeHostSecretRpc,
+  setHostSecretRpc,
+  startHostRpc,
+  stopHostRpc,
+  unpublishHostPortRpc,
+  type DockerSignInView,
+} from "../../shared/hosts";
+import { getOperationRpc } from "../../shared/operations";
+import { getOperation, runOperation } from "../operations";
+import { hostDetails, publishHostPort, unpublishHostPort } from "./dashboard";
+import { gatewayRuleOf } from "./gateway";
+import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
+import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
+import type { HostObserver } from "./observer";
+import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
+import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
+import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
+import { syncPaseoRuntime } from "./paseo-install";
+import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
+import { isHostName, listRecords, readRecord, updateRecord } from "./records";
+import { inspectSource, listBranches } from "./staging";
+
+function checkedName(name: string): string {
+  if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
+  return name;
+}
+
+/**
+ * Sandbox-host RPCs. Creation can outlast a plugin RPC (first image download), so it runs as an
+ * operation the client polls with `operation.get`; the operation's target is the sandbox's name,
+ * and its record shows the current step. Every handler that gets `paseo` hands this daemon's API to
+ * the observer.
+ */
+export function registerHostHandlers(
+  server: PluginServerContext,
+  deps: HostDeps,
+  observer: HostObserver,
+  spawnLogin: LoginSpawner,
+  /** Every repository's MCP servers (plugin settings, `hostMcp`). */
+  mcpChoices: () => Promise<Record<string, string[]>>,
+  /** Called with this daemon's API on each `hosts.reconcile` (the old model's retirement needs it). */
+  onApi: (paseo: PluginHandlerContext["paseo"]) => void = () => undefined,
+): void {
+  server.handle(getOperationRpc, ({ id }) => getOperation(id));
+  server.handle(dockerStatusRpc, async () => {
+    const signIn = dockerSignInView();
+    try {
+      return { signedIn: await dockerSignedIn(deps.run), problem: null, signIn };
+    } catch (error) {
+      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn };
+    }
+  });
+  // Signed in, the instance is secured again and the hosts it held back start. A sign-in confirmed
+  // on Docker's page and then cancelled here may have gone through too: sbx tells.
+  const afterSignIn = async (state: DockerSignInView["state"]) => {
+    if (state === "done" || (await dockerSignedIn(deps.run))) await bringUpHosts(deps, true);
+  };
+  server.handle(dockerSignInRpc, async () =>
+    startDockerSignIn(spawnLogin, (state) => {
+      void afterSignIn(state).catch((error) =>
+        console.warn(`[paseo-sbx] after the Docker sign-in: ${error instanceof Error ? error.message : error}`),
+      );
+    }),
+  );
+  server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
+  server.handle(createHostRpc, async (input, { paseo }) => {
+    observer.attach(paseo.hosts);
+    const prepared = await prepareHost(input);
+    return runOperation("create-host", prepared.name, async () => {
+      const created = await createHost(deps, paseo.hosts, input, prepared);
+      return {
+        name: created.record.name,
+        serverId: created.record.serverId,
+        workspaceId: created.record.workspaceId,
+        uncommitted: created.uncommitted,
+      };
+    });
+  });
+  server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
+  server.handle(hostBranchesRpc, async ({ source }) => {
+    const info = await inspectSource(source);
+    const branches = await listBranches(info.root);
+    if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
+    return { root: info.root, current: info.branch, branches, uncommitted: info.uncommitted };
+  });
+  server.handle(listHostsRpc, async (_input, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return { hosts: listRecords(deps.paths).map((record) => ({ ...record, creating: isCreating(record.name) })) };
+  });
+  server.handle(reconcileHostsRpc, async (_input, { paseo }) => {
+    observer.attach(paseo.hosts);
+    onApi(paseo);
+    return { watching: observer.watching };
+  });
+  server.handle(startHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("start-host", checkedName(name), async () => {
+      const record = await startHost(deps, paseo.hosts, name);
+      return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
+    });
+  });
+  server.handle(stopHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("stop-host", checkedName(name), async () => {
+      const record = await stopHost(deps, paseo.hosts, name);
+      return { name: record.name };
+    });
+  });
+  server.handle(hostNetworkRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    const [rules, blocked] = await Promise.all([
+      listSandboxRules(deps.run, name, gatewayRuleOf(record)),
+      blockedDestinations(deps.run, name),
+    ]);
+    return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
+  });
+  server.handle(hostDetailsRpc, async ({ name }) => hostDetails(deps.run, existingRecord(deps, name)));
+  // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
+  server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
+    runOperation("publish-port", checkedName(name), async () =>
+      publishHostPort(
+        deps.run,
+        existingRecord(deps, name),
+        sandboxPort,
+        hostPort,
+        listRecords(deps.paths).filter((other) => other.name !== name).map((other) => other.port),
+      ),
+    ),
+  );
+  server.handle(unpublishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
+    runOperation("unpublish-port", checkedName(name), async () => {
+      await unpublishHostPort(deps.run, existingRecord(deps, name), sandboxPort, hostPort);
+      return { name };
+    }),
+  );
+  server.handle(checkHostAccessRpc, async ({ name, target }) => {
+    existingRecord(deps, name);
+    return checkAccess(deps.run, name, target.trim());
+  });
+  server.handle(hostMcpRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    const registry = await listHostMcp(deps.run);
+    return {
+      source: record.source,
+      ...registry,
+      loaded: record.mcp,
+      applyError: mcpApplyError(name),
+      instanceEnv: instanceEnv(deps.paths),
+    };
+  });
+  server.handle(addHostMcpRpc, async (input) => addHostMcp(deps.run, input));
+  server.handle(removeHostMcpRpc, async ({ name }) => {
+    await removeHostMcp(deps, name, await mcpChoices());
+    return { removed: true };
+  });
+  server.handle(hostSecretsRpc, async ({ name }) => {
+    existingRecord(deps, name);
+    return { ...(await listHostSecrets(deps.run, name)), instanceEnv: instanceEnv(deps.paths) };
+  });
+  server.handle(setHostSecretRpc, async ({ name, service, value }) => {
+    existingRecord(deps, name);
+    await setHostSecret(deps.run, name, service, value);
+    return { stored: true };
+  });
+  server.handle(removeHostSecretRpc, async ({ name, service }) => {
+    existingRecord(deps, name);
+    await removeHostSecret(deps.run, name, service);
+    return { removed: true };
+  });
+  server.handle(removeHostRpc, async ({ name }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("remove-host", checkedName(name), async () => {
+      await removeHost(deps, paseo.hosts, name);
+      return { name };
+    });
+  });
+}
+
+function existingRecord(deps: HostDeps, name: string) {
+  const record = readRecord(deps.paths, checkedName(name));
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  return record;
+}
+
+/** States whose sandbox exists in sbx and keeps its rules (a stopped VM keeps its policy too). */
+const WITH_SANDBOX = new Set(["active", "stopped", "archived"]);
+
+/**
+ * Brings the sandbox hosts of the given repositories (all when `sources` is omitted), and every host
+ * whose last attempt failed, to their repository's rules (`rules(source)`). One host's failure is
+ * logged and kept for the next round; the others go on. A creation still running is left to
+ * `createHost`, which catches up once its record is active.
+ */
+export async function reconcileNetwork(
+  deps: Pick<HostDeps, "paths" | "run">,
+  rules: (source: string) => readonly string[],
+  sources?: ReadonlySet<string>,
+): Promise<void> {
+  for (const record of listRecords(deps.paths)) {
+    if (!WITH_SANDBOX.has(record.state)) continue;
+    if (sources && !sources.has(record.source) && !rulesApplyError(record.name)) continue;
+    try {
+      const changed = await applyRepositoryRules(deps.run, record.name, rules(record.source), gatewayRuleOf(record));
+      if (changed.added.length + changed.removed.length > 0) {
+        console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
+      }
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: applying its repository's network rules: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+}
+
+/**
+ * Plugin start: a creation the previous process left half done is marked failed (its pieces stay
+ * for Remove to clean), then the sandbox hosts are brought up (`bringUpHosts`).
+ */
+export async function startHostRuntime(deps: HostDeps): Promise<void> {
+  // Before anything awaits: once RPCs can run, a provisioning record may be a live creation.
+  for (const record of listRecords(deps.paths)) {
+    if (record.state !== "provisioning" || isCreating(record.name)) continue;
+    try {
+      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  await bringUpHosts(deps);
+}
+
+const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
+
+let securing: Promise<boolean> | null = null;
+
+/**
+ * Applies the instance's settings and checks its Docker sign-in; whether it restarted sandboxd. One
+ * at a time: a call while one runs (a Start's retry during plugin start) shares it, so no two of
+ * them stop the VMs and restart sandboxd together. A `fresh` call (the end of a sign-in) waits for
+ * the one under way and then runs again: the one under way may have checked before the sign-in.
+ */
+function secureInstance(deps: HostDeps, fresh = false): Promise<boolean> {
+  if (securing && !fresh) return securing;
+  const before = securing?.catch(() => undefined) ?? Promise.resolve();
+  const mine: Promise<boolean> = before
+    .then(async () => {
+      const restarted = await applyInstanceSettings(
+        deps.run,
+        join(deps.paths.root, "instance-restart-pending"),
+        join(deps.paths.root, "instance-environment"),
+      );
+      await requireDockerSignIn(deps.run);
+      return restarted;
+    })
+    .finally(() => {
+      if (securing === mine) securing = null;
+    });
+  securing = mine;
+  return mine;
+}
+
+/**
+ * The instance is secured (its settings keep the user's SSH agent and browser out of the VMs, and it
+ * is signed in to Docker with its own sign-in; creations and Starts wait for this, and no B starts
+ * if it fails); the Paseo copy the VMs mount follows this daemon's install (an upgrade or a node
+ * switch reaches every B as it starts again); and B daemons of active sandbox hosts start. Runs at
+ * plugin start and again once the instance is signed in. A failure stays with its host.
+ */
+export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise<void> {
+  // The instance first: no B may run on a sandboxd that forwards the user's SSH agent.
+  const secured = secureInstance(deps, afterSignIn);
+  setInstanceReady(secured, () => secureInstance(deps));
+  try {
+    if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
+  } catch (error) {
+    // Shown with each host: its VM may be stopped and its B is not started; Start tries again.
+    const why = NOT_STARTED + (error instanceof Error ? error.message : String(error));
+    for (const record of listRecords(deps.paths)) {
+      if (record.state === "active") {
+        try {
+          updateRecord(deps.paths, record.name, { error: why });
+        } catch {
+          // the warning below still says it
+        }
+      }
+    }
+    console.warn(`[paseo-sbx] securing the sandbox instance, sandbox hosts not started: ${error instanceof Error ? error.message : error}`);
+    return;
+  }
+  try {
+    const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall());
+    if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's install`);
+  } catch (error) {
+    console.warn(`[paseo-sbx] updating the sandbox hosts' Paseo copy: ${error instanceof Error ? error.message : error}`);
+  }
+  // One host's trouble stays with it: the rest of the plugin starts anyway.
+  for (const record of listRecords(deps.paths)) {
+    try {
+      // The reason an earlier bring-up gave no longer holds.
+      const current = record.error?.startsWith(NOT_STARTED) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      resumeHosts(deps, [current]);
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+}

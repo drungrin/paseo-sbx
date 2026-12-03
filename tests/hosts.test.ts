@@ -1,0 +1,2388 @@
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostRecord } from "../shared/hosts";
+import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
+import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
+import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
+import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
+import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
+import { listHostSecrets, removeHostSecret, setHostSecret } from "../server/hosts/secrets";
+import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, staticMcp } from "../server/hosts/mcp";
+import {
+  applyInstanceSettings,
+  DockerSignInNeeded,
+  dockerSignedIn,
+  INSTANCE_ENVIRONMENT,
+  requireDockerSignIn,
+  ensureInstance,
+  globalAllows,
+  instanceReady,
+  instanceSecured,
+  parsePolicyRules,
+  setInstanceReady,
+} from "../server/hosts/instance";
+import { mountProblems } from "../server/hosts/mounts";
+import { hostDetails, isPaseoPort, publishHostPort, unpublishHostPort } from "../server/hosts/dashboard";
+import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
+import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
+import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
+import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
+import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
+import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
+
+let root: string;
+let paths: HostPaths;
+/** Short, as the plugin's runtime folder is: sbx would not bind sockets under a long state link. */
+let runtimeDir: string;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "paseo-sbx-hosts-")));
+  runtimeDir = mkdtempSync("/tmp/r");
+  paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: runtimeDir }, join(root, "home"));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  // Module state: a test that fails halfway must not leave the next ones waiting or refused.
+  setInstanceReady(Promise.resolve());
+  rmSync(root, { recursive: true, force: true });
+  rmSync(runtimeDir, { recursive: true, force: true });
+});
+
+function gitRun(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+}
+
+function makeRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  gitRun(dir, "init", "-q", "-b", "main");
+  writeFileSync(join(dir, "README.md"), "hello\n");
+  gitRun(dir, "add", ".");
+  gitRun(dir, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+  return dir;
+}
+
+const ok = (stdout = "", stderr = ""): SbxResult => ({ code: 0, stdout, stderr });
+
+function record(overrides: Partial<HostRecord> = {}): HostRecord {
+  return {
+    name: "paseo-host-app-0123abcd",
+    source: "/src/app",
+    branch: "main",
+    staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
+    port: 40123,
+    registrationId: null,
+    serverId: null,
+    gatewayPlaceholder: null,
+    gatewayBaseUrl: null,
+    gatewayRule: null,
+    mcp: [],
+    state: "active",
+    step: null,
+    workspaceId: null,
+    error: null,
+    createdAt: 1,
+    ...overrides,
+  };
+}
+
+describe("sbx environment", () => {
+  it("isolates the instance's state, config and cache and drops credentials", () => {
+    const env = hostSbxEnv(paths, {
+      PATH: "/bin",
+      PASEO_PASSWORD: "secret",
+      GH_TOKEN: "t",
+      HOME: "/h",
+      XDG_CACHE_HOME: "/shared",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      SSH_AUTH_SOCK: "/run/user/1000/ssh-agent",
+      SSH_AGENT_PID: "123",
+    });
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    expect(env.SSH_AGENT_PID).toBeUndefined();
+    expect(env.XDG_STATE_HOME).toBe(paths.sbxStateLink);
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${paths.noBus}`);
+    expect(env.XDG_CONFIG_HOME).toBe(paths.sbxConfig);
+    expect(env.XDG_CACHE_HOME).toBe(paths.sbxCache);
+    expect(env.PASEO_PASSWORD).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
+    expect(env.PATH).toBe("/bin");
+  });
+
+  it("gives sbx a short link to the instance's state, made again when missing or wrong", () => {
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+    expect(statSync(paths.sbxConfig).mode & 0o777).toBe(0o700);
+    rmSync(paths.sbxStateLink);
+    symlinkSync(root, paths.sbxStateLink);
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+    rmSync(paths.sbxStateLink);
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+  });
+
+  it("refuses a state path sbx would bind through its shared link, and a path that is not its link", async () => {
+    const long = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: join(root, "r".repeat(60)) }, join(root, "home"));
+    expect(() => ensureSbxStateLink(long)).toThrow(/too long: sbx would share sockets/);
+    const result = await sbxRunner(long, "true")([]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/too long/);
+    writeFileSync(paths.sbxStateLink, "");
+    expect(() => ensureSbxStateLink(paths)).toThrow(/is not the sandbox instance's state link/);
+  });
+
+  it("runs no sbx for a B when the state link is refused, and says why", async () => {
+    writeFileSync(paths.sbxStateLink, "");
+    const child = sbxSpawner(paths, "false")(["exec", "x"]);
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/state link: .* is not the sandbox instance's state link/);
+  });
+
+  it("logs why a B was not run on a refused state link", async () => {
+    writeFileSync(paths.sbxStateLink, "");
+    const logged: string[] = [];
+    const daemons = new HostDaemons(sbxSpawner(paths, "false"), paths.paseoRuntime, (message) => logged.push(message));
+    daemons.start(record());
+    await vi.waitFor(() => expect(logged).toHaveLength(1));
+    daemons.stopAll();
+    expect(logged[0]).toMatch(/B exited \(code 1\).*is not the sandbox instance's state link/s);
+  });
+
+  it("calls back on Cancel only once sbx has exited", async () => {
+    const script = join(root, "slow-sbx");
+    const marker = join(root, "exited");
+    // Takes a while to handle TERM, and leaves a mark as it exits.
+    writeFileSync(script, `#!/bin/sh\ntrap 'sleep 0.3; touch "$1"; exit 1' TERM\nwhile :; do sleep 0.05; done\n`, { mode: 0o755 });
+    const controller = new AbortController();
+    const running = sbxRunner(paths, script)([marker], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    const result = await running;
+    expect(existsSync(marker)).toBe(true);
+    expect(result.stderr).toMatch(/^cancelled;/);
+  });
+
+  it("says when sbx was cut by the timeout", async () => {
+    const result = await sbxRunner(paths, "sleep")(["5"], { timeoutMs: 200 });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toMatch(/^timed out after 0 s/);
+  });
+});
+
+describe("instance policy", () => {
+  const rules = (extra: object[] = []) =>
+    JSON.stringify({
+      rules: [
+        { id: "default-fs-read-allow-all", scope: "global", resource_type: "filesystem:read", decision: "allow", resources: ["**"] },
+        { id: "default-deny-all", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] },
+        ...extra,
+      ],
+    });
+
+  it("initializes a new instance deny-all", async () => {
+    const calls: string[][] = [];
+    let initialized = false;
+    const run: SbxRunner = async (args) => {
+      calls.push(args);
+      if (args[0] === "settings") return ok("false\n");
+      if (args[1] === "init") {
+        initialized = true;
+        return ok();
+      }
+      return initialized ? ok(rules()) : { code: 1, stdout: "", stderr: "error: global network policy has not been initialized" };
+    };
+    await ensureInstance(run);
+    expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
+  });
+
+  /** An sbx whose settings remember what was set, with a few failures on demand. */
+  function statefulSbx(initial: Record<string, string>) {
+    const stored = new Map(Object.entries(initial));
+    const state = { sandboxes: [] as object[], restartFails: false, failSet: null as string | null, ls: null as string | null, calls: [] as string[] };
+    const run: SbxRunner = async (args) => {
+      state.calls.push(args.join(" "));
+      if (args[0] === "settings" && args[1] === "get") return ok(`${stored.get(args[2]) ?? ""}\n`);
+      if (args[0] === "settings" && args[1] === "set") {
+        if (args[2] === state.failSet) return { code: 1, stdout: "", stderr: "cannot write settings" };
+        stored.set(args[2], args[3]);
+        return ok();
+      }
+      if (args[0] === "ls") return ok(state.ls ?? JSON.stringify(state.sandboxes));
+      if (args[0] === "daemon") return state.restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
+      return ok();
+    };
+    return { run, stored, state };
+  }
+
+  const pending = () => join(root, "pending");
+
+  it("keeps the user's SSH agent and browser out of the VMs: stops the running ones, writes, restarts", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
+    sbx.state.sandboxes = [
+      { name: "paseo-host-a-0000000a", status: "running" },
+      { name: "paseo-host-b-0000000b", status: "exited" },
+    ];
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
+    expect(sbx.state.calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "ls --json",
+      "stop paseo-host-a-0000000a",
+      "settings set ssh.agentForwardingEnabled false",
+      "daemon restart",
+    ]);
+    expect(existsSync(pending())).toBe(false);
+    sbx.state.calls.length = 0;
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(false);
+    expect(sbx.state.calls).toEqual(["settings get ssh.agentForwardingEnabled", "settings get browser.enabled"]);
+  });
+
+  it("restarts again after a failure between the first write and the restart", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "true" });
+    sbx.state.failSet = "browser.enabled";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/cannot write settings/);
+    expect(sbx.stored.get("ssh.agentForwardingEnabled")).toBe("false");
+    expect(existsSync(pending())).toBe(true);
+
+    sbx.state.failSet = null;
+    sbx.state.restartFails = true;
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/did not come back/);
+    expect(existsSync(pending())).toBe(true);
+
+    // The stored values match now; only the marker says sandboxd still runs with the old ones.
+    sbx.state.restartFails = false;
+    sbx.state.calls.length = 0;
+    expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
+    expect(sbx.state.calls).toContain("daemon restart");
+    expect(existsSync(pending())).toBe(false);
+  });
+
+  it("restarts a sandboxd started another way once, even with the settings right", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "false", "browser.enabled": "false" });
+    sbx.state.sandboxes = [{ name: "paseo-host-a-0000000a", status: "running" }];
+    const stamp = join(root, "stamp");
+    expect(await applyInstanceSettings(sbx.run, pending(), stamp)).toBe(true);
+    expect(sbx.state.calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "ls --json",
+      "stop paseo-host-a-0000000a",
+      "daemon restart",
+    ]);
+    expect(readFileSync(stamp, "utf8")).toBe(INSTANCE_ENVIRONMENT);
+    expect(await applyInstanceSettings(sbx.run, pending(), stamp)).toBe(false);
+    // A failed restart writes no stamp: the next start restarts again.
+    rmSync(stamp);
+    sbx.state.restartFails = true;
+    await expect(applyInstanceSettings(sbx.run, pending(), stamp)).rejects.toThrow(/did not come back/);
+    expect(existsSync(stamp)).toBe(false);
+  });
+
+  it("tells a missing Docker sign-in from other sbx failures", async () => {
+    const answer = { current: { code: 1, stdout: "", stderr: "error: not signed in to Docker\n  try: sbx login" } as SbxResult };
+    const run: SbxRunner = async () => answer.current;
+    await expect(requireDockerSignIn(run)).rejects.toBeInstanceOf(DockerSignInNeeded);
+    expect(await dockerSignedIn(run)).toBe(false);
+    // Asked to restart with the settings wrong, it says what to do instead of sbx's own words.
+    await expect(applyInstanceSettings(async (args) => (args[0] === "settings" ? ok("true") : answer.current), pending())).rejects.toThrow(
+      /not signed in to Docker: sign it in on the New sandbox workspace screen/,
+    );
+    answer.current = { code: 1, stdout: "", stderr: "connection refused" };
+    await expect(dockerSignedIn(run)).rejects.toThrow(/connection refused/);
+    answer.current = ok("[]");
+    expect(await dockerSignedIn(run)).toBe(true);
+  });
+
+  it("writes nothing on an sbx ls it cannot read", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "true", "browser.enabled": "false" });
+    sbx.state.ls = JSON.stringify({ sandboxes: [] });
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/unexpected format/);
+    sbx.state.ls = "Update available\n[]";
+    await expect(applyInstanceSettings(sbx.run, pending())).rejects.toThrow(/sbx ls --json returned invalid JSON: Update available/);
+    expect(sbx.state.calls.filter((call) => call.startsWith("settings set") || call === "daemon restart")).toEqual([]);
+  });
+
+  it("holds creations until the instance is secured, and refuses them if it could not be", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    const run: SbxRunner = async () => ok(rules());
+    let done = false;
+    const checking = ensureInstance(run).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done).toBe(false);
+    secure();
+    await checking;
+    setInstanceReady(Promise.reject(new Error("sandboxd did not come back")));
+    await expect(ensureInstance(run)).rejects.toThrow(/could not be secured \(sandboxd did not come back\)/);
+  });
+
+  it("tries again after a failed attempt", async () => {
+    let attempts = 0;
+    const secure = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("the keyring is locked");
+    };
+    setInstanceReady(secure(), secure);
+    await expect(instanceReady()).rejects.toThrow(/keyring is locked/);
+    await expect(instanceReady()).resolves.toBeUndefined();
+    expect(attempts).toBe(2);
+    expect(instanceSecured()).toBe(true);
+  });
+
+  it("refuses an instance with a global allow", async () => {
+    const run: SbxRunner = async (args) =>
+      args[0] === "settings"
+        ? ok("false")
+        : ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
+    await expect(ensureInstance(run)).rejects.toThrow(/global allow rules.*app\.example\.com/);
+  });
+
+  it("refuses an instance without a global deny", async () => {
+    const run: SbxRunner = async (args) => (args[0] === "settings" ? ok("false") : ok(JSON.stringify({ rules: [] })));
+    await expect(ensureInstance(run)).rejects.toThrow(/does not deny by default/);
+  });
+
+  it("ignores sandbox-scoped and filesystem allows", () => {
+    const parsed = parsePolicyRules(
+      rules([{ id: "s", scope: "sandbox:x", resource_type: "network", decision: "allow", resources: ["**"] }]),
+    );
+    expect(globalAllows(parsed)).toEqual([]);
+  });
+});
+
+describe("mount verification", () => {
+  const link = "/state/hosts/paseo-runtime";
+
+  it("accepts the requested read-only mount and sbx's own read-only mounts", () => {
+    expect(
+      mountProblems(
+        [
+          { host_path: link, container_target: link, read_only: true },
+          { host_path: "/staging/x", container_target: "/run/sandbox/source", read_only: true },
+          { host_path: "/sbx/agent-skills", container_target: "/run/sbx/skills-shared", read_only: true },
+        ],
+        [{ path: link, readOnly: true }],
+      ),
+    ).toEqual([]);
+  });
+
+  it("catches sbx 0.54 losing :ro and mangling the target", () => {
+    const problems = mountProblems(
+      [{ host_path: "/n/24.20.0", container_target: "/n/24.20o", read_only: false }],
+      [{ path: "/n/24.20.0", readOnly: true }],
+    );
+    expect(problems).toEqual(
+      expect.arrayContaining(["/n/24.20.0 is mounted at /n/24.20o", "/n/24.20.0 is mounted writable"]),
+    );
+  });
+
+  it("catches a missing mount and any unrequested writable mount", () => {
+    expect(mountProblems([{ host_path: "/home/u", container_target: "/home/u", read_only: false }], [{ path: link, readOnly: true }])).toEqual([
+      `${link} is not mounted`,
+      "/home/u is mounted writable",
+    ]);
+  });
+});
+
+describe("gateway", () => {
+  function settings(env: Record<string, string>) {
+    const dir = join(root, "claude");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ env }));
+    return { CLAUDE_CONFIG_DIR: dir };
+  }
+
+  it("reads the host gateway and its token", () => {
+    const env = settings({ ANTHROPIC_BASE_URL: "http://172.17.0.1:8317/", ANTHROPIC_AUTH_TOKEN: "sk-real" });
+    expect(readGateway(env, root)).toEqual({
+      baseUrl: "http://172.17.0.1:8317/",
+      rule: "172.17.0.1:8317",
+      secretHosts: ["172.17.0.1"],
+      token: "sk-real",
+    });
+  });
+
+  it("reaches a loopback gateway through host.docker.internal", () => {
+    const gateway = readGateway(settings({ ANTHROPIC_BASE_URL: "http://127.0.0.1:4000" }), root);
+    expect(gateway).toMatchObject({ baseUrl: "http://host.docker.internal:4000/", rule: "localhost:4000", token: null });
+  });
+
+  it("is null without a base URL or settings", () => {
+    expect(readGateway(settings({ ANTHROPIC_AUTH_TOKEN: "x" }), root)).toBeNull();
+    expect(readGateway({ CLAUDE_CONFIG_DIR: join(root, "none") }, root)).toBeNull();
+  });
+
+  it("refuses unreadable settings and a base URL that is not a URL", () => {
+    const env = settings({});
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, "settings.json"), "{");
+    expect(() => readGateway(env, root)).toThrow(/not valid JSON/);
+    expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "not a url" }), root)).toThrow(/not a URL/);
+  });
+
+  it("refuses a base URL with credentials", () => {
+    expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "https://me:s3cret@gw.example:8443/" }), root)).toThrow(/ANTHROPIC_AUTH_TOKEN/);
+  });
+
+  it("reads the placeholder from sbx 0.54's real output", async () => {
+    // Captured from sbx 0.54 with a dummy value.
+    const stdout =
+      "Applied secret updates to sandbox paseo-host-exp-secret-0000aaaa\n" +
+      "Saved custom secret sbx-cs-QbnDM7w55IweJUOC for target example.invalid env EXP_DUMMY (paseo-host-exp-secret-0000aaaa)\n" +
+      "  Generated placeholder:  sbx-cs-QbnDM7w55IweJUOC\n";
+    const stderr =
+      'You may need to update environment variable EXP_DUMMY inside sandbox "paseo-host-exp-secret-0000aaaa" to "sbx-cs-QbnDM7w55IweJUOC" (the placeholder value).\n';
+    const gateway = { baseUrl: "http://g/", rule: "g:80", secretHosts: ["g"], token: "t" };
+    await expect(installGateway(async (args) => (args[0] === "secret" ? ok(stdout, stderr) : ok()), "s", gateway)).resolves.toBe(
+      "sbx-cs-QbnDM7w55IweJUOC",
+    );
+    await expect(installGateway(async (args) => (args[0] === "secret" ? ok("Saved") : ok()), "s", gateway)).rejects.toThrow(/placeholder: Saved/);
+  });
+
+  it("passes the token on stdin only and returns the placeholder", async () => {
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    const run: SbxRunner = async (args, options) => {
+      calls.push({ args, input: options?.input });
+      return args[0] === "secret" ? ok("", "Saved custom secret\n  Generated placeholder:  sbx-cs-AbC123\n") : ok();
+    };
+    const placeholder = await installGateway(run, "sbx-1", {
+      baseUrl: "http://172.17.0.1:8317/",
+      rule: "172.17.0.1:8317",
+      secretHosts: ["172.17.0.1"],
+      token: "sk-real",
+    });
+    expect(placeholder).toBe("sbx-cs-AbC123");
+    expect(calls[0].args).toEqual(["policy", "allow", "network", "--sandbox", "sbx-1", "172.17.0.1:8317"]);
+    expect(calls[1].args).not.toContain("sk-real");
+    expect(calls[1].input).toBe("sk-real");
+  });
+});
+
+describe("network", () => {
+  const listed = (rules: object[]) => JSON.stringify({ rules });
+  const kit = {
+    scope: "sandbox:s",
+    resource_type: "network",
+    decision: "allow",
+    resources: ["api.anthropic.com:443", "deb.debian.org:80"],
+    provenance: { created_via: "provisioned" },
+  };
+  const added = (resource: string, scope = "sandbox:s") => ({
+    scope,
+    resource_type: "network",
+    decision: "allow",
+    resources: [resource],
+    provenance: { created_via: "added" },
+  });
+
+  it("tells the kit's, the gateway's and the repository's rules apart", () => {
+    const rules = sandboxRules(
+      listed([
+        kit,
+        added("172.17.0.1:8317"),
+        added("registry.npmjs.org:443"),
+        added("other.example", "sandbox:t"),
+        { scope: "global", resource_type: "network", decision: "deny", resources: ["**"] },
+      ]),
+      "s",
+      "172.17.0.1:8317",
+    );
+    expect(rules).toEqual([
+      { resource: "api.anthropic.com:443", source: "kit" },
+      { resource: "deb.debian.org:80", source: "kit" },
+      { resource: "172.17.0.1:8317", source: "gateway" },
+      { resource: "registry.npmjs.org:443", source: "repository" },
+    ]);
+  });
+
+  it("adds the repository's missing rules and removes the ones it dropped, one per resource", async () => {
+    const calls: string[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      if (args[1] === "ls") return ok(listed([kit, added("localhost:4000"), added("old.example"), added("keep.example")]));
+      if (args[1] === "rm") return { code: 1, stdout: "", stderr: "error: remove network rule: remove-resource: not found" };
+      return ok();
+    };
+    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], "localhost:4000");
+    expect(changed).toEqual({ added: ["*.npmjs.org"], removed: ["old.example"] });
+    expect(calls).toEqual([
+      "policy ls s --json",
+      "policy rm network --sandbox s --resource old.example -f",
+      "policy allow network --sandbox s *.npmjs.org",
+    ]);
+    await expect(reconcileSandboxRules(run, "s", ["a b"], null)).rejects.toThrow(/not a network rule/);
+    // sbx would read it as an option.
+    await expect(reconcileSandboxRules(run, "s", ["--sandbox=other"], null)).rejects.toThrow(/not a network rule/);
+  });
+
+  it("removes the dropped rules even when sbx refuses a new one", async () => {
+    const calls: string[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      if (args[1] === "ls") return ok(listed([added("old.example")]));
+      if (args[1] === "allow") return { code: 1, stdout: "", stderr: "error: invalid resource" };
+      return ok();
+    };
+    await expect(reconcileSandboxRules(run, "s", ["refused.example"], null)).rejects.toThrow(/invalid resource/);
+    expect(calls).toContain("policy rm network --sandbox s --resource old.example -f");
+  });
+
+  it("reports a removal sbx refuses for another reason", async () => {
+    const run: SbxRunner = async (args) =>
+      args[1] === "ls" ? ok(listed([added("old.example")])) : { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+    await expect(reconcileSandboxRules(run, "s", [], null)).rejects.toThrow(/sandboxd is not running/);
+  });
+
+  it("checks access and reads the blocked destinations of sbx 0.54", async () => {
+    const run: SbxRunner = async (args) => {
+      // sbx 0.54 exits 1 for a blocked destination, with the JSON on stdout.
+      if (args[1] === "check" && args.at(-1) === "example.com:443") {
+        return { code: 1, stdout: JSON.stringify({ allowed: false, reason: "No matching allow rule (default deny)", target: "example.com:443" }), stderr: "" };
+      }
+      if (args[1] === "check" && args.at(-1) === "down.example") return { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+      return ok(
+        JSON.stringify({
+          allowed: [{ sandbox_id: "s", host: "deb.debian.org:80", count: 1 }],
+          blocked: [
+            { sandbox_id: "s", host: "registry.npmjs.org:443", count: 1, last_seen: "2026-12-02T22:26:59.25Z", reason: "No matching allow rule (default deny)" },
+            { sandbox_id: "s", host: "example.com:443", count: 3, last_seen: "2026-12-02T22:27:10Z", reason: "No matching allow rule (default deny)" },
+            // Earlier, though it sorts after as text.
+            { sandbox_id: "s", host: "pypi.org:443", count: 2, last_seen: "2026-12-02T22:27:09.5Z", reason: "No matching allow rule (default deny)" },
+            { sandbox_id: "t", host: "elsewhere.example:443", count: 1, last_seen: "2026-12-02T23:00:00Z", reason: "" },
+          ],
+        }),
+      );
+    };
+    await expect(checkAccess(run, "s", "example.com:443")).resolves.toEqual({
+      target: "example.com:443",
+      allowed: false,
+      reason: "No matching allow rule (default deny)",
+    });
+    await expect(checkAccess(run, "s", "a b")).rejects.toThrow(/not a host/);
+    await expect(checkAccess(run, "s", "--sandbox=other")).rejects.toThrow(/not a host/);
+    await expect(checkAccess(run, "s", "down.example")).rejects.toThrow(/sandboxd is not running/);
+    expect((await blockedDestinations(run, "s")).map((entry) => [entry.host, entry.count])).toEqual([
+      ["example.com:443", 3],
+      ["pypi.org:443", 2],
+      ["registry.npmjs.org:443", 1],
+    ]);
+  });
+
+  it("finds the repositories whose rules changed, a removed one included", () => {
+    const before = { "/src/a": ["a.example"], "/src/b": ["b.example"], "/src/c": ["c.example"] };
+    expect(changedKeys(before, { "/src/a": ["a.example"], "/src/b": ["b.example", "x.example"] })).toEqual(new Set(["/src/b", "/src/c"]));
+    expect(changedKeys(before, before)).toEqual(new Set());
+    expect(changedKeys({}, { "/src/a": [] })).toEqual(new Set());
+  });
+
+  it("keeps the gateway's rule as created, and guesses it for a host recorded before", () => {
+    // A gateway configured as host.docker.internal is that in policy too; a loopback one is localhost.
+    const gatewayOf = (base: string) => {
+      const dir = join(root, "claude");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: base } }));
+      return readGateway({ CLAUDE_CONFIG_DIR: dir }, root);
+    };
+    const literal = gatewayOf("http://host.docker.internal:4000");
+    const loopback = gatewayOf("http://127.0.0.1:4000");
+    expect([literal?.baseUrl, literal?.rule]).toEqual(["http://host.docker.internal:4000/", "host.docker.internal:4000"]);
+    expect([loopback?.baseUrl, loopback?.rule]).toEqual(["http://host.docker.internal:4000/", "localhost:4000"]);
+    expect(gatewayRuleOf({ gatewayBaseUrl: literal!.baseUrl, gatewayRule: literal!.rule })).toBe("host.docker.internal:4000");
+    expect(gatewayRuleOf({ gatewayBaseUrl: loopback!.baseUrl, gatewayRule: loopback!.rule })).toBe("localhost:4000");
+    expect(gatewayRuleOf({ gatewayBaseUrl: "http://172.17.0.1:8317/" })).toBe("172.17.0.1:8317");
+    expect(gatewayRuleOf({ gatewayBaseUrl: "https://gw.example/" })).toBe("gw.example:443");
+    expect(gatewayRuleOf({ gatewayBaseUrl: null })).toBeNull();
+  });
+});
+
+describe("MCP", () => {
+  let calls: string[][];
+  let results: Record<string, SbxResult>;
+  let run: SbxRunner;
+  beforeEach(() => {
+    calls = [];
+    results = {};
+    run = async (args, options) => {
+      calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+      return results[args.slice(0, 3).join(" ")] ?? results[args.slice(0, 2).join(" ")] ?? ok();
+    };
+  });
+
+  it("names the fixed set, or none", () => {
+    expect(staticMcp([])).toBe("none");
+    expect(staticMcp(["exa", "deepwiki", "exa"])).toBe("exa,deepwiki");
+  });
+
+  it("lists the instance's servers with how they sign in, and says when sbx's output does not fit", async () => {
+    results["mcp ls"] = ok(JSON.stringify([
+      { name: "deepwiki", status: "ready" },
+      { name: "ctx7", status: "needs-auth", next_step: "sbx mcp auth ctx7" },
+    ]));
+    results["mcp inspect deepwiki"] = ok(JSON.stringify({ name: "deepwiki", url: "https://mcp.deepwiki.com/mcp", requires_oauth: false }));
+    results["mcp inspect ctx7"] = ok(JSON.stringify({ name: "ctx7", url: "https://mcp.context7.com/mcp", requires_oauth: true }));
+    const listed = await listHostMcp(run);
+    expect(listed.unrecognized).toBeNull();
+    expect(listed.servers.map((server) => [server.name, server.auth, server.nextStep])).toEqual([
+      ["deepwiki", "none", null],
+      ["ctx7", "oauth", "sbx mcp auth ctx7"],
+    ]);
+    results["mcp ls"] = ok(JSON.stringify({ servers: [] }));
+    const unreadable = await listHostMcp(run);
+    expect(unreadable.unrecognized).toMatch(/unexpected shape/);
+    expect(unreadable.listed).toBe(false);
+  });
+
+  it("registers a server without signing in, its API key through stdin only", async () => {
+    let listedOnce = false;
+    run = async (args, options) => {
+      calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+      if (args[1] === "ls") {
+        const out = listedOnce ? [{ name: "exa", status: "ready" }] : [];
+        listedOnce = true;
+        return ok(JSON.stringify(out));
+      }
+      if (args[1] === "inspect") return ok(JSON.stringify({ name: "exa", url: "https://mcp.exa.ai/mcp", headers: [{ name: "x-api-key", value: "${api-key}" }] }));
+      return ok();
+    };
+    const server = await addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: " key-123 " } });
+    expect(server.auth).toBe("api-key");
+    expect(calls).toContainEqual(["mcp", "add", "exa", "--url", "https://mcp.exa.ai/mcp", "--skip-auth", "--header", "x-api-key: ${api-key}"]);
+    expect(calls).toContainEqual(["secret", "set", "-f", "mcp:exa:api-key", "<stdin:7>"]);
+    expect(calls.flat().join(" ")).not.toContain("key-123");
+  });
+
+  it("refuses a plain-http server, a bad name and a taken one before calling sbx add", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    await expect(addHostMcp(run, { name: "x", url: "http://mcp.example.com", apiKey: null })).rejects.toThrow(/https/);
+    await expect(addHostMcp(run, { name: "-x", url: "https://mcp.example.com", apiKey: null })).rejects.toThrow(/letters/);
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: null })).rejects.toThrow(/already registered/);
+    expect(calls.some((args) => args[1] === "add")).toBe(false);
+  });
+
+  it("removes the server it registered when its API key cannot be stored", async () => {
+    results["mcp ls"] = ok("[]");
+    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked" };
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "Authorization", value: "k" } })).rejects.toThrow(/keyring locked/);
+    expect(calls).toContainEqual(["mcp", "add", "exa", "--url", "https://mcp.exa.ai/mcp", "--skip-auth", "--header", "Authorization: Bearer ${api-key}"]);
+    expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
+  });
+
+  it("unloads what the repository dropped, loads what it added, and records each step", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["old", "keep"] }));
+    const changed = await applyHostMcp(run, paths, "paseo-host-a-000000aa", ["keep", "new"]);
+    expect(changed).toEqual({ loaded: ["new"], unloaded: ["old"] });
+    expect(calls).toEqual([
+      ["mcp", "unload", "old", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
+    ]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["keep", "new"]);
+  });
+
+  it("keeps what was done when a load fails, shows why, and the next change retries it", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["old"] }));
+    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
+    results["mcp load new"] = { code: 1, stdout: "", stderr: 'error: MCP server "new" is not registered' };
+    const servers = (source: string) => (source === "/src/a" ? ["new"] : ["b"]);
+    await reconcileMcp({ paths, run }, servers, new Set(["/src/a"]));
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/not registered/);
+    delete results["mcp load new"];
+    calls.length = 0;
+    await reconcileMcp({ paths, run }, servers, new Set(["/src/b"]));
+    expect(calls).toEqual([
+      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "load", "b", "--sandbox", "paseo-host-b-000000bb"],
+    ]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toBeNull();
+  });
+
+  it("takes an unload of a server the sandbox no longer has as done, and skips hosts without a sandbox", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["gone"], state: "stopped" }));
+    writeRecord(paths, record({ name: "paseo-host-c-000000cc", mcp: ["gone"], state: "failed" }));
+    results["mcp unload gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not loaded' };
+    await reconcileMcp({ paths, run }, () => []);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+    expect(calls.map((args) => args[4])).toEqual(["paseo-host-a-000000aa"]);
+  });
+
+  it("removes a server only once no repository turns it on, unloading leftovers first", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    await expect(removeHostMcp({ paths, run }, "exa", { "/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
+    expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
+    await removeHostMcp({ paths, run }, "exa", { "/src/a": [] });
+    expect(calls.slice(-3)).toEqual([
+      ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
+      ["secret", "ls", "--json"],
+      ["mcp", "rm", "exa", "--force"],
+    ]);
+  });
+
+  it("keeps a server registered when its secrets cannot be listed or removed, so Remove again finishes", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = { code: 1, stdout: "", stderr: "error: store locked" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [{ scope: "global", name: "mcp:exa:api-key" }] }));
+    results["secret rm mcp:exa:api-key"] = { code: 1, stdout: "", stderr: "error: store locked" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    expect(calls.some((args) => args[0] === "mcp" && args[1] === "rm")).toBe(false);
+  });
+
+  it("removes a server whose leftover unload went through even when another server of the repository is refused", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
+    results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    await removeHostMcp({ paths, run }, "exa", { "/src/a": ["gone"] });
+    expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
+  });
+
+  it("removes a server's API key and the other secrets sbx keeps for it, and no one else's", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = ok(JSON.stringify({
+      secrets: [
+        { scope: "global", type: "service", name: "mcp:exa:api-key" },
+        { scope: "global", type: "service", name: "mcp:exa:api-key:endpoint" },
+        { scope: "global", type: "service", name: "mcp:exa2:api-key" },
+        { scope: "global", type: "service", name: "github" },
+      ],
+    }));
+    await removeHostMcp({ paths, run }, "exa", {});
+    expect(calls.filter((args) => args[1] === "rm")).toEqual([
+      ["secret", "rm", "mcp:exa:api-key", "-f"],
+      ["secret", "rm", "mcp:exa:api-key:endpoint", "-f"],
+      ["mcp", "rm", "exa", "--force"],
+    ]);
+  });
+
+  it("loads the others when sbx refuses one, and reports the refusal", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa" }));
+    results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa", "gone", "zed"])).rejects.toThrow(/gone/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "zed"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
+  });
+
+  it("keeps a server sbx no longer registers when its unload is refused: it may still be in the gateway", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/not registered/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+  });
+
+  it("does not remove a server from sbx while a sandbox could not unload it", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/docker socket/);
+    expect(calls.some((args) => args[1] === "rm")).toBe(false);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+  });
+
+  it("refuses a multi-line API key before calling sbx", async () => {
+    results["mcp ls"] = ok("[]");
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: "a\nX-Other: y" } })).rejects.toThrow(/one line/);
+    expect(calls.some((args) => args[1] === "add" || args[0] === "secret")).toBe(false);
+  });
+
+  it("loads what the repository turned on even when an unload is refused", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["deepwiki"])).rejects.toThrow(/not registered/);
+    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", "paseo-host-a-000000aa"]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "deepwiki"]);
+  });
+
+  it("takes only sbx's own answer for a server the sandbox lacks as an unload done", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/docker socket not found/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/docker socket/);
+  });
+
+  it("applies one change at a time to a sandbox, each from the record the last one left", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["deepwiki"] }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    run = async (args) => {
+      calls.push(args);
+      if (args[1] === "load" && args[2] === "exa") await held;
+      return ok();
+    };
+    const first = applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa"]);
+    const second = applyHostMcp(run, paths, "paseo-host-a-000000aa", []);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await Promise.all([first, second]);
+    expect(calls.map((args) => `${args[1]} ${args[2]}`)).toEqual(["unload deepwiki", "load exa", "unload exa"]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+  });
+
+  it("still lists every server when sbx cannot describe one", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "a", status: "ready" }, { name: "b", status: "ready" }]));
+    results["mcp inspect a"] = ok(JSON.stringify({ name: "a", url: "https://a.example/mcp" }));
+    results["mcp inspect b"] = { code: 1, stdout: "", stderr: "error: b is gone" };
+    const listed = await listHostMcp(run);
+    expect(listed.servers.map((server) => [server.name, server.url])).toEqual([
+      ["a", "https://a.example/mcp"],
+      ["b", null],
+    ]);
+    expect(listed.unrecognized).toMatch(/b is gone/);
+  });
+
+  it("says a server stayed registered without its key when the undo fails too", async () => {
+    results["mcp ls"] = ok("[]");
+    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked" };
+    results["mcp rm exa"] = { code: 1, stdout: "", stderr: "sandboxd is not running" };
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: "k" } })).rejects.toThrow(
+      /exa stays registered without its key/,
+    );
+  });
+
+  it("gives the sign-in commands the instance's environment", () => {
+    expect(instanceEnv(paths)).toBe(
+      `XDG_STATE_HOME=${paths.sbxStateLink} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache} DBUS_SESSION_BUS_ADDRESS=unix:path=${paths.noBus}`,
+    );
+  });
+});
+
+describe("secrets", () => {
+  let calls: string[][];
+  let result: SbxResult;
+  const run: SbxRunner = async (args, options) => {
+    calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+    return result;
+  };
+  beforeEach(() => {
+    calls = [];
+    result = ok();
+  });
+
+  it("lists the service secrets that apply to a sandbox, by scope, without MCP keys or other sandboxes'", async () => {
+    result = ok(JSON.stringify({
+      secrets: [
+        { scope: "global", type: "service", name: "github" },
+        { scope: "global", type: "service", name: "mcp:exa:api-key" },
+        { scope: "s", type: "service", name: "openai" },
+        { scope: "t", type: "service", name: "anthropic" },
+      ],
+      custom_secrets: [{ scope: "s", env: "ANTHROPIC_AUTH_TOKEN" }],
+    }));
+    expect(await listHostSecrets(run, "s")).toEqual({ sandbox: ["openai"], global: ["github"] });
+    result = ok("{}");
+    await expect(listHostSecrets(run, "s")).rejects.toThrow(/no secrets list/);
+  });
+
+  it("stores a secret for one sandbox through stdin, and refuses a multi-line one", async () => {
+    await setHostSecret(run, "s", "github", "  tok-value  ");
+    expect(calls).toEqual([["secret", "set", "--sandbox", "s", "-f", "github", "<stdin:9>"]]);
+    await expect(setHostSecret(run, "s", "github", "a\nb")).rejects.toThrow(/one line/);
+    result = { code: 1, stdout: "", stderr: "error: unknown service" };
+    await expect(setHostSecret(run, "s", "github", "v")).rejects.toThrow(/unknown service/);
+  });
+
+  it("removes a sandbox's own secret only", async () => {
+    await removeHostSecret(run, "s", "openai");
+    expect(calls).toEqual([["secret", "rm", "openai", "--sandbox", "s", "-f"]]);
+  });
+});
+
+describe("dashboard", () => {
+  const name = "paseo-host-app-0123abcd";
+  // As sbx 0.54 prints them for a running sandbox host.
+  const listed = (status = "running", ports: unknown[] | null = [
+    { host_ip: "127.0.0.1", host_port: 40123, sandbox_port: 6767, protocol: "tcp4" },
+    { host_ip: "127.0.0.1", host_port: 46891, sandbox_port: 3000, protocol: "tcp4" },
+  ]) =>
+    JSON.stringify([
+      { name: "other", status: "running", cpus: 8, memory_mib: 1, ports: [] },
+      { name, status, cpus: 2, memory: "2048m", memory_mib: 2048, ...(ports ? { ports } : {}) },
+    ]);
+  const inspected = JSON.stringify({ name, state: "running", image: "sandbox-kit-assembled:1d95", cpus: 2 });
+  const df = JSON.stringify({
+    containers: [
+      { name: "other", size: 1 },
+      { name, size: 40636416, state: "running" },
+    ],
+    volumes: [{ name: `${name}-docker`, size: 5529600 }],
+    images: [{ size: 1606370269 }],
+  });
+  let calls: string[][];
+  let timeouts: Array<number | undefined>;
+  let outputs: Record<string, SbxResult>;
+  const run: SbxRunner = async (args, options) => {
+    calls.push(args);
+    timeouts.push(options?.timeoutMs);
+    return outputs[args[0]] ?? ok("[]");
+  };
+  beforeEach(() => {
+    calls = [];
+    timeouts = [];
+    outputs = { ls: ok(listed()), inspect: ok(inspected), df: ok(df), port: ok("[]") };
+  });
+
+  it("shows status, resources, image, disk and ports, Paseo's own first, without starting the VM", async () => {
+    const details = await hostDetails(run, record());
+    expect(details).toEqual({
+      exists: true,
+      status: "running",
+      cpus: 2,
+      memoryMiB: 2048,
+      image: "sandbox-kit-assembled:1d95",
+      disk: { filesystemBytes: 40636416, dockerBytes: 5529600 },
+      ports: [
+        { hostIp: "127.0.0.1", hostPort: 40123, sandboxPort: 6767, protocol: "tcp4", paseo: true },
+        { hostIp: "127.0.0.1", hostPort: 46891, sandboxPort: 3000, protocol: "tcp4", paseo: false },
+      ],
+      problems: [],
+    });
+    // Only listing commands: none of them starts a stopped VM.
+    expect(calls.map((args) => args[0]).sort()).toEqual(["df", "inspect", "ls"]);
+    // Each gives up before the daemon drops the RPC (30 s), so a slow one only empties its part.
+    expect(timeouts).toEqual([20_000, 20_000, 20_000]);
+  });
+
+  it("keeps the rest when one sbx call fails, and tells a sandbox sbx no longer has", async () => {
+    outputs.df = { code: 1, stdout: "", stderr: "error: sandboxd is not answering" };
+    // sbx lists no ports for a stopped VM.
+    outputs.ls = ok(listed("stopped", null));
+    const stopped = await hostDetails(run, record({ state: "stopped" }));
+    expect(stopped).toMatchObject({ exists: true, status: "stopped", memoryMiB: 2048, disk: null, ports: [] });
+    expect(stopped.problems).toEqual([expect.stringMatching(/sbx df failed.*not answering/)]);
+
+    outputs.ls = ok("[]");
+    outputs.inspect = { code: 1, stdout: "", stderr: "sandbox not found" };
+    const gone = await hostDetails(run, record());
+    expect(gone).toMatchObject({ exists: false, status: null, image: null, ports: [] });
+    outputs.ls = ok("not json");
+    expect((await hostDetails(run, record())).exists).toBeNull();
+  });
+
+  it("publishes a port on 127.0.0.1 only, on an active host only, and never Paseo's own", async () => {
+    outputs.port = ok(JSON.stringify([{ action: "published", host_ip: "127.0.0.1", host_port: 3100, sandbox_port: 3000, protocol: "tcp4" }]));
+    expect(await publishHostPort(run, record(), 3000, 3100)).toEqual({
+      hostIp: "127.0.0.1",
+      hostPort: 3100,
+      sandboxPort: 3000,
+      protocol: "tcp4",
+      paseo: false,
+    });
+    expect(calls).toEqual([["port", "publish", name, "127.0.0.1:3100:3000", "--json"]]);
+    calls = [];
+    // sbx would start the stopped VM to publish.
+    await expect(publishHostPort(run, record({ state: "stopped" }), 3000, 3100)).rejects.toThrow(/Start the sandbox host first/);
+    await expect(publishHostPort(run, record(), 6767, 3100)).rejects.toThrow(/Paseo's own/);
+    await expect(publishHostPort(run, record(), 3000, 40123)).rejects.toThrow(/Paseo's own/);
+    await expect(publishHostPort(run, record(), 0, 3100)).rejects.toThrow(/1 to 65535/);
+    // Another host's connection port, free on this host while that host is stopped.
+    await expect(publishHostPort(run, record(), 3000, 40999, [40999])).rejects.toThrow(/another sandbox host/);
+    expect(calls).toEqual([]);
+    outputs.port = { code: 1, stdout: "", stderr: "error: address already in use" };
+    await expect(publishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/already in use/);
+  });
+
+  it("unpublishes the one publication asked for, never Paseo's own", async () => {
+    await unpublishHostPort(run, record(), 3000, 3100);
+    expect(calls).toEqual([["port", "unpublish", name, "127.0.0.1:3100:3000"]]);
+    outputs.port = { code: 1, stdout: "", stderr: "error: no such publication" };
+    await expect(unpublishHostPort(run, record(), 3000, 3100)).rejects.toThrow(/no such publication/);
+    await expect(unpublishHostPort(run, record(), 6767, 40123)).rejects.toThrow(/Paseo's own/);
+    await expect(unpublishHostPort(run, record({ state: "archived" }), 3000, 3100)).rejects.toThrow(/not running/);
+    expect(isPaseoPort(record(), 40123, 6767)).toBe(true);
+    expect(isPaseoPort(record(), 3100, 3000)).toBe(false);
+  });
+});
+
+describe("staging clone", () => {
+  it("keeps tracked files only, the chosen branch and network remotes", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "branch", "feature");
+    gitRun(repo, "remote", "add", "origin", "git@github.com:me/app.git");
+    gitRun(repo, "remote", "add", "local", join(root, "bare.git"));
+    writeFileSync(join(repo, ".env"), "SECRET=1\n");
+    writeFileSync(join(repo, "README.md"), "changed\n");
+    const source = await inspectSource(repo);
+    expect(source).toMatchObject({ root: repo, branch: "main", uncommitted: 1 });
+    const dest = join(root, "staging", "s");
+    await cloneStaging(source, "feature", dest);
+    expect(existsSync(join(dest, ".env"))).toBe(false);
+    expect(readFileSync(join(dest, "README.md"), "utf8")).toBe("hello\n");
+    expect(gitRun(dest, "branch", "--show-current")).toBe("feature");
+    expect(gitRun(dest, "remote", "-v")).toBe(
+      "origin\tgit@github.com:me/app.git (fetch)\norigin\tgit@github.com:me/app.git (push)",
+    );
+  });
+
+  it("stops cloning when cancelled", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const dest = join(root, "staging", "s");
+    const controller = new AbortController();
+    controller.abort();
+    await expect(cloneStaging(await inspectSource(repo), "main", dest, controller.signal)).rejects.toThrow(/cannot clone/);
+    expect(existsSync(dest)).toBe(false);
+  });
+
+  it("refuses branch names git would expand", async () => {
+    await expect(checkBranchName("@{-1}")).rejects.toThrow(/not a valid branch name/);
+    await expect(checkBranchName("feat/ok")).resolves.toBeUndefined();
+  });
+
+  it("lists local branches", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "branch", "feature");
+    expect((await listBranches(repo)).sort()).toEqual(["feature", "main"]);
+  });
+
+  it("starts a worktree's clone on its branch", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const worktree = join(root, "wt");
+    gitRun(repo, "worktree", "add", "-q", worktree, "-b", "topic");
+    expect(await inspectSource(worktree)).toMatchObject({ root: worktree, branch: "topic" });
+  });
+
+  it("refuses a directory that is not a git repository", async () => {
+    mkdirSync(join(root, "plain"));
+    await expect(inspectSource(join(root, "plain"))).rejects.toThrow(/not a git repository/);
+  });
+
+  it("copies remotes without the credentials in their URLs", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "remote", "add", "origin", "https://user:tok123@github.com/me/app.git");
+    gitRun(repo, "remote", "add", "bare", "https://tok456@github.com/me/other.git");
+    gitRun(repo, "remote", "add", "ssh", "ssh://git:pw789@host.example/me/app.git");
+    gitRun(repo, "remote", "set-url", "--add", "ssh", "git@mirror.example:me/app.git");
+    gitRun(repo, "remote", "set-url", "--add", "--push", "origin", "https://tokp@github.com/me/fork.git");
+    const dest = join(root, "staging", "s");
+    await cloneStaging(await inspectSource(repo), "main", dest);
+    const remotes = gitRun(dest, "remote", "-v");
+    expect(remotes).not.toMatch(/tok123|tok456|tokp|pw789|user/);
+    expect(gitRun(dest, "remote", "get-url", "--push", "origin")).toBe("https://github.com/me/fork.git");
+    expect(remotes).toContain("https://github.com/me/app.git");
+    expect(remotes).toContain("ssh://git@host.example/me/app.git");
+    expect(gitRun(dest, "remote", "get-url", "--all", "ssh")).toBe("ssh://git@host.example/me/app.git\ngit@mirror.example:me/app.git");
+    expect(remoteUrlForVm("git@github.com:me/app.git")).toBe("git@github.com:me/app.git");
+  });
+
+  it("tells network remotes from local paths", () => {
+    expect(isNetworkUrl("https://github.com/a/b.git")).toBe(true);
+    expect(isNetworkUrl("git@github.com:a/b.git")).toBe(true);
+    expect(isNetworkUrl("/srv/b.git")).toBe(false);
+    expect(isNetworkUrl("../b.git")).toBe(false);
+    expect(isNetworkUrl("file:///srv/b.git")).toBe(false);
+  });
+});
+
+describe("names and records", () => {
+  it("names a sandbox host after its repository", () => {
+    const name = hostName("/work/My Repo.v2", () => "deadbeef");
+    expect(name).toBe("paseo-host-my-repo-v2-deadbeef");
+    expect(isHostName(name)).toBe(true);
+    expect(hostName(`/x/${"a".repeat(80)}`, () => "deadbeef").length).toBeLessThanOrEqual(63);
+  });
+
+  it("round-trips records and refuses other names", () => {
+    writeRecord(paths, record());
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toEqual(record());
+    expect(() => readRecord(paths, "../x")).toThrow(/not a sandbox host/);
+    writeFileSync(join(paths.recordsDir, "paseo-host-bad-0123abce.json"), "{");
+    expect(listRecords(paths).map((entry) => entry.name)).toEqual(["paseo-host-app-0123abcd"]);
+  });
+
+  it("labels and connects", () => {
+    expect(hostLabel("/work/app", "main")).toBe("sbx · app/main");
+    expect(hostConnection(4100, "a+b")).toBe("ws://127.0.0.1:4100?password=a%2Bb");
+  });
+});
+
+describe("B", () => {
+  it("runs from the mounted install with nothing from this daemon's environment", () => {
+    process.env.PASEO_SBX_TEST_SECRET = "leak-me";
+    const args = daemonArgs(record({ gatewayBaseUrl: "http://172.17.0.1:8317/", gatewayPlaceholder: "sbx-cs-X" }), "/l/paseo-runtime");
+    delete process.env.PASEO_SBX_TEST_SECRET;
+    expect(args.slice(0, 5)).toEqual(["exec", "-e", "ANTHROPIC_BASE_URL=http://172.17.0.1:8317/", "-e", "ANTHROPIC_AUTH_TOKEN=sbx-cs-X"]);
+    expect(args[5]).toBe("paseo-host-app-0123abcd");
+    expect(args.at(-1)).toContain('export PATH="/l/paseo-runtime/bin:');
+    expect(args.at(-1)).toContain("PASEO_RELAY_ENABLED=false");
+    // A B left running in the VM is replaced, not raced: it would hold ~/.paseo.
+    expect(args.at(-1)).toMatch(/paseo daemon stop .*exec paseo daemon run$/s);
+    expect(args.join(" ")).not.toContain("leak-me");
+  });
+
+  it("starts B's home from scratch with its config on stdin", async () => {
+    let seen: { args: string[]; input?: string } | null = null;
+    await prepareGuest(async (args, options) => {
+      seen = { args, input: options?.input };
+      return ok();
+    }, "s");
+    expect(seen!.args.slice(0, 3)).toEqual(["exec", "-i", "s"]);
+    expect(seen!.args.at(-1)).toContain('rm -rf "$HOME/.paseo"');
+    expect(JSON.parse(seen!.input!)).toEqual(GUEST_CONFIG);
+    expect(GUEST_CONFIG.pluginsEnabled).toBe(false);
+  });
+
+  it("refuses a malformed password", async () => {
+    await expect(readGuestPassword(async () => ok("short\n"), "s")).rejects.toThrow(/malformed/);
+    await expect(readGuestPassword(async () => ok("abcdefghijklmnopqrstuvwxyz12\n"), "s")).resolves.toBe("abcdefghijklmnopqrstuvwxyz12");
+  });
+
+  it("restarts B when it exits, until stopped", () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const spawner: Spawner = () => {
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });
+      children.push(child);
+      return child as never;
+    };
+    const daemons = new HostDaemons(spawner, "/l", () => undefined);
+    daemons.start(record());
+    daemons.start(record());
+    expect(children).toHaveLength(1);
+    children[0].emit("close", 1);
+    vi.advanceTimersByTime(1000);
+    expect(children).toHaveLength(2);
+    daemons.stop("paseo-host-app-0123abcd");
+    children[1].emit("close", null);
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(2);
+  });
+
+  function fakeSpawner(children: EventEmitter[]): Spawner {
+    return () => {
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });
+      children.push(child);
+      return child as never;
+    };
+  }
+
+  it("survives sbx failing to run and tries again", () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", () => undefined);
+    daemons.start(record());
+    expect(() => children[0].emit("error", new Error("spawn sbx ENOENT"))).not.toThrow();
+    expect(daemons.isRunning("paseo-host-app-0123abcd")).toBe(false);
+    children[0].emit("close", null);
+    vi.advanceTimersByTime(1000);
+    expect(children).toHaveLength(2);
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(2);
+    daemons.stopAll();
+  });
+
+  it("launches no B while the instance is not secured, whoever asks", () => {
+    const children: EventEmitter[] = [];
+    let secured = false;
+    const logged: string[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", (message) => logged.push(message), () => secured);
+    daemons.start(record());
+    expect(children).toHaveLength(0);
+    expect(logged[0]).toMatch(/not secured yet/);
+    secured = true;
+    daemons.start(record());
+    expect(children).toHaveLength(1);
+    daemons.stopAll();
+  });
+
+  it("starts once when asked during a pending restart", () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", () => undefined);
+    daemons.start(record());
+    children[0].emit("close", 1);
+    vi.advanceTimersByTime(500);
+    daemons.start(record());
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(2);
+    daemons.stopAll();
+  });
+
+  it("cuts a health check that never answers", async () => {
+    vi.useFakeTimers();
+    const hanging = (_url: string, init: { signal: AbortSignal }) =>
+      new Promise<{ ok: boolean; status: number }>((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    const waiting = waitHealthy(1, 5000, hanging);
+    const checked = expect(waiting).rejects.toThrow(/within 5 s \(aborted\)/);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await checked;
+  });
+});
+
+describe("Paseo install", () => {
+  function fakeInstall(dir: string, version: string): string {
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    writeFileSync(join(dir, "bin", "node"), `node for ${version}`, { mode: 0o755 });
+    const cli = join(dir, "lib", "node_modules", "@getpaseo", "cli");
+    mkdirSync(join(cli, "bin"), { recursive: true });
+    writeFileSync(join(cli, "bin", "paseo"), version, { mode: 0o755 });
+    writeFileSync(join(cli, "package.json"), JSON.stringify({ version }));
+    writeFileSync(join(cli, `only-in-${version}`), "");
+    return dir;
+  }
+
+  it("finds the install next to node", () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    expect(findPaseoInstall(join(install, "bin", "node"))).toBe(install);
+    expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
+  });
+
+  it("refreshes the copy when only the node binary changed", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    await syncPaseoRuntime(paths, install);
+    writeFileSync(join(install, "bin", "node"), "a rebuilt node, longer than before", { mode: 0o755 });
+    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
+  });
+
+  it("removes what an unfinished copy of another process left", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    mkdirSync(join(paths.paseoRuntime, ".next-99999", "lib"), { recursive: true });
+    await syncPaseoRuntime(paths, install);
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
+  it("syncs the copy once when asked twice at the same time", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
+    expect(results.map((result) => result.changed)).toEqual([true, false]);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
+  it("keeps a copy of the install that follows it, under a name sbx mounts correctly", async () => {
+    // The first layout was a link to the install.
+    mkdirSync(dirname(paths.paseoRuntime), { recursive: true });
+    symlinkSync(root, paths.paseoRuntime);
+    const first = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    const synced = await syncPaseoRuntime(paths, first);
+    expect(synced).toEqual({ dir: paths.paseoRuntime, changed: true });
+    expect(paths.paseoRuntime).toMatch(/paseo-runtime$/);
+    expect(lstatSync(paths.paseoRuntime).isDirectory()).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
+    expect(statSync(join(paths.paseoRuntime, "bin", "node")).mode & 0o111).not.toBe(0);
+    expect((await syncPaseoRuntime(paths, first)).changed).toBe(false);
+
+    // A node switch: the old prefix is gone, the copy follows the new one.
+    const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
+    rmSync(first, { recursive: true });
+    expect((await syncPaseoRuntime(paths, second)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
+    const cli = join(paths.paseoRuntime, "lib", "node_modules", "@getpaseo", "cli");
+    expect(existsSync(join(cli, "only-in-0.18.2"))).toBe(false);
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+});
+
+describe("provisioning", () => {
+  let repo: string;
+  let calls: string[][];
+  let inspectMounts: object[];
+  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
+  let rmResult: SbxResult;
+  let createHangs: boolean;
+  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
+  let deps: HostDeps;
+
+  beforeEach(() => {
+    repo = makeRepo(join(root, "app"));
+    const install = join(root, "install");
+    mkdirSync(join(install, "bin"), { recursive: true });
+    writeFileSync(join(install, "bin", "node"), "");
+    mkdirSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
+    writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
+    calls = [];
+    inspectMounts = [];
+    rmResult = ok();
+    createHangs = false;
+    const run: SbxRunner = async (args, options) => {
+      calls.push(args);
+      if (args[0] === "create" && createHangs) {
+        // Like a real sbx create: it ends only when the signal kills it.
+        return new Promise((resolve) =>
+          options?.signal?.addEventListener("abort", () => resolve({ code: 127, stdout: "", stderr: "killed" })),
+        );
+      }
+      if (args[0] === "policy" && args[1] === "ls") {
+        return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
+      }
+      if (args[0] === "settings") return ok("false");
+      if (args[0] === "mcp" && args[1] === "ls") return ok(JSON.stringify(["deepwiki", "exa"].map((name) => ({ name, status: "ready" }))));
+      if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
+      if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
+      if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
+      if (args[0] === "rm") return rmResult;
+      return ok();
+    };
+    const fakeHosts = {
+      added: [] as unknown[],
+      removed: [] as string[],
+      status: "online",
+      registered: true,
+      async add(input: unknown) {
+        fakeHosts.added.push(input);
+        return { registrationId: "hst_1" };
+      },
+      async list() {
+        return {
+          self: { serverId: "srv_a", label: "a" },
+          hosts: fakeHosts.registered ? [{ registrationId: "hst_1", serverId: "srv_b", status: fakeHosts.status, error: null }] : [],
+        };
+      },
+      async remove(id: string) {
+        fakeHosts.removed.push(id);
+      },
+      async update() {
+        return {};
+      },
+      workspaceCreates: [] as unknown[],
+      async client() {
+        return {
+          workspaces: {
+            async create(input: unknown) {
+              fakeHosts.workspaceCreates.push(input);
+              return { id: "ws_1" };
+            },
+          },
+          async dispose() {},
+        };
+      },
+    };
+    hostsApi = fakeHosts as unknown as typeof hostsApi;
+    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false };
+    deps = {
+      paths,
+      run,
+      daemons: daemons as never,
+      paseoInstall: () => install,
+      readGateway: () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" }),
+      freePort: async () => 41234,
+      waitHealthy: async () => undefined,
+      networkRules: async () => [],
+      mcpServers: async () => [],
+      onlineTimeoutMs: 1500,
+    };
+  });
+
+  function nameOf(): string {
+    return calls.find((args) => args[0] === "create")![3];
+  }
+
+  it("creates, verifies, starts and registers a sandbox host", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo, memoryMiB: 2048 });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create).toEqual(
+      expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
+    );
+    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
+    expect(calls.flat()).not.toContain("sk-real");
+    expect(hostsApi.added).toEqual([
+      {
+        connection: "ws://127.0.0.1:41234?password=abcdefghijklmnopqrstuv",
+        label: "sbx · app/main",
+        metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
+        sourceKey: name,
+      },
+    ]);
+    expect(created.record).toMatchObject({
+      name,
+      state: "active",
+      serverId: "srv_b",
+      registrationId: "hst_1",
+      gatewayPlaceholder: "sbx-cs-PH1",
+      workspaceId: "ws_1",
+      step: null,
+    });
+    expect(hostsApi.workspaceCreates).toEqual([
+      { source: { kind: "directory", path: join(paths.stagingDir, name, "app") }, title: "app/main" },
+    ]);
+    expect(readRecord(paths, name)?.state).toBe("active");
+    expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("undoes everything when sbx mounts differently than asked", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: "/mangled", read_only: false }];
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/differently than asked/);
+    const name = nameOf();
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+    expect(readRecord(paths, name)).toBeNull();
+    expect(hostsApi.added).toEqual([]);
+    expect(daemons.start).not.toHaveBeenCalled();
+  });
+
+  it("removes the registration when B never comes online", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    hostsApi.status = "error";
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/did not come online/);
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(daemons.stop).toHaveBeenCalled();
+    expect(calls.some((args) => args[0] === "rm")).toBe(true);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("keeps the record failed when the undo cannot remove the VM", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: "/mangled", read_only: false }];
+    rmResult = { code: 1, stdout: "", stderr: "timed out" };
+    await expect(createHost(deps, hostsApi, { source: repo, cpus: 0 })).rejects.toThrow(/differently than asked/);
+    const name = nameOf();
+    expect(calls.find((args) => args[0] === "create")).not.toContain("--cpus");
+    expect(readRecord(paths, name)).toMatchObject({ state: "failed", error: expect.stringContaining("timed out") });
+  });
+
+  it("removes and starts a recorded sandbox host", async () => {
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
+    mkdirSync(staging, { recursive: true });
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", gatewayPlaceholder: "sbx-cs-PH1", state: "stopped" }));
+    const started = await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(started.state).toBe("active");
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(calls).toContainEqual(["rm", "-f", "paseo-host-app-0123abcd"]);
+    expect(existsSync(staging)).toBe(false);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("keeps a host it could not remove as failed, for another Remove", async () => {
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
+    mkdirSync(staging, { recursive: true });
+    writeRecord(paths, record({ registrationId: "hst_1", gatewayPlaceholder: "sbx-cs-PH1" }));
+    rmResult = { code: 1, stdout: "", stderr: "daemon not running" };
+    await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/daemon not running/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "failed", registrationId: null });
+    expect(existsSync(staging)).toBe(true);
+    rmResult = ok();
+    hostsApi.registered = false;
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("leaves a running creation to Cancel, which undoes it", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    const name = nameOf();
+    expect(readRecord(paths, name)).toMatchObject({ state: "provisioning", step: "Starting Paseo in the VM" });
+    await expect(removeHost(deps, hostsApi, name)).rejects.toThrow(/still being created/);
+    expect(cancelCreation(name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(daemons.stop).toHaveBeenCalledWith(name);
+    expect(readRecord(paths, name)).toBeNull();
+    expect(cancelCreation(name)).toBe(false);
+  });
+
+  it("kills sbx create on Cancel", async () => {
+    createHangs = true;
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(calls.some((args) => args[0] === "create")).toBe(true));
+    const name = nameOf();
+    expect(readRecord(paths, name)?.step).toBe("Creating the VM");
+    cancelCreation(name);
+    await expect(creation).rejects.toThrow("Cancelled: everything created for it was removed");
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+    expect(readRecord(paths, name)).toBeNull();
+  });
+
+  it("removes the staging folder only once git, killed by Cancel, has let go of it", async () => {
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    // A clone that runs until killed and, like git checking out, writes into the folder once more
+    // after the signal. Everything else goes to the real git.
+    writeFileSync(
+      join(bin, "git"),
+      `#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = clone ]; then
+    dest="\${@: -1}"
+    mkdir -p "$dest"
+    trap 'sleep 0.3; mkdir -p "$dest/late"; exit 1' TERM
+    while :; do sleep 0.05; done
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const creation = createHost(deps, hostsApi, { source: repo });
+      let name = "";
+      await vi.waitFor(() => {
+        name = listRecords(paths)[0]?.name ?? "";
+        expect(name).not.toBe("");
+        expect(existsSync(join(paths.stagingDir, name, "app"))).toBe(true);
+      });
+      expect(readRecord(paths, name)?.step).toBe("Cloning the repository");
+      cancelCreation(name);
+      await expect(creation).rejects.toThrow(/Cancelled/);
+      // Longer than the fake git's last write: removing the folder before git exits shows up here.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+      expect(readRecord(paths, name)).toBeNull();
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings")).toEqual([]);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it("refuses a new branch named like its base before creating anything", async () => {
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "main" })).rejects.toThrow(/is the base branch/);
+    expect(calls).toEqual([]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("removes a provisioning record no creation owns", async () => {
+    writeRecord(paths, record({ state: "provisioning" }));
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["rm", "-f", "paseo-host-app-0123abcd"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("cuts a new branch in the clone only, and names the host after it", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo, newBranch: "feat/try" });
+    expect(created.record.branch).toBe("feat/try");
+    expect(gitRun(created.record.staging, "branch", "--show-current")).toBe("feat/try");
+    expect(gitRun(repo, "branch", "--list", "feat/try")).toBe("");
+    expect(hostsApi.added).toMatchObject([{ label: "sbx · app/feat/try" }]);
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "bad..name" })).rejects.toThrow(/not a valid branch name/);
+  });
+
+  it("takes only sbx's own 'not found' for a VM already gone", async () => {
+    rmResult = { code: 1, stdout: "", stderr: "error: sandbox 'paseo-host-app-0123abcd' not found\n  try: sbx ls\n" };
+    await expect(removeSandbox(deps.run, "paseo-host-app-0123abcd")).resolves.toBeUndefined();
+    rmResult = { code: 1, stdout: "", stderr: "error: docker socket not found\n" };
+    await expect(removeSandbox(deps.run, "paseo-host-app-0123abcd")).rejects.toThrow(/docker socket not found/);
+  });
+
+  it("removes the registration when the record cannot take it", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const add = hostsApi.add.bind(hostsApi);
+    hostsApi.add = async (input) => {
+      const added = await add(input);
+      rmSync(paths.recordsDir, { recursive: true, force: true });
+      return added;
+    };
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/no sandbox host/);
+    expect(hostsApi.removed).toEqual(["hst_1"]);
+  });
+
+  it("keeps a host failed, not active, when its staging clone cannot be deleted", async () => {
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd", "app");
+    mkdirSync(join(staging, "sub"), { recursive: true });
+    writeFileSync(join(staging, "sub", "f"), "");
+    writeRecord(paths, record({ staging }));
+    chmodSync(join(staging, "sub"), 0o500);
+    try {
+      await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow();
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("failed");
+    } finally {
+      chmodSync(join(staging, "sub"), 0o700);
+    }
+  });
+
+  it("leaves a B that was already running alone when Start fails", async () => {
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+    daemons.isRunning = () => true;
+    hostsApi.update = async () => {
+      throw new Error("no such host");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no such host/);
+    expect(daemons.stop).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+  });
+
+  it("starts the other hosts when one record cannot be written at plugin start", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning" }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active" }));
+    chmodSync(paths.recordsDir, 0o500);
+    try {
+      await expect(startHostRuntime(deps)).resolves.toBeUndefined();
+    } finally {
+      chmodSync(paths.recordsDir, 0o700);
+    }
+    expect(daemons.start.mock.calls.map((call) => call[0].name)).toEqual(["paseo-host-b-0000000b"]);
+  });
+
+  it("starts only complete hosts, and stops B when it does not come up", async () => {
+    for (const state of ["failed", "provisioning"] as const) {
+      writeRecord(paths, record({ state, registrationId: "hst_1" }));
+      await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/remove it and create it again/);
+    }
+    expect(daemons.start).not.toHaveBeenCalled();
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("B did not answer");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/did not answer/);
+    expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "stopped", error: expect.stringContaining("did not answer") });
+  });
+
+  it("stops a host: its VM, B and registration, keeping its workspace", async () => {
+    const updates: unknown[] = [];
+    hostsApi.update = async (...args: unknown[]) => {
+      updates.push(args);
+      return {} as never;
+    };
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", workspaceId: "ws_1" }));
+    const stopped = await stopHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(stopped).toMatchObject({ state: "stopped", workspaceId: "ws_1" });
+    expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates).toEqual([["hst_1", { enabled: false }]]);
+    await expect(stopHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/only a running one stops/);
+    expect((await stopHost(deps, hostsApi, "paseo-host-app-0123abcd", "archived")).workspaceId).toBeNull();
+  });
+
+  it("starts an archived host: registration enabled, online, then its workspace opened again", async () => {
+    const steps: string[] = [];
+    hostsApi.status = "offline";
+    hostsApi.update = async (...args: unknown[]) => {
+      steps.push(`update ${JSON.stringify(args)}`);
+      hostsApi.status = "online";
+      return {} as never;
+    };
+    hostsApi.client = (async () => ({
+      workspaces: {
+        async open(input: unknown) {
+          steps.push(`open ${JSON.stringify(input)}`);
+          return { id: "ws_2" };
+        },
+      },
+      async dispose() {},
+    })) as never;
+    writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
+    const started = await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(started).toMatchObject({ state: "active", workspaceId: "ws_2" });
+    expect(steps).toEqual([`update ["hst_1",{"enabled":true}]`, `open {"cwd":"${record().staging}"}`]);
+    expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("takes a host whose Start failed down again, keeping its state", async () => {
+    const updates: unknown[] = [];
+    hostsApi.update = async (...args: unknown[]) => {
+      updates.push(args);
+      return {} as never;
+    };
+    hostsApi.client = (async () => {
+      throw new Error("B is not answering");
+    }) as never;
+    writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/not answering/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "archived", error: expect.stringContaining("not answering") });
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+
+    calls.length = 0;
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+
+    // An active host whose B was not running (between restarts) becomes stopped, so Start is offered.
+    calls.length = 0;
+    updates.length = 0;
+    writeRecord(paths, record({ state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+  });
+
+  it("keeps a host whose failed Start could not stop its VM active and supervised", async () => {
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps supervising a host whose VM would not stop", async () => {
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(stopHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/timed out/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a creation that started meanwhile alone at plugin start", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    await startHostRuntime(deps);
+    const name = nameOf();
+    expect(readRecord(paths, name)?.state).toBe("provisioning");
+    healthy();
+    await expect(creation).resolves.toMatchObject({ record: { state: "active" } });
+  });
+
+  it("marks an interrupted creation failed, refreshes the Paseo copy and resumes active hosts at start", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning" }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active" }));
+    await startHostRuntime(deps);
+    expect(existsSync(join(paths.paseoRuntime, ".stamp.json"))).toBe(true);
+    expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("failed");
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(daemons.start.mock.calls[0][0].name).toBe("paseo-host-b-0000000b");
+  });
+
+  describe("observer", () => {
+    function observe(activity: Record<string, HostActivity | Error>, keepAlive = 30) {
+      const stops: Array<[string, string]> = [];
+      const observer = new HostObserver(
+        deps,
+        async () => keepAlive,
+        async (_hosts, serverId) => {
+          const found = activity[serverId];
+          if (found instanceof Error) throw found;
+          return found;
+        },
+        60_000,
+        () => undefined,
+      );
+      deps.run = async (args) => {
+        calls.push(args);
+        if (args[0] === "stop") stops.push([args[1], readRecord(paths, args[1])?.state ?? "?"]);
+        return ok();
+      };
+      observer.attach(hostsApi);
+      observer.stop();
+      return { observer, stops };
+    }
+
+    it("archives a host left without workspaces once the grace is over", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", workspaceId: "ws_1" }));
+      const { observer } = observe({ srv_b: { workspaces: 0, agents: 0 } });
+      await observer.tick(0);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+      await observer.tick(ARCHIVE_GRACE_MS);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "archived", workspaceId: null });
+    });
+
+    it("stops a host without agents after the keep-alive, and never with 0", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const activity: Record<string, HostActivity | Error> = { srv_b: { workspaces: 1, agents: 0 } };
+      const { observer } = observe(activity, 30);
+      await observer.tick(0);
+      activity.srv_b = { workspaces: 1, agents: 2 };
+      await observer.tick(29 * 60_000);
+      activity.srv_b = { workspaces: 1, agents: 0 };
+      await observer.tick(30 * 60_000);
+      await observer.tick(59 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+      await observer.tick(60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const never = observe({ srv_b: { workspaces: 1, agents: 0 } }, 0).observer;
+      await never.tick(0);
+      await never.tick(10 * 60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+    });
+
+    it("keeps watching when a round fails", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => {
+          throw new Error("settings are invalid");
+        },
+        async () => ({ workspaces: 1, agents: 0 }),
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      await vi.advanceTimersByTimeAsync(60_000);
+      observer.stop();
+      expect(logged).toEqual(["watching the sandbox hosts: settings are invalid"]);
+    });
+
+    it("gives up on a host that does not answer and goes on with the others", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ name: "paseo-host-a-0000000a", registrationId: "hst_1", serverId: "srv_hung" }));
+      writeRecord(paths, record({ name: "paseo-host-b-0000000b", registrationId: "hst_1", serverId: "srv_b" }));
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async (_hosts, serverId) => (serverId === "srv_hung" ? new Promise<HostActivity>(() => undefined) : { workspaces: 0, agents: 0 }),
+        60_000,
+        () => undefined,
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      const first = observer.tick(0);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await first;
+      const second = observer.tick(ARCHIVE_GRACE_MS);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await second;
+      expect(readRecord(paths, "paseo-host-b-0000000b")?.state).toBe("archived");
+      expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("active");
+    });
+
+    it("opens one client to a B that does not answer, and logs its failure once", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      let probes = 0;
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async () => {
+          probes += 1;
+          return new Promise<HostActivity>(() => undefined);
+        },
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      for (let round = 0; round < 3; round++) {
+        const tick = observer.tick(round * 60_000);
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        await tick;
+      }
+      expect(probes).toBe(1);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toMatch(/cannot tell what runs on it/);
+    });
+
+    it("leaves a host it cannot reach alone", async () => {
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const { observer } = observe({ srv_b: new Error("offline") });
+      await observer.tick(0);
+      await observer.tick(10 * 60 * 60_000);
+      expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+    });
+  });
+
+  it("starts no B until the instance is secured at plugin start", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    const order: string[] = [];
+    let restartFails = true;
+    deps.run = async (args) => {
+      calls.push(args);
+      if (args[0] === "settings" && args[1] === "get") return ok("true");
+      if (args[0] === "ls") return ok("[]");
+      if (args[0] === "daemon") {
+        order.push("daemon restart");
+        return restartFails ? { code: 1, stdout: "", stderr: "sandboxd did not come back" } : ok();
+      }
+      return ok();
+    };
+    daemons.start.mockImplementation(() => order.push("B started"));
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/could not be secured, so this host was not started.*did not come back/);
+    // Start tries the settings again; still failing, it is refused.
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).rejects.toThrow(/could not be secured/);
+    expect(order).toEqual(["daemon restart", "daemon restart"]);
+
+    // Once a retry succeeds, Start goes on.
+    restartFails = false;
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).resolves.toMatchObject({ state: "active", error: null });
+    expect(order).toEqual(["daemon restart", "daemon restart", "daemon restart", "B started"]);
+  });
+
+  it("holds the hosts back until the instance is signed in to Docker, then brings them up", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") {
+        calls.push(args);
+        return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker\n  try: sbx login" };
+      }
+      return base(args, options);
+    };
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/not started: the sandbox instance is not signed in to Docker/);
+    expect(instanceSecured()).toBe(false);
+    signedIn = true;
+    await bringUpHosts(deps);
+    expect(instanceSecured()).toBe(true);
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBeNull();
+    // The first bring-up with this environment restarted sandboxd, which then started with it.
+    expect(calls.filter((args) => args[0] === "daemon")).toEqual([["daemon", "restart"]]);
+  });
+
+  it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    let started = false;
+    const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
+    const prepared = await prepareHost({ source: repo });
+    const creation = createHost(deps, hostsApi, { source: repo }, prepared);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toBe(false);
+    expect(daemons.start).not.toHaveBeenCalled();
+    // Waiting, the creation has written nothing yet; Cancel ends the wait.
+    expect(readRecord(paths, prepared.name)).toBeNull();
+    expect(cancelCreation(prepared.name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls.filter((args) => args[0] !== "settings")).toEqual([]);
+    secure();
+    await starting;
+    expect(started).toBe(true);
+  });
+
+  it("opens the repository's network rules at creation, after the gateway", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.networkRules = async (source) => (source === repo ? ["registry.npmjs.org:443"] : []);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const allows = calls.filter((args) => args[0] === "policy" && args[1] === "allow").map((args) => args.at(-1));
+    expect(allows).toEqual(["172.17.0.1:8317", "registry.npmjs.org:443"]);
+    expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "registry.npmjs.org:443"]);
+    expect(readRecord(paths, name)?.gatewayRule).toBe("172.17.0.1:8317");
+  });
+
+  it("finishes a creation whose repository rule sbx refuses, and shows why on the host", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.networkRules = async () => ["refused.example"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[1] === "allow" && args.at(-1) === "refused.example"
+        ? (calls.push(args), { code: 1, stdout: "", stderr: "error: invalid resource" })
+        : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(readRecord(paths, name)?.state).toBe("active");
+    expect(rulesApplyError(name)).toMatch(/invalid resource/);
+  });
+
+  it("gives a new sandbox its repository's MCP servers as its fixed set", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async (source) => (source === repo ? ["deepwiki", "exa"] : []);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki,exa");
+    expect(readRecord(paths, name)?.mcp).toEqual(["deepwiki", "exa"]);
+    expect(calls.some((args) => args[0] === "mcp" && args[1] !== "ls")).toBe(false);
+  });
+
+  it("leaves a server sbx no longer knows out of the fixed set, and shows why after creation", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async () => ["deepwiki", "gone"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[1] === "load" && args[2] === "gone"
+        ? (calls.push(args), { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' })
+        : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki");
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
+    expect(mcpApplyError(name)).toMatch(/gone/);
+  });
+
+  it("creates the sandbox with no fixed set when sbx cannot list its servers, and tries them after", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async () => ["deepwiki"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[0] === "mcp" && args[1] === "ls" ? (calls.push(args), { code: 1, stdout: "", stderr: "error: sandboxd busy" }) : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("none");
+    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", name]);
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
+  });
+
+  it("catches up with MCP servers changed while the host was being created", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const reads: string[][] = [["deepwiki"], ["exa"]];
+    deps.mcpServers = async () => reads.shift() ?? ["exa"];
+    const created = await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(calls).toContainEqual(["mcp", "unload", "deepwiki", "--sandbox", name]);
+    expect(calls).toContainEqual(["mcp", "load", "exa", "--sandbox", name]);
+    expect(created.record.mcp).toEqual(["exa"]);
+  });
+
+  it("catches up with rules changed while the host was being created", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const reads: string[][] = [[], ["a.example"]];
+    deps.networkRules = async () => reads.shift() ?? ["a.example"];
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(reads).toEqual([]);
+    expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "a.example"]);
+    expect(readRecord(paths, name)?.state).toBe("active");
+  });
+
+  it("retries a host whose rules could not be applied with the next change, and shows why", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a" }));
+    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
+    let down = true;
+    deps.run = async (args) => {
+      calls.push(args);
+      if (args[1] === "ls" && args[2] === "paseo-host-a-000000aa" && down) return { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+      if (args[1] === "ls") return ok(JSON.stringify({ rules: [] }));
+      return ok();
+    };
+    const rules = (source: string) => (source === "/src/a" ? ["a.example"] : ["b.example"]);
+    await reconcileNetwork(deps, rules, new Set(["/src/a"]));
+    expect(rulesApplyError("paseo-host-a-000000aa")).toMatch(/sandboxd is not running/);
+    // Another repository's change: the failed host is tried again.
+    down = false;
+    calls.length = 0;
+    await reconcileNetwork(deps, rules, new Set(["/src/b"]));
+    const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+    expect(allows).toEqual([
+      ["paseo-host-a-000000aa", "a.example"],
+      ["paseo-host-b-000000bb", "b.example"],
+    ]);
+    expect(rulesApplyError("paseo-host-a-000000aa")).toBeNull();
+  });
+
+  it("brings only the changed repositories' hosts with a sandbox to their rules", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", source: "/src/a", state: "stopped" }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", source: "/src/b" }));
+    writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/a", state: "failed" }));
+    await reconcileNetwork(deps, (source) => (source === "/src/a" ? ["a.example"] : ["b.example"]), new Set(["/src/a"]));
+    const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+    expect(allows).toEqual([["paseo-host-a-0000000a", "a.example"]]);
+  });
+
+  it("brings the held-back hosts up when the Docker sign-in ends, and tells the sign-in state", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    let lsFails: string | null = null;
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") {
+        if (lsFails) return { code: 1, stdout: "", stderr: lsFails };
+        return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" };
+      }
+      return base(args, options);
+    };
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    const login = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => login as never,
+      async () => ({}),
+    );
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null });
+
+    const shown = handlers.get("hosts.docker-sign-in")!({}, {});
+    login.stdout.emit("data", Buffer.from("Your one-time device confirmation code is: ABCD-EF12\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n"));
+    expect(await shown).toMatchObject({ state: "waiting", code: "ABCD-EF12" });
+    signedIn = true;
+    login.emit("close", 0);
+    await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
+    expect(instanceSecured()).toBe(true);
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" } });
+    lsFails = "connection refused";
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: null, problem: expect.stringMatching(/connection refused/) });
+  });
+
+  it("shares one securing between two bring-ups at once (one stop, one sandboxd restart)", async () => {
+    let releaseStop!: () => void;
+    const stopping = new Promise<void>((resolve) => (releaseStop = resolve));
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") return ok(JSON.stringify([{ name: "paseo-host-a-0000000a", status: "running" }]));
+      if (args[0] === "stop") await stopping;
+      return base(args, options);
+    };
+    const first = bringUpHosts(deps);
+    const second = bringUpHosts(deps);
+    releaseStop();
+    await Promise.all([first, second]);
+    expect(calls.filter((args) => args[0] === "daemon")).toHaveLength(1);
+    expect(calls.filter((args) => args[0] === "stop")).toHaveLength(1);
+    expect(instanceSecured()).toBe(true);
+  });
+
+  it("secures again after a sign-in even while a check from before it is still running", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    let releaseLs!: () => void;
+    const lsHeld = new Promise<void>((resolve) => (releaseLs = resolve));
+    let holdLs = true;
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") {
+        // The first check reads "not signed in", then waits: the sign-in ends meanwhile.
+        const answer: SbxResult = signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" };
+        if (holdLs) {
+          holdLs = false;
+          await lsHeld;
+        }
+        return answer;
+      }
+      return base(args, options);
+    };
+    const before = bringUpHosts(deps);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    signedIn = true;
+    const after = bringUpHosts(deps, true);
+    releaseLs();
+    await Promise.all([before, after]);
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(instanceSecured()).toBe(true);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBeNull();
+  });
+
+  it("brings the hosts up after a sign-in confirmed on Docker's page and cancelled here", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    const base = deps.run;
+    deps.run = async (args, options) =>
+      args[0] === "ls" ? (signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" }) : base(args, options);
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    const login = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => login as never,
+      async () => ({}),
+    );
+    await startHostRuntime(deps);
+    void handlers.get("hosts.docker-sign-in")!({}, {});
+    signedIn = true;
+    expect(await handlers.get("hosts.docker-sign-in-cancel")!({}, {})).toEqual({ cancelled: true });
+    await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
+  });
+
+  it("brings nothing up when the plugin unloads during a sign-in", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    const login = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => login as never,
+      async () => ({}),
+    );
+    void handlers.get("hosts.docker-sign-in")!({}, {});
+    // What the plugin's unload does.
+    expect(cancelDockerSignIn(false)).toBe(true);
+    deps.daemons.stopAll();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(daemons.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses to publish on another host's connection port, through the RPC", async () => {
+    const publishes: string[][] = [];
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "port") {
+        publishes.push(args);
+        return ok("[]");
+      }
+      return base(args, options);
+    };
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", port: 41001 }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", port: 41002, state: "stopped" }));
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+      async () => ({}),
+    );
+    const publish = handlers.get("hosts.port-publish")!;
+    const refused = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 41002 }, {})) as { status: string; error: string };
+    expect(refused).toMatchObject({ status: "failed", error: expect.stringMatching(/another sandbox host/) });
+    expect(publishes).toEqual([]);
+    const done = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 3100 }, {})) as { status: string };
+    expect(done.status).toBe("done");
+    expect(publishes).toEqual([["port", "publish", "paseo-host-a-0000000a", "127.0.0.1:3100:3000", "--json"]]);
+  });
+
+  it("registers its RPCs", () => {
+    const handled: string[] = [];
+    registerHostHandlers(
+      { handle: (contract: { name: string }) => handled.push(contract.name) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+      async () => ({}),
+    );
+    expect(handled).toEqual([
+      "operation.get",
+      "hosts.docker-status",
+      "hosts.docker-sign-in",
+      "hosts.docker-sign-in-cancel",
+      "hosts.create",
+      "hosts.cancel",
+      "hosts.branches",
+      "hosts.list",
+      "hosts.reconcile",
+      "hosts.start",
+      "hosts.stop",
+      "hosts.network",
+      "hosts.details",
+      "hosts.port-publish",
+      "hosts.port-unpublish",
+      "hosts.check-access",
+      "hosts.mcp",
+      "hosts.mcp-add",
+      "hosts.mcp-remove",
+      "hosts.secrets",
+      "hosts.secret-set",
+      "hosts.secret-remove",
+      "hosts.remove",
+    ]);
+  });
+});
+
+
+describe("Docker sign-in", () => {
+  function fakeLogin() {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill: vi.fn(() => {
+        child.emit("close", null);
+        return true;
+      }),
+    });
+    return child;
+  }
+  const PROMPT =
+    "Your one-time device confirmation code is: ABCD-EF12\nComplete sign-in in your browser, then return to this terminal.\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n\nWaiting for authentication...\n";
+
+  afterEach(() => {
+    cancelDockerSignIn();
+  });
+
+  it("shows Docker's page and code, follows the sign-in to the end, and runs one at a time", async () => {
+    const child = fakeLogin();
+    const spawnLogin = vi.fn(() => child as never);
+    const onSignedIn = vi.fn();
+    const starting = startDockerSignIn(spawnLogin, onSignedIn);
+    child.stdout.emit("data", Buffer.from(PROMPT));
+    const view = await starting;
+    expect(view).toMatchObject({ state: "waiting", code: "ABCD-EF12", url: "https://login.docker.com/activate?user_code=ABCD-EF12" });
+    expect(await startDockerSignIn(spawnLogin, onSignedIn)).toMatchObject({ id: view.id, state: "waiting" });
+    expect(spawnLogin).toHaveBeenCalledTimes(1);
+    child.emit("close", 0);
+    expect(dockerSignInView()).toMatchObject({ id: view.id, state: "done", error: null });
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+    expect(onSignedIn).toHaveBeenCalledWith("done");
+  });
+
+  it("runs sbx login without a display, so it prints the page and code", () => {
+    const env = loginEnv(paths, { PATH: "/bin", DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-0", BROWSER: "firefox" });
+    expect(env.DISPLAY).toBeUndefined();
+    expect(env.WAYLAND_DISPLAY).toBeUndefined();
+    expect(env.BROWSER).toBeUndefined();
+    expect(env.SBX_NO_BROWSER_OPEN).toBe("1");
+    expect(env.XDG_STATE_HOME).toBe(paths.sbxStateLink);
+  });
+
+  it("runs sbx login itself without a display, through the state link", async () => {
+    const script = join(root, "fake-sbx");
+    const out = join(root, "login-env");
+    writeFileSync(
+      script,
+      `#!/bin/sh\necho "args=$*|display=\${DISPLAY-unset}|nobrowser=$SBX_NO_BROWSER_OPEN|state=$XDG_STATE_HOME" > "${out}"\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("DISPLAY", ":0");
+    try {
+      const child = sbxLoginSpawner(paths, script)();
+      await new Promise((resolve) => child.on("close", resolve));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(readFileSync(out, "utf8").trim()).toBe(`args=login|display=unset|nobrowser=1|state=${paths.sbxStateLink}`);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+
+    // A refused link ends the sign-in at once, with why.
+    rmSync(paths.sbxStateLink);
+    writeFileSync(paths.sbxStateLink, "");
+    expect(await startDockerSignIn(sbxLoginSpawner(paths, script), vi.fn())).toMatchObject({
+      state: "failed",
+      error: expect.stringMatching(/is not the sandbox instance's state link/),
+    });
+  });
+
+  it("reports sbx's error, a Cancel, and a code nobody confirms", async () => {
+    vi.useFakeTimers();
+    const failing = fakeLogin();
+    const failed = startDockerSignIn(() => failing as never, vi.fn());
+    failing.stderr.emit("data", Buffer.from("error: auth login failed: access denied\n"));
+    failing.emit("exit", 1);
+    // The process has exited, but its error line is read until the pipes close.
+    expect(dockerSignInView()).toMatchObject({ state: "waiting" });
+    failing.emit("close", 1);
+    expect(await failed).toMatchObject({ state: "failed", error: "auth login failed: access denied" });
+
+    // Cancelled before sbx showed any page: the start ends too.
+    const cancelled = fakeLogin();
+    const waiting = startDockerSignIn(() => cancelled as never, vi.fn());
+    expect(cancelDockerSignIn()).toBe(true);
+    expect(await waiting).toMatchObject({ state: "cancelled" });
+    expect(cancelled.kill).toHaveBeenCalled();
+
+    const idle = fakeLogin();
+    const onSignedIn = vi.fn();
+    const started = startDockerSignIn(() => idle as never, onSignedIn);
+    idle.stdout.emit("data", Buffer.from(PROMPT));
+    await started;
+    vi.advanceTimersByTime(SIGN_IN_TIMEOUT_MS);
+    expect(dockerSignInView()).toMatchObject({ state: "failed", error: expect.stringMatching(/within 15 minutes/) });
+    expect(idle.kill).toHaveBeenCalled();
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+    expect(onSignedIn).toHaveBeenCalledWith("failed");
+  });
+});

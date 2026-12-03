@@ -753,3 +753,28 @@ export function Code({ value, theme }: ThemeProps & { value: string }) {
     </View>
   );
 }
+
+/** A numbered step of a guided flow (a sign-in): its title, then what to do. */
+export function Step({ number, title, theme, children }: { number: number; title: string; theme: Theme; children: ReactNode }) {
+  const accent = toneColor(theme, "accent");
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: tint(theme, accent, 0.18),
+          }}
+        >
+          <Text style={{ ...text(theme, 11, "700"), color: accent }}>{number}</Text>
+        </View>
+        <Text style={text(theme, 13, "600")}>{title}</Text>
+      </View>
+      <View style={{ gap: 8, paddingLeft: 28 }}>{children}</View>
+    </View>
+  );
+}
