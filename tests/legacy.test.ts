@@ -265,8 +265,11 @@ describe("list and remove", () => {
     writeJson(join(paths.catalogDir, "claude.json"), { name: "paseo-catalog-claude-0000000c" });
     mkdirSync(join(paths.homesDir, "codex"), { recursive: true });
     mkdirSync(join(paths.root, "cli-auth"), { recursive: true });
+    mkdirSync(paths.stateHome, { recursive: true });
+    writeFileSync(join(paths.root, "gsd-session-dirs.json"), "{}");
     const removed: string[] = [];
     const run = async (args: string[]) => {
+      if (args[0] === "daemon") return ok();
       removed.push(args[2]);
       return args[2] === "paseo-app-00000002" ? { code: 1, stdout: "", stderr: "sandbox 'paseo-app-00000002' not found" } : ok();
     };
@@ -282,7 +285,7 @@ describe("list and remove", () => {
     expect(await removeOldSandbox(legacy, "paseo-app-00000002")).toEqual({ lastOne: true });
     expect(existsSync(second)).toBe(false);
     expect(removed).toEqual(["paseo-app-00000001", "paseo-app-00000002", "paseo-prep-0000000f", "paseo-catalog-claude-0000000c"]);
-    for (const gone of [paths.homesDir, paths.catalogDir, paths.stateDir, paths.claudeConfigs, join(paths.root, "agents")]) {
+    for (const gone of [paths.homesDir, paths.catalogDir, paths.stateDir, paths.claudeConfigs, paths.stateHome, join(paths.root, "agents"), join(paths.root, "gsd-session-dirs.json")]) {
       expect(existsSync(gone)).toBe(false);
     }
     // The additional CLIs' credentials wait for their own change.
@@ -383,5 +386,15 @@ describe("retiring the old model", () => {
     await retireOldModel({ paths, run: async () => ok("[]") }, paseo);
     expect(archived).toEqual(["a-1", "a-2"]);
     expect(readFileSync(paths.retired, "utf8")).toContain('"archivedAgents": 2');
+  });
+});
+
+describe("the old instance's folder", () => {
+  it("stays when its sandboxd does not stop", async () => {
+    oldSandbox("paseo-app-00000001");
+    mkdirSync(paths.stateHome, { recursive: true });
+    const run = async (args: string[]) => (args[0] === "daemon" ? { code: 1, stdout: "", stderr: "busy" } : ok());
+    expect(await removeOldSandbox({ paths, run, hosts: {} as HostDeps }, "paseo-app-00000001")).toEqual({ lastOne: true });
+    expect(existsSync(paths.stateHome)).toBe(true);
   });
 });

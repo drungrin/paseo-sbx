@@ -50,7 +50,9 @@ export function legacyPaths(env: NodeJS.ProcessEnv = process.env, home = homedir
     claudeConfigs: join(root, "claude"),
     homesDir: join(root, "homes"),
     catalogDir: join(root, "catalog"),
-    leftovers: ["homes", "catalog", "bin", "agents", "workspaces", "locks", "run", "terminal-profile.json"].map((name) => join(root, name)),
+    leftovers: ["homes", "catalog", "bin", "agents", "workspaces", "locks", "run", "terminal-profile.json", "gsd-session-dirs.json"].map((name) =>
+      join(root, name),
+    ),
     migrations: join(root, "migrations.json"),
     retired: join(root, "retired.json"),
   };
@@ -511,6 +513,10 @@ export async function removeOldSandbox(deps: LegacyDeps, name: string): Promise<
   rmSync(deps.paths.stateDir, { recursive: true, force: true });
   rmSync(deps.paths.claudeConfigs, { recursive: true, force: true });
   rmSync(deps.paths.migrations, { force: true });
+  // The old instance itself (its images and sandboxd's data), once its sandboxd has stopped.
+  const stopped = await deps.run(["daemon", "stop"], 120_000);
+  if (stopped.code === 0) rmSync(deps.paths.stateHome, { recursive: true, force: true });
+  else console.warn(`[paseo-sbx] the old instance's sandboxd did not stop, its folder stays: ${(stopped.stderr || stopped.stdout).trim()}`);
   return { lastOne: true };
 }
 
