@@ -1,3 +1,4 @@
+import { NETWORK_RULE } from "../../shared/settings";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 
 /** Where a sandbox's allow rule comes from. */
@@ -40,9 +41,6 @@ export async function listSandboxRules(run: SbxRunner, sandbox: string, gatewayR
   return sandboxRules(await sbxOk(run, ["policy", "ls", sandbox, "--json"], "sbx policy ls"), sandbox, gatewayRule);
 }
 
-/** A repository rule as sbx takes it: one host pattern, optionally with a port, no spaces or commas. */
-export const RULE_PATTERN = /^[^\s,]+$/;
-
 /**
  * Brings a sandbox's repository rules to `wanted`: adds the missing ones, removes the ones the
  * repository no longer has. The kit's and the gateway's rules are left alone. Returns what changed.
@@ -59,7 +57,7 @@ export async function reconcileSandboxRules(
   const added = [...new Set(wanted)].filter((resource) => !present.has(resource));
   const removed = repository.filter((resource) => !wanted.includes(resource));
   for (const resource of added) {
-    if (!RULE_PATTERN.test(resource)) throw new Error(`not a network rule: ${JSON.stringify(resource)}`);
+    if (!NETWORK_RULE.test(resource)) throw new Error(`not a network rule: ${JSON.stringify(resource)}`);
     await sbxOk(run, ["policy", "allow", "network", "--sandbox", sandbox, resource], `sbx policy allow ${resource}`);
   }
   for (const resource of removed) {
@@ -72,6 +70,34 @@ export async function reconcileSandboxRules(
   return { added, removed };
 }
 
+const applyErrors = new Map<string, string>();
+
+/**
+ * `reconcileSandboxRules`, remembering a failure for the host's network screen and for the next
+ * round of changes to retry, until an attempt succeeds. In memory: a plugin start applies every
+ * host's rules again.
+ */
+export async function applyRepositoryRules(
+  run: SbxRunner,
+  sandbox: string,
+  wanted: readonly string[],
+  gatewayRule: string | null,
+): Promise<{ added: string[]; removed: string[] }> {
+  try {
+    const changed = await reconcileSandboxRules(run, sandbox, wanted, gatewayRule);
+    applyErrors.delete(sandbox);
+    return changed;
+  } catch (error) {
+    applyErrors.set(sandbox, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}
+
+/** The last failure applying a host's repository rules, or null when the last attempt succeeded. */
+export function rulesApplyError(sandbox: string): string | null {
+  return applyErrors.get(sandbox) ?? null;
+}
+
 export interface AccessCheck {
   target: string;
   allowed: boolean;
@@ -80,7 +106,7 @@ export interface AccessCheck {
 
 /** Whether the sandbox may reach `target` (`host`, `host:port` or a URL), as sbx's policy decides. */
 export async function checkAccess(run: SbxRunner, sandbox: string, target: string): Promise<AccessCheck> {
-  if (!RULE_PATTERN.test(target)) throw new Error(`not a host, host:port or URL: ${JSON.stringify(target)}`);
+  if (!NETWORK_RULE.test(target)) throw new Error(`not a host, host:port or URL: ${JSON.stringify(target)}`);
   // sbx 0.54 exits 1 for a destination it would block, with the same JSON on stdout.
   const result = await run(["policy", "check", "network", "--sandbox", sandbox, "--json", target]);
   let parsed: { allowed?: boolean; reason?: string; target?: string };
@@ -109,5 +135,10 @@ export async function blockedDestinations(run: SbxRunner, sandbox: string): Prom
   return (parsed.blocked ?? [])
     .filter((entry) => entry.host && (!entry.sandbox_id || entry.sandbox_id === sandbox))
     .map((entry) => ({ host: entry.host!, count: entry.count ?? 1, lastSeen: entry.last_seen ?? null, reason: entry.reason ?? "" }))
-    .sort((a, b) => (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""));
+    .sort((a, b) => seenAt(b) - seenAt(a));
+}
+
+function seenAt(entry: BlockedDestination): number {
+  const time = entry.lastSeen ? Date.parse(entry.lastSeen) : NaN;
+  return Number.isNaN(time) ? 0 : time;
 }

@@ -99,8 +99,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const existing = hosts
     .filter((record) => record.state === "active" || record.state === "stopped")
     .sort((a, b) => b.createdAt - a.createdAt);
-  const networkRecord = existing.find((record) => record.name === networkFor) ?? null;
   const archived = hosts.filter((record) => record.state === "archived").sort((a, b) => b.createdAt - a.createdAt);
+  // An archived host keeps its VM and its rules, so its network can be seen too.
+  const networkRecord = [...existing, ...archived].find((record) => record.name === networkFor) ?? null;
   // Start opens the workspace it brings back, like a creation, while the screen is open.
   const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });
   const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
@@ -332,7 +333,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         </Section>
       ) : null}
 
-      {networkRecord ? <HostNetworkSection record={networkRecord} theme={theme} onClose={() => setNetworkFor(null)} /> : null}
+      {networkRecord ? <HostNetworkSection key={networkRecord.name} record={networkRecord} theme={theme} onClose={() => setNetworkFor(null)} /> : null}
 
       {archived.length > 0 ? (
         <Section title="Archived sandboxes" theme={theme}>
@@ -350,6 +351,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                     busy={busy(start, record.name)}
                     disabled={lifecycleBusy && !busy(start, record.name)}
                     onPress={() => startAndOpen(record.name)}
+                    theme={theme}
+                  />
+                  <Button
+                    label="Network"
+                    small
+                    kind={networkFor === record.name ? "primary" : "secondary"}
+                    onPress={() => setNetworkFor(networkFor === record.name ? null : record.name)}
                     theme={theme}
                   />
                   <ConfirmButton

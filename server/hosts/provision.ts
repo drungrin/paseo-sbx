@@ -6,7 +6,7 @@ import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
-import { reconcileSandboxRules } from "./network";
+import { applyRepositoryRules, reconcileSandboxRules } from "./network";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
@@ -196,6 +196,7 @@ export async function createHost(
       serverId: null,
       gatewayPlaceholder: null,
       gatewayBaseUrl: null,
+      gatewayRule: null,
       state: "provisioning",
       step: "Cloning the repository",
       workspaceId: null,
@@ -236,7 +237,7 @@ export async function createHost(
       if (gateway) {
         step("Letting the VM reach the Claude gateway");
         const placeholder = await installGateway(deps.run, name, gateway);
-        record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayPlaceholder: placeholder });
+        record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
       }
       const rules = await deps.networkRules(source.root);
       if (rules.length > 0) {
@@ -280,6 +281,15 @@ export async function createHost(
       }
       if (signal.aborted) throw new Cancelled();
       record = updateRecord(deps.paths, name, { workspaceId, state: "active", step: null });
+      // Rules changed while it was being created: from the active record on, a change reaches it
+      // like any host (`reconcileNetwork`); one made before is caught up here. A failure stays with
+      // the host's network screen and is retried with the next change, the creation is done.
+      try {
+        const latest = await deps.networkRules(source.root);
+        if (latest.join("\n") !== rules.join("\n")) await applyRepositoryRules(deps.run, name, latest, gateway?.rule ?? null);
+      } catch (error) {
+        console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
+      }
       return { record, uncommitted: source.uncommitted };
     } catch (caught) {
       if (signal.aborted) {

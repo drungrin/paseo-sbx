@@ -28,6 +28,8 @@ export const hostRecordSchema = z.object({
   gatewayPlaceholder: z.string().nullable(),
   /** `ANTHROPIC_BASE_URL` given to B's agents. */
   gatewayBaseUrl: z.string().nullable(),
+  /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
+  gatewayRule: z.string().nullable().default(null),
   /**
    * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
    * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
@@ -138,6 +140,8 @@ export const hostNetworkRpc = defineRpc({
     source: z.string(),
     rules: z.array(ruleSchema),
     blocked: z.array(z.object({ host: z.string(), count: z.number(), lastSeen: z.string().nullable(), reason: z.string() })),
+    /** Why the repository's rules could not be applied to this host last time, until they are. */
+    applyError: z.string().nullable(),
   }),
 });
 

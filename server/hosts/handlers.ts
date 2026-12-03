@@ -14,7 +14,7 @@ import {
 } from "../../shared/hosts";
 import { runOperation } from "../operations";
 import { gatewayRuleOf } from "./gateway";
-import { blockedDestinations, checkAccess, listSandboxRules, reconcileSandboxRules } from "./network";
+import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import type { HostObserver } from "./observer";
 import { applyInstanceSettings, setInstanceReady } from "./instance";
 import { syncPaseoRuntime } from "./paseo-install";
@@ -79,10 +79,10 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
   server.handle(hostNetworkRpc, async ({ name }) => {
     const record = existingRecord(deps, name);
     const [rules, blocked] = await Promise.all([
-      listSandboxRules(deps.run, name, gatewayRuleOf(record.gatewayBaseUrl)),
+      listSandboxRules(deps.run, name, gatewayRuleOf(record)),
       blockedDestinations(deps.run, name),
     ]);
-    return { source: record.source, rules, blocked };
+    return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
   server.handle(checkHostAccessRpc, async ({ name, target }) => {
     existingRecord(deps, name);
@@ -107,8 +107,10 @@ function existingRecord(deps: HostDeps, name: string) {
 const WITH_SANDBOX = new Set(["active", "stopped", "archived"]);
 
 /**
- * Brings the sandbox hosts of the given repositories (all when `sources` is omitted) to their
- * repository's rules (`rules(source)`). One host's failure is logged and the others go on.
+ * Brings the sandbox hosts of the given repositories (all when `sources` is omitted), and every host
+ * whose last attempt failed, to their repository's rules (`rules(source)`). One host's failure is
+ * logged and kept for the next round; the others go on. A creation still running is left to
+ * `createHost`, which catches up once its record is active.
  */
 export async function reconcileNetwork(
   deps: Pick<HostDeps, "paths" | "run">,
@@ -116,10 +118,10 @@ export async function reconcileNetwork(
   sources?: ReadonlySet<string>,
 ): Promise<void> {
   for (const record of listRecords(deps.paths)) {
-    if (!WITH_SANDBOX.has(record.state) || isCreating(record.name)) continue;
-    if (sources && !sources.has(record.source)) continue;
+    if (!WITH_SANDBOX.has(record.state)) continue;
+    if (sources && !sources.has(record.source) && !rulesApplyError(record.name)) continue;
     try {
-      const changed = await reconcileSandboxRules(deps.run, record.name, rules(record.source), gatewayRuleOf(record.gatewayBaseUrl));
+      const changed = await applyRepositoryRules(deps.run, record.name, rules(record.source), gatewayRuleOf(record));
       if (changed.added.length + changed.removed.length > 0) {
         console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
       }

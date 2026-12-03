@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
-import { blockedDestinations, checkAccess, reconcileSandboxRules, sandboxRules } from "../server/hosts/network";
+import { blockedDestinations, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import {
   applyInstanceSettings,
@@ -67,6 +67,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     serverId: null,
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
+    gatewayRule: null,
     state: "active",
     step: null,
     workspaceId: null,
@@ -422,6 +423,8 @@ describe("network", () => {
       "policy rm network --sandbox s --resource old.example -f",
     ]);
     await expect(reconcileSandboxRules(run, "s", ["a b"], null)).rejects.toThrow(/not a network rule/);
+    // sbx would read it as an option.
+    await expect(reconcileSandboxRules(run, "s", ["--sandbox=other"], null)).rejects.toThrow(/not a network rule/);
   });
 
   it("reports a removal sbx refuses for another reason", async () => {
@@ -442,7 +445,9 @@ describe("network", () => {
           allowed: [{ sandbox_id: "s", host: "deb.debian.org:80", count: 1 }],
           blocked: [
             { sandbox_id: "s", host: "registry.npmjs.org:443", count: 1, last_seen: "2026-12-02T22:26:59.25Z", reason: "No matching allow rule (default deny)" },
-            { sandbox_id: "s", host: "example.com:443", count: 3, last_seen: "2026-12-02T22:27:10.00Z", reason: "No matching allow rule (default deny)" },
+            { sandbox_id: "s", host: "example.com:443", count: 3, last_seen: "2026-12-02T22:27:10Z", reason: "No matching allow rule (default deny)" },
+            // Earlier, though it sorts after as text.
+            { sandbox_id: "s", host: "pypi.org:443", count: 2, last_seen: "2026-12-02T22:27:09.5Z", reason: "No matching allow rule (default deny)" },
             { sandbox_id: "t", host: "elsewhere.example:443", count: 1, last_seen: "2026-12-02T23:00:00Z", reason: "" },
           ],
         }),
@@ -454,18 +459,32 @@ describe("network", () => {
       reason: "No matching allow rule (default deny)",
     });
     await expect(checkAccess(run, "s", "a b")).rejects.toThrow(/not a host/);
+    await expect(checkAccess(run, "s", "--sandbox=other")).rejects.toThrow(/not a host/);
     await expect(checkAccess(run, "s", "down.example")).rejects.toThrow(/sandboxd is not running/);
     expect((await blockedDestinations(run, "s")).map((entry) => [entry.host, entry.count])).toEqual([
       ["example.com:443", 3],
+      ["pypi.org:443", 2],
       ["registry.npmjs.org:443", 1],
     ]);
   });
 
-  it("finds the gateway's rule from the base URL a host records", () => {
-    expect(gatewayRuleOf("http://172.17.0.1:8317/")).toBe("172.17.0.1:8317");
-    expect(gatewayRuleOf("http://host.docker.internal:4000/")).toBe("localhost:4000");
-    expect(gatewayRuleOf("https://gw.example/")).toBe("gw.example:443");
-    expect(gatewayRuleOf(null)).toBeNull();
+  it("keeps the gateway's rule as created, and guesses it for a host recorded before", () => {
+    // A gateway configured as host.docker.internal is that in policy too; a loopback one is localhost.
+    const gatewayOf = (base: string) => {
+      const dir = join(root, "claude");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: base } }));
+      return readGateway({ CLAUDE_CONFIG_DIR: dir }, root);
+    };
+    const literal = gatewayOf("http://host.docker.internal:4000");
+    const loopback = gatewayOf("http://127.0.0.1:4000");
+    expect([literal?.baseUrl, literal?.rule]).toEqual(["http://host.docker.internal:4000/", "host.docker.internal:4000"]);
+    expect([loopback?.baseUrl, loopback?.rule]).toEqual(["http://host.docker.internal:4000/", "localhost:4000"]);
+    expect(gatewayRuleOf({ gatewayBaseUrl: literal!.baseUrl, gatewayRule: literal!.rule })).toBe("host.docker.internal:4000");
+    expect(gatewayRuleOf({ gatewayBaseUrl: loopback!.baseUrl, gatewayRule: loopback!.rule })).toBe("localhost:4000");
+    expect(gatewayRuleOf({ gatewayBaseUrl: "http://172.17.0.1:8317/" })).toBe("172.17.0.1:8317");
+    expect(gatewayRuleOf({ gatewayBaseUrl: "https://gw.example/" })).toBe("gw.example:443");
+    expect(gatewayRuleOf({ gatewayBaseUrl: null })).toBeNull();
   });
 });
 
@@ -1413,6 +1432,43 @@ exec "${realGit}" "$@"
     const allows = calls.filter((args) => args[0] === "policy" && args[1] === "allow").map((args) => args.at(-1));
     expect(allows).toEqual(["172.17.0.1:8317", "registry.npmjs.org:443"]);
     expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "registry.npmjs.org:443"]);
+    expect(readRecord(paths, name)?.gatewayRule).toBe("172.17.0.1:8317");
+  });
+
+  it("catches up with rules changed while the host was being created", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const reads: string[][] = [[], ["a.example"]];
+    deps.networkRules = async () => reads.shift() ?? ["a.example"];
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(reads).toEqual([]);
+    expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "a.example"]);
+    expect(readRecord(paths, name)?.state).toBe("active");
+  });
+
+  it("retries a host whose rules could not be applied with the next change, and shows why", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a" }));
+    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
+    let down = true;
+    deps.run = async (args) => {
+      calls.push(args);
+      if (args[1] === "ls" && args[2] === "paseo-host-a-000000aa" && down) return { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
+      if (args[1] === "ls") return ok(JSON.stringify({ rules: [] }));
+      return ok();
+    };
+    const rules = (source: string) => (source === "/src/a" ? ["a.example"] : ["b.example"]);
+    await reconcileNetwork(deps, rules, new Set(["/src/a"]));
+    expect(rulesApplyError("paseo-host-a-000000aa")).toMatch(/sandboxd is not running/);
+    // Another repository's change: the failed host is tried again.
+    down = false;
+    calls.length = 0;
+    await reconcileNetwork(deps, rules, new Set(["/src/b"]));
+    const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+    expect(allows).toEqual([
+      ["paseo-host-a-000000aa", "a.example"],
+      ["paseo-host-b-000000bb", "b.example"],
+    ]);
+    expect(rulesApplyError("paseo-host-a-000000aa")).toBeNull();
   });
 
   it("brings only the changed repositories' hosts with a sandbox to their rules", async () => {

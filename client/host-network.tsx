@@ -1,14 +1,12 @@
 import { useState } from "react";
 import { Text } from "react-native";
 import type { HostRecord } from "../shared/hosts";
+import { NETWORK_RULE as RULE } from "../shared/settings";
 import { baseName, errorMessage } from "./format";
 import { Actions, Button, Field, ListRow, Note, Section, text, type Theme } from "./kit";
 import { useCheckHostAccess, useHostNetwork, useRepositoryRules } from "./host-queries";
 
 const SOURCE_LABEL = { kit: "Agent kit", gateway: "Claude gateway", repository: "Repository" } as const;
-
-/** A host pattern sbx takes as a rule: no spaces or commas. */
-const RULE = /^[^\s,]+$/;
 
 /**
  * A sandbox host's network: what it may reach (the kit's rules, the Claude gateway, the rules of
@@ -24,11 +22,13 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
   const rules = repository.rules;
   const pending = repository.save.isPending;
 
-  const add = (rule: string) => {
+  // Only an add from the field clears it: Allow on a blocked destination leaves what is typed.
+  const add = (rule: string, fromField: boolean) => {
     const trimmed = rule.trim();
     if (!RULE.test(trimmed) || rules.includes(trimmed)) return;
-    repository.save.mutate([...rules, trimmed], { onSuccess: () => setNewRule("") });
+    repository.save.mutate([...rules, trimmed], { onSuccess: fromField ? () => setNewRule("") : undefined });
   };
+  const applyError = network.data?.applyError ?? null;
   const remove = (rule: string) => repository.save.mutate(rules.filter((item) => item !== rule));
   const applied = new Set((network.data?.rules ?? []).map((rule) => rule.resource));
 
@@ -52,7 +52,7 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
         <ListRow
           key={`repository:${rule}`}
           title={rule}
-          detail={applied.has(rule) ? "Repository" : "Repository · applying…"}
+          detail={applied.has(rule) ? "Repository" : applyError ? `Repository · not applied: ${applyError}` : "Repository · applying…"}
           monospace
           aside={<Button label="Remove" small busy={pending} onPress={() => remove(rule)} theme={theme} />}
           theme={theme}
@@ -61,16 +61,16 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
       <Field
         label="Allow a destination"
         hint="host, host:port or a pattern such as *.npmjs.org"
-        error={newRule.trim() !== "" && !RULE.test(newRule.trim()) ? "No spaces or commas." : null}
+        error={newRule.trim() !== "" && !RULE.test(newRule.trim()) ? "No spaces or commas, and no leading -." : null}
         value={newRule}
         onChangeText={setNewRule}
-        onSubmit={() => add(newRule)}
+        onSubmit={() => add(newRule, true)}
         placeholder="registry.npmjs.org:443"
         monospace
         theme={theme}
       />
       <Actions>
-        <Button label="Allow" small busy={pending} disabled={!RULE.test(newRule.trim())} onPress={() => add(newRule)} theme={theme} />
+        <Button label="Allow" small busy={pending} disabled={!RULE.test(newRule.trim())} onPress={() => add(newRule, true)} theme={theme} />
       </Actions>
       {repository.save.error ? <Note tone="danger" theme={theme}>{errorMessage(repository.save.error)}</Note> : null}
 
@@ -79,7 +79,7 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
         hint="A host, host:port or URL, as the sandbox would reach it."
         value={target}
         onChangeText={setTarget}
-        onSubmit={() => target.trim() && check.mutate({ name: record.name, target: target.trim() })}
+        onSubmit={() => RULE.test(target.trim()) && check.mutate({ name: record.name, target: target.trim() })}
         placeholder="example.com:443"
         monospace
         theme={theme}
@@ -114,7 +114,7 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
             rules.includes(entry.host) || applied.has(entry.host) ? (
               <Note theme={theme}>Allowed now</Note>
             ) : (
-              <Button label="Allow" small busy={pending} onPress={() => add(entry.host)} theme={theme} />
+              <Button label="Allow" small busy={pending} onPress={() => add(entry.host, false)} theme={theme} />
             )
           }
           theme={theme}
