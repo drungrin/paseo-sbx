@@ -277,6 +277,8 @@ export const hostSecretsRpc = defineRpc({
   output: z.object({
     sandbox: z.array(z.string()),
     global: z.array(z.string()),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
   }),
 });
 

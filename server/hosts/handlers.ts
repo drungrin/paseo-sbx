@@ -147,7 +147,7 @@ export function registerHostHandlers(
   });
   server.handle(hostSecretsRpc, async ({ name }) => {
     existingRecord(deps, name);
-    return listHostSecrets(deps.run, name);
+    return { ...(await listHostSecrets(deps.run, name)), instanceEnv: instanceEnv(deps.paths) };
   });
   server.handle(setHostSecretRpc, async ({ name, service, value }) => {
     existingRecord(deps, name);

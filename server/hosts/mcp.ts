@@ -214,8 +214,8 @@ export async function reconcileMcp(
 
 /**
  * Removes a server from the sandbox-host instance. Refused while a repository still loads it (turn
- * it off there first, which unloads it from its sandboxes). Its API key stays in sbx's secrets:
- * they live in your OS keyring, which your own `sbx` shares, where a server of the same name may use it.
+ * it off there first, which unloads it from its sandboxes). Its API key (`mcp:<name>:api-key`) stays
+ * in sbx's secrets.
  */
 export async function removeHostMcp(
   deps: { paths: HostPaths; run: SbxRunner },

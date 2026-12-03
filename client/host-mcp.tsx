@@ -157,8 +157,8 @@ function AddServer({ theme, onAdded }: { theme: Theme; onAdded(name: string): vo
           <Field label="Header" monospace value={header} onChangeText={setHeader} error={headerError} theme={theme} />
           <Field label="API key" secure value={key} onChangeText={setKey} theme={theme} />
           <Note theme={theme}>
-            sbx keeps the key in its secrets on this host (your OS keyring, which your own sbx shares) and adds it to every
-            request: it never enters a sandbox.
+            sbx keeps the key in the sandbox hosts' secrets on this host and adds it to every request: it never enters a
+            sandbox.
           </Note>
         </>
       ) : (

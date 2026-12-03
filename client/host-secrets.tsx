@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Text } from "react-native";
 import { SECRET_SERVICES, type HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
-import { Actions, Button, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
+import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
 import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-queries";
 
 type Service = (typeof SECRET_SERVICES)[number];
@@ -75,10 +75,10 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
         />
       ))}
       <Note theme={theme}>
-        Global secrets live in your OS keyring, which sbx shares between all its instances: the ones you stored with your own
-        sbx apply here too. Manage them with `sbx secret` in a terminal. A ChatGPT sign-in for Codex (`sbx secret set openai
-        --oauth`) can only be global in sbx 0.54.
+        Global secrets of the sandbox hosts' sbx apply to every sandbox host. A ChatGPT sign-in for Codex can only be global in
+        sbx 0.54: run this in a terminal on this host (the variables point sbx at the sandbox hosts' instance).
       </Note>
+      {secrets.data ? <Code value={`${secrets.data.instanceEnv} sbx secret set openai --oauth`} theme={theme} /> : null}
 
       <Text style={text(theme, 13, "600")}>Store a secret for this sandbox</Text>
       <Toggle<(typeof COMMON)[number] | "other">
