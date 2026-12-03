@@ -2,6 +2,7 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AGENT_IDS } from "./agents";
 import { CLI_IDS, CLI_SCOPES } from "./cli-tools";
+import { MCP_NAME_PATTERN } from "./mcp";
 
 /**
  * A network rule or destination as sbx takes it: one host pattern, `host:port` or URL, with no
@@ -172,6 +173,12 @@ export const sandboxSettingsSchema = z.object({
    * gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
    */
   hostNetwork: z.record(z.string(), z.array(z.string().regex(NETWORK_RULE))).default({}),
+  /**
+   * Sandbox hosts: the MCP servers each repository's sandboxes load, keyed like `hostNetwork`, by
+   * name in the sandbox-host instance's registry (`hosts.mcp-add`). A new sandbox gets them as its
+   * fixed set; a change reaches existing ones through sbx's gateway (`sbx mcp load/unload`).
+   */
+  hostMcp: z.record(z.string(), z.array(z.string().regex(MCP_NAME_PATTERN))).default({}),
   memoryAlert: memoryAlertSchema.default({ psiPercent: 10, availablePercent: 15 }),
   diskAlert: diskAlertSchema.default({ availablePercent: 10 }),
 });

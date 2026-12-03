@@ -1,6 +1,7 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  addHostMcpRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   createHostRpc,
@@ -8,8 +9,10 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostMcpRpc,
   hostNetworkRpc,
   listHostsRpc,
+  removeHostMcpRpc,
   removeHostRpc,
   startHostRpc,
   stopHostRpc,
@@ -168,4 +171,53 @@ export function useDockerSignIn() {
     start: useMutation({ mutationFn: () => start({}), onSettled: settle }),
     cancel: useMutation({ mutationFn: () => cancel({}), onSettled: settle }),
   };
+}
+
+/** The sandbox-host instance's MCP servers and what one host has loaded, while its MCP section is open. */
+export function useHostMcp(name: string | null) {
+  const get = useRpc(hostMcpRpc);
+  return useQuery({
+    queryKey: ["host-mcp", name],
+    queryFn: () => get({ name: name! }),
+    enabled: name !== null,
+    refetchInterval: 5000,
+  });
+}
+
+export function useAddHostMcp() {
+  const add = useRpc(addHostMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof add>[0]) => add(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+}
+
+export function useRemoveHostMcp() {
+  const remove = useRpc(removeHostMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => remove({ name }),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+}
+
+/**
+ * The MCP servers of the repository a sandbox host was created from (plugin settings, `hostMcp`),
+ * and a save that replaces them; the server applies them to every sandbox host of that repository.
+ */
+export function useRepositoryMcp(source: string | null) {
+  const settings = useSettings(sandboxSettings);
+  const client = useQueryClient();
+  const servers = settings.status === "ready" && source ? (settings.values.hostMcp[source] ?? []) : [];
+  const save = useMutation({
+    mutationFn: async (next: string[]) => {
+      if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
+      const hostMcp = { ...settings.values.hostMcp, [source]: [...new Set(next)].sort() };
+      if (hostMcp[source].length === 0) delete hostMcp[source];
+      await saveSettings(settings, { ...settings.values, hostMcp });
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+  });
+  return { ready: settings.status === "ready", servers, save };
 }

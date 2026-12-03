@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  addHostMcpRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   hostNetworkRpc,
@@ -9,8 +10,10 @@ import {
   dockerSignInRpc,
   dockerStatusRpc,
   hostBranchesRpc,
+  hostMcpRpc,
   listHostsRpc,
   reconcileHostsRpc,
+  removeHostMcpRpc,
   removeHostRpc,
   startHostRpc,
   stopHostRpc,
@@ -19,6 +22,7 @@ import {
 import { runOperation } from "../operations";
 import { gatewayRuleOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
+import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
 import type { HostObserver } from "./observer";
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
@@ -43,6 +47,8 @@ export function registerHostHandlers(
   deps: HostDeps,
   observer: HostObserver,
   spawnLogin: LoginSpawner,
+  /** Every repository's MCP servers (plugin settings, `hostMcp`). */
+  mcpChoices: () => Promise<Record<string, string[]>>,
 ): void {
   server.handle(dockerStatusRpc, async () => {
     const signIn = dockerSignInView();
@@ -118,6 +124,22 @@ export function registerHostHandlers(
   server.handle(checkHostAccessRpc, async ({ name, target }) => {
     existingRecord(deps, name);
     return checkAccess(deps.run, name, target.trim());
+  });
+  server.handle(hostMcpRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    const registry = await listHostMcp(deps.run);
+    return {
+      source: record.source,
+      ...registry,
+      loaded: record.mcp,
+      applyError: mcpApplyError(name),
+      instanceEnv: instanceEnv(deps.paths),
+    };
+  });
+  server.handle(addHostMcpRpc, async (input) => addHostMcp(deps.run, input));
+  server.handle(removeHostMcpRpc, async ({ name }) => {
+    await removeHostMcp(deps, name, await mcpChoices());
+    return { removed: true };
   });
   server.handle(removeHostRpc, async ({ name }, { paseo }) => {
     observer.attach(paseo.hosts);

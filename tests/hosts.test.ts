@@ -10,6 +10,7 @@ import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gate
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
+import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, staticMcp } from "../server/hosts/mcp";
 import {
   applyInstanceSettings,
   DockerSignInNeeded,
@@ -77,6 +78,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
     gatewayRule: null,
+    mcp: [],
     state: "active",
     step: null,
     workspaceId: null,
@@ -597,6 +599,134 @@ describe("network", () => {
   });
 });
 
+describe("MCP", () => {
+  let calls: string[][];
+  let results: Record<string, SbxResult>;
+  let run: SbxRunner;
+  beforeEach(() => {
+    calls = [];
+    results = {};
+    run = async (args, options) => {
+      calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+      return results[args.slice(0, 3).join(" ")] ?? results[args.slice(0, 2).join(" ")] ?? ok();
+    };
+  });
+
+  it("names the fixed set, or none", () => {
+    expect(staticMcp([])).toBe("none");
+    expect(staticMcp(["exa", "deepwiki", "exa"])).toBe("exa,deepwiki");
+  });
+
+  it("lists the instance's servers with how they sign in, and says when sbx's output does not fit", async () => {
+    results["mcp ls"] = ok(JSON.stringify([
+      { name: "deepwiki", status: "ready" },
+      { name: "ctx7", status: "needs-auth", next_step: "sbx mcp auth ctx7" },
+    ]));
+    results["mcp inspect deepwiki"] = ok(JSON.stringify({ name: "deepwiki", url: "https://mcp.deepwiki.com/mcp", requires_oauth: false }));
+    results["mcp inspect ctx7"] = ok(JSON.stringify({ name: "ctx7", url: "https://mcp.context7.com/mcp", requires_oauth: true }));
+    const listed = await listHostMcp(run);
+    expect(listed.unrecognized).toBeNull();
+    expect(listed.servers.map((server) => [server.name, server.auth, server.nextStep])).toEqual([
+      ["deepwiki", "none", null],
+      ["ctx7", "oauth", "sbx mcp auth ctx7"],
+    ]);
+    results["mcp ls"] = ok(JSON.stringify({ servers: [] }));
+    expect((await listHostMcp(run)).unrecognized).toMatch(/unexpected shape/);
+  });
+
+  it("registers a server without signing in, its API key through stdin only", async () => {
+    let listedOnce = false;
+    run = async (args, options) => {
+      calls.push(options?.input ? [...args, `<stdin:${options.input.length}>`] : args);
+      if (args[1] === "ls") {
+        const out = listedOnce ? [{ name: "exa", status: "ready" }] : [];
+        listedOnce = true;
+        return ok(JSON.stringify(out));
+      }
+      if (args[1] === "inspect") return ok(JSON.stringify({ name: "exa", url: "https://mcp.exa.ai/mcp", headers: [{ name: "x-api-key", value: "${api-key}" }] }));
+      return ok();
+    };
+    const server = await addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: " key-123 " } });
+    expect(server.auth).toBe("api-key");
+    expect(calls).toContainEqual(["mcp", "add", "exa", "--url", "https://mcp.exa.ai/mcp", "--skip-auth", "--header", "x-api-key: ${api-key}"]);
+    expect(calls).toContainEqual(["secret", "set", "-f", "mcp:exa:api-key", "<stdin:7>"]);
+    expect(calls.flat().join(" ")).not.toContain("key-123");
+  });
+
+  it("refuses a plain-http server, a bad name and a taken one before calling sbx add", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    await expect(addHostMcp(run, { name: "x", url: "http://mcp.example.com", apiKey: null })).rejects.toThrow(/https/);
+    await expect(addHostMcp(run, { name: "-x", url: "https://mcp.example.com", apiKey: null })).rejects.toThrow(/letters/);
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: null })).rejects.toThrow(/already registered/);
+    expect(calls.some((args) => args[1] === "add")).toBe(false);
+  });
+
+  it("removes the server it registered when its API key cannot be stored", async () => {
+    results["mcp ls"] = ok("[]");
+    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked" };
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "Authorization", value: "k" } })).rejects.toThrow(/keyring locked/);
+    expect(calls).toContainEqual(["mcp", "add", "exa", "--url", "https://mcp.exa.ai/mcp", "--skip-auth", "--header", "Authorization: Bearer ${api-key}"]);
+    expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
+  });
+
+  it("unloads what the repository dropped, loads what it added, and records each step", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["old", "keep"] }));
+    const changed = await applyHostMcp(run, paths, "paseo-host-a-000000aa", ["keep", "new"]);
+    expect(changed).toEqual({ loaded: ["new"], unloaded: ["old"] });
+    expect(calls).toEqual([
+      ["mcp", "unload", "old", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
+    ]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["keep", "new"]);
+  });
+
+  it("keeps what was done when a load fails, shows why, and the next change retries it", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["old"] }));
+    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
+    results["mcp load new"] = { code: 1, stdout: "", stderr: 'error: MCP server "new" is not registered' };
+    const servers = (source: string) => (source === "/src/a" ? ["new"] : ["b"]);
+    await reconcileMcp({ paths, run }, servers, new Set(["/src/a"]));
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/not registered/);
+    delete results["mcp load new"];
+    calls.length = 0;
+    await reconcileMcp({ paths, run }, servers, new Set(["/src/b"]));
+    expect(calls).toEqual([
+      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "load", "b", "--sandbox", "paseo-host-b-000000bb"],
+    ]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toBeNull();
+  });
+
+  it("takes an unload of a server the sandbox no longer has as done, and skips hosts without a sandbox", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["gone"], state: "stopped" }));
+    writeRecord(paths, record({ name: "paseo-host-c-000000cc", mcp: ["gone"], state: "failed" }));
+    results["mcp unload gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not loaded' };
+    await reconcileMcp({ paths, run }, () => []);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+    expect(calls.map((args) => args[4])).toEqual(["paseo-host-a-000000aa"]);
+  });
+
+  it("removes a server only once no repository turns it on, unloading leftovers first", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    await expect(removeHostMcp({ paths, run }, "exa", { "/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
+    expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
+    await removeHostMcp({ paths, run }, "exa", { "/src/a": [] });
+    expect(calls.slice(-2)).toEqual([
+      ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "rm", "exa", "--force"],
+    ]);
+    expect(calls.some((args) => args[0] === "secret")).toBe(false);
+  });
+
+  it("gives the sign-in commands the instance's environment", () => {
+    expect(instanceEnv(paths)).toBe(
+      `XDG_STATE_HOME=${paths.sbxState} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache}`,
+    );
+  });
+});
+
 describe("staging clone", () => {
   it("keeps tracked files only, the chosen branch and network remotes", async () => {
     const repo = makeRepo(join(root, "app"));
@@ -962,6 +1092,7 @@ describe("provisioning", () => {
       freePort: async () => 41234,
       waitHealthy: async () => undefined,
       networkRules: async () => [],
+      mcpServers: async () => [],
       onlineTimeoutMs: 1500,
     };
   });
@@ -1582,6 +1713,28 @@ exec "${realGit}" "$@"
     expect(rulesApplyError(name)).toMatch(/invalid resource/);
   });
 
+  it("gives a new sandbox its repository's MCP servers as its fixed set", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async (source) => (source === repo ? ["deepwiki", "exa"] : []);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki,exa");
+    expect(readRecord(paths, name)?.mcp).toEqual(["deepwiki", "exa"]);
+    expect(calls.some((args) => args[0] === "mcp")).toBe(false);
+  });
+
+  it("catches up with MCP servers changed while the host was being created", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const reads: string[][] = [["deepwiki"], ["exa"]];
+    deps.mcpServers = async () => reads.shift() ?? ["exa"];
+    const created = await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(calls).toContainEqual(["mcp", "unload", "deepwiki", "--sandbox", name]);
+    expect(calls).toContainEqual(["mcp", "load", "exa", "--sandbox", name]);
+    expect(created.record.mcp).toEqual(["exa"]);
+  });
+
   it("catches up with rules changed while the host was being created", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const reads: string[][] = [[], ["a.example"]];
@@ -1646,6 +1799,7 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
+      async () => ({}),
     );
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
@@ -1724,6 +1878,7 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
+      async () => ({}),
     );
     await startHostRuntime(deps);
     void handlers.get("hosts.docker-sign-in")!({}, {});
@@ -1743,6 +1898,7 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
+      async () => ({}),
     );
     void handlers.get("hosts.docker-sign-in")!({}, {});
     // What the plugin's unload does.
@@ -1761,6 +1917,7 @@ exec "${realGit}" "$@"
       () => {
         throw new Error("not in this test");
       },
+      async () => ({}),
     );
     expect(handled).toEqual([
       "hosts.docker-status",
@@ -1775,6 +1932,9 @@ exec "${realGit}" "$@"
       "hosts.stop",
       "hosts.network",
       "hosts.check-access",
+      "hosts.mcp",
+      "hosts.mcp-add",
+      "hosts.mcp-remove",
       "hosts.remove",
     ]);
   });

@@ -20,6 +20,7 @@ import { cancelDockerSignIn, sbxLoginSpawner } from "./server/hosts/docker-signi
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
 import { instanceReady, instanceSecured } from "./server/hosts/instance";
 import { changedKeys } from "./server/hosts/network";
+import { reconcileMcp } from "./server/hosts/mcp";
 import { HostObserver } from "./server/hosts/observer";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
@@ -85,9 +86,10 @@ export default function contribute(server: PluginServerContext) {
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
     networkRules: async (source) => (await readSettings()).hostNetwork[source] ?? [],
+    mcpServers: async (source) => (await readSettings()).hostMcp[source] ?? [],
   };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
-  registerHostHandlers(server, hostDeps, hostObserver, sbxLoginSpawner(hosts));
+  registerHostHandlers(server, hostDeps, hostObserver, sbxLoginSpawner(hosts), async () => (await readSettings()).hostMcp);
   void startHostRuntime(hostDeps);
 
   // A repository's network rules reach its sandbox hosts as soon as they change (and once at start,
@@ -105,6 +107,18 @@ export default function contribute(server: PluginServerContext) {
     networking = networking.then(() => reconcileNetwork(hostDeps, (source) => next[source] ?? [], changed));
   }
 
+  // The same for each repository's MCP servers, through sbx's gateway (stopped sandboxes included).
+  let hostMcp: Record<string, string[]> | null = null;
+  let mcpLoading = Promise.resolve();
+  function applyHostMcp(next: Record<string, string[]>) {
+    const before = hostMcp;
+    hostMcp = next;
+    const changed = before === null ? undefined : changedKeys(before, next);
+    if (changed && changed.size === 0) return;
+    if (!changed) mcpLoading = mcpLoading.then(() => instanceReady().catch(() => undefined));
+    mcpLoading = mcpLoading.then(() => reconcileMcp(hostDeps, (source) => next[source] ?? [], changed));
+  }
+
   // A changed MCP choice reaches the existing sandboxes at once, one change after another. The
   // choices at startup are only recorded: launches bring each sandbox to them (the wrapper).
   let mcpKey: string | null = null;
@@ -118,10 +132,12 @@ export default function contribute(server: PluginServerContext) {
     void syncStarship(paths, state.values.starship);
     syncCliTools(paths, cliWanted(state.values));
     if (hostNetwork === null) applyHostNetwork(state.values.hostNetwork);
+    if (hostMcp === null) applyHostMcp(state.values.hostMcp);
   });
   const unsubscribe = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     applyHostNetwork(state.values.hostNetwork);
+    applyHostMcp(state.values.hostMcp);
     void syncStarship(paths, state.values.starship);
     // Turning an additional CLI on, for every repository or one, is the consent to download it.
     syncCliTools(paths, cliWanted(state.values));
