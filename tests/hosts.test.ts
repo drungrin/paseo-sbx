@@ -8,7 +8,7 @@ import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
-import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/instance";
+import { ensureInstance, ensureInstanceSettings, globalAllows, parsePolicyRules } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
@@ -67,7 +67,15 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
 
 describe("sbx environment", () => {
   it("isolates the instance's state, config and cache and drops credentials", () => {
-    const env = hostSbxEnv(paths, { PATH: "/bin", PASEO_PASSWORD: "secret", GH_TOKEN: "t", HOME: "/h", XDG_CACHE_HOME: "/shared" });
+    const env = hostSbxEnv(paths, {
+      PATH: "/bin",
+      PASEO_PASSWORD: "secret",
+      GH_TOKEN: "t",
+      HOME: "/h",
+      XDG_CACHE_HOME: "/shared",
+      SSH_AUTH_SOCK: "/run/user/1000/ssh-agent",
+    });
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
     expect(env.XDG_STATE_HOME).toBe(paths.sbxState);
     expect(env.XDG_CONFIG_HOME).toBe(paths.sbxConfig);
     expect(env.XDG_CACHE_HOME).toBe(paths.sbxCache);
@@ -111,6 +119,7 @@ describe("instance policy", () => {
     let initialized = false;
     const run: SbxRunner = async (args) => {
       calls.push(args);
+      if (args[0] === "settings") return ok("false\n");
       if (args[1] === "init") {
         initialized = true;
         return ok();
@@ -118,17 +127,48 @@ describe("instance policy", () => {
       return initialized ? ok(rules()) : { code: 1, stdout: "", stderr: "error: global network policy has not been initialized" };
     };
     await ensureInstance(run);
-    expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
+    expect(calls.map((args) => args.join(" "))).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "policy ls --json",
+      "policy init deny-all",
+      "policy ls --json",
+    ]);
+  });
+
+  it("keeps the user's SSH agent and browser out of the VMs, restarting sandboxd only when nothing runs", async () => {
+    const calls: string[] = [];
+    let sandboxes: object[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "settings" && args[1] === "get") return ok(args[2] === "browser.enabled" ? "false" : "true");
+      if (args[0] === "ls") return ok(JSON.stringify(sandboxes));
+      return ok();
+    };
+    await ensureInstanceSettings(run);
+    expect(calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings set ssh.agentForwardingEnabled false",
+      "settings get browser.enabled",
+      "ls --json",
+      "daemon restart",
+    ]);
+    calls.length = 0;
+    sandboxes = [{ name: "paseo-host-a-0000000a", status: "running" }];
+    await expect(ensureInstanceSettings(run)).rejects.toThrow(/stop the running sandbox hosts \(paseo-host-a-0000000a\)/);
+    expect(calls).not.toContain("daemon restart");
   });
 
   it("refuses an instance with a global allow", async () => {
-    const run: SbxRunner = async () =>
-      ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
+    const run: SbxRunner = async (args) =>
+      args[0] === "settings"
+        ? ok("false")
+        : ok(rules([{ id: "x", scope: "global", resource_type: "network", decision: "allow", resources: ["app.example.com"] }]));
     await expect(ensureInstance(run)).rejects.toThrow(/global allow rules.*app\.example\.com/);
   });
 
   it("refuses an instance without a global deny", async () => {
-    const run: SbxRunner = async () => ok(JSON.stringify({ rules: [] }));
+    const run: SbxRunner = async (args) => (args[0] === "settings" ? ok("false") : ok(JSON.stringify({ rules: [] })));
     await expect(ensureInstance(run)).rejects.toThrow(/does not deny by default/);
   });
 
@@ -546,6 +586,7 @@ describe("provisioning", () => {
       if (args[0] === "policy" && args[1] === "ls") {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
+      if (args[0] === "settings") return ok("false");
       if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
@@ -764,7 +805,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy")).toEqual([]);
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings")).toEqual([]);
     } finally {
       process.env.PATH = path;
     }

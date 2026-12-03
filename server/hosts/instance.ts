@@ -26,11 +26,48 @@ export function globalAllows(rules: readonly PolicyRule[]): PolicyRule[] {
 const NOT_INITIALIZED = /not been initialized/i;
 
 /**
- * Brings the sandbox-host instance to deny-by-default before anything is created in it: a new
- * instance has no global network policy, so it is initialized deny-all; an instance that has a
- * global allow (or no global deny) is refused, since every sandbox would inherit it.
+ * Instance settings that would let a VM reach this host's user, with the value the sandbox-host
+ * instance must have (sbx 0.54 defaults to true for both): the user's SSH agent forwarded into the
+ * VM, and URLs opened in the host's browser. The instance is the plugin's own, so this never
+ * touches the user's sbx.
+ */
+export const INSTANCE_SETTINGS: Readonly<Record<string, string>> = {
+  "ssh.agentForwardingEnabled": "false",
+  "browser.enabled": "false",
+};
+
+/**
+ * Brings the instance's settings to `INSTANCE_SETTINGS`. sandboxd reads them when it starts, so a
+ * change restarts it, which is refused while a sandbox runs: stopping it would stop them.
+ */
+export async function ensureInstanceSettings(run: SbxRunner): Promise<void> {
+  const changed: string[] = [];
+  for (const [key, value] of Object.entries(INSTANCE_SETTINGS)) {
+    const current = (await sbxOk(run, ["settings", "get", key], `sbx settings get ${key}`)).trim();
+    if (current === value) continue;
+    await sbxOk(run, ["settings", "set", key, value], `sbx settings set ${key}`);
+    changed.push(key);
+  }
+  if (changed.length === 0) return;
+  const listed = JSON.parse((await sbxOk(run, ["ls", "--json"], "sbx ls")) || "[]") as unknown;
+  const sandboxes = Array.isArray(listed) ? (listed as Array<{ name?: string; status?: string }>) : [];
+  const running = sandboxes.filter((sandbox) => sandbox.status !== "stopped").map((sandbox) => sandbox.name);
+  if (running.length > 0) {
+    throw new Error(
+      `the sandbox instance needs a restart to apply ${changed.join(", ")}: stop the running sandbox hosts (${running.join(", ")}) and try again`,
+    );
+  }
+  await sbxOk(run, ["daemon", "restart"], "sbx daemon restart", { timeoutMs: 120_000 });
+}
+
+/**
+ * Brings the sandbox-host instance to deny-by-default before anything is created in it: its
+ * settings keep the user's SSH agent and browser out of the VMs; a new instance has no global
+ * network policy, so it is initialized deny-all; an instance that has a global allow (or no global
+ * deny) is refused, since every sandbox would inherit it.
  */
 export async function ensureInstance(run: SbxRunner): Promise<void> {
+  await ensureInstanceSettings(run);
   let result = await run(["policy", "ls", "--json"], { timeoutMs: 120_000 });
   if (result.code !== 0 && NOT_INITIALIZED.test(result.stderr + result.stdout)) {
     await sbxOk(run, ["policy", "init", "deny-all"], "sbx policy init deny-all", { timeoutMs: 120_000 });
