@@ -4,6 +4,9 @@ import {
   cancelHostRpc,
   checkHostAccessRpc,
   createHostRpc,
+  dockerSignInCancelRpc,
+  dockerSignInRpc,
+  dockerStatusRpc,
   hostBranchesRpc,
   hostNetworkRpc,
   listHostsRpc,
@@ -144,4 +147,25 @@ export function useRepositoryRules(source: string | null) {
     onSettled: () => client.invalidateQueries({ queryKey: ["host-network"] }),
   });
   return { ready: settings.status === "ready", rules, save };
+}
+
+/** The sandbox instance's Docker sign-in; polled fast while a sign-in waits for its code. */
+export function useDockerStatus() {
+  const get = useRpc(dockerStatusRpc);
+  return useQuery({
+    queryKey: ["docker-status"],
+    queryFn: () => get({}),
+    refetchInterval: (query) => (query.state.data?.signIn?.state === "waiting" ? 2000 : 30_000),
+  });
+}
+
+export function useDockerSignIn() {
+  const start = useRpc(dockerSignInRpc);
+  const cancel = useRpc(dockerSignInCancelRpc);
+  const client = useQueryClient();
+  const settle = () => client.invalidateQueries({ queryKey: ["docker-status"] });
+  return {
+    start: useMutation({ mutationFn: () => start({}), onSettled: settle }),
+    cancel: useMutation({ mutationFn: () => cancel({}), onSettled: settle }),
+  };
 }

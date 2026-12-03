@@ -5,6 +5,9 @@ import {
   checkHostAccessRpc,
   hostNetworkRpc,
   createHostRpc,
+  dockerSignInCancelRpc,
+  dockerSignInRpc,
+  dockerStatusRpc,
   hostBranchesRpc,
   listHostsRpc,
   reconcileHostsRpc,
@@ -16,7 +19,8 @@ import { runOperation } from "../operations";
 import { gatewayRuleOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import type { HostObserver } from "./observer";
-import { applyInstanceSettings, setInstanceReady } from "./instance";
+import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
+import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
@@ -33,7 +37,27 @@ function checkedName(name: string): string {
  * and its record shows the current step. Every handler that gets `paseo` hands this daemon's API to
  * the observer.
  */
-export function registerHostHandlers(server: PluginServerContext, deps: HostDeps, observer: HostObserver): void {
+export function registerHostHandlers(
+  server: PluginServerContext,
+  deps: HostDeps,
+  observer: HostObserver,
+  spawnLogin: LoginSpawner,
+): void {
+  server.handle(dockerStatusRpc, async () => {
+    const signIn = dockerSignInView();
+    try {
+      return { signedIn: await dockerSignedIn(deps.run), problem: null, signIn };
+    } catch (error) {
+      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn };
+    }
+  });
+  // Signed in, the instance is secured again and the hosts it held back start.
+  server.handle(dockerSignInRpc, async () =>
+    startDockerSignIn(spawnLogin, () => {
+      void bringUpHosts(deps).catch((error) => console.warn(`[paseo-sbx] after the Docker sign-in: ${error instanceof Error ? error.message : error}`));
+    }),
+  );
+  server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
     const prepared = await prepareHost(input);
@@ -133,10 +157,7 @@ export async function reconcileNetwork(
 
 /**
  * Plugin start: a creation the previous process left half done is marked failed (its pieces stay
- * for Remove to clean); the instance's settings keep the user's SSH agent and browser out of the
- * VMs (creations and Starts wait for this, and no B starts if it fails); the Paseo copy the VMs
- * mount follows this daemon's install (an upgrade or a node switch reaches every B as it starts
- * again); and B daemons of active sandbox hosts start again. A failure stays with its host.
+ * for Remove to clean), then the sandbox hosts are brought up (`bringUpHosts`).
  */
 export async function startHostRuntime(deps: HostDeps): Promise<void> {
   // Before anything awaits: once RPCs can run, a provisioning record may be a live creation.
@@ -148,15 +169,36 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }
   }
-  // The instance's settings first: no B may run on a sandboxd that forwards the user's SSH agent.
-  const secure = () => applyInstanceSettings(deps.run, join(deps.paths.root, "instance-restart-pending"));
+  await bringUpHosts(deps);
+}
+
+const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
+
+/**
+ * The instance is secured (its settings keep the user's SSH agent and browser out of the VMs, and it
+ * is signed in to Docker with its own sign-in; creations and Starts wait for this, and no B starts
+ * if it fails); the Paseo copy the VMs mount follows this daemon's install (an upgrade or a node
+ * switch reaches every B as it starts again); and B daemons of active sandbox hosts start. Runs at
+ * plugin start and again once the instance is signed in. A failure stays with its host.
+ */
+export async function bringUpHosts(deps: HostDeps): Promise<void> {
+  // The instance first: no B may run on a sandboxd that forwards the user's SSH agent.
+  const secure = async () => {
+    const restarted = await applyInstanceSettings(
+      deps.run,
+      join(deps.paths.root, "instance-restart-pending"),
+      join(deps.paths.root, "instance-environment"),
+    );
+    await requireDockerSignIn(deps.run);
+    return restarted;
+  };
   const secured = secure();
   setInstanceReady(secured, secure);
   try {
     if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
   } catch (error) {
     // Shown with each host: its VM may be stopped and its B is not started; Start tries again.
-    const why = `the sandbox instance could not be secured at plugin start, so this host was not started: ${error instanceof Error ? error.message : error}`;
+    const why = NOT_STARTED + (error instanceof Error ? error.message : String(error));
     for (const record of listRecords(deps.paths)) {
       if (record.state === "active") {
         try {
@@ -178,7 +220,9 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
   // One host's trouble stays with it: the rest of the plugin starts anyway.
   for (const record of listRecords(deps.paths)) {
     try {
-      resumeHosts(deps, [record]);
+      // The reason an earlier bring-up gave no longer holds.
+      const current = record.error?.startsWith(NOT_STARTED) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }

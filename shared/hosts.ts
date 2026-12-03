@@ -157,3 +157,40 @@ export const removeHostRpc = defineRpc({
   input: z.object({ name: z.string() }),
   output: operationViewSchema,
 });
+
+/**
+ * The sandbox instance's own Docker sign-in, by Docker's device flow: open `url` on any device and
+ * confirm `code` there. `state` follows it to the end.
+ */
+export const dockerSignInViewSchema = z.object({
+  id: z.string(),
+  state: z.enum(["waiting", "done", "failed", "cancelled"]),
+  url: z.string().nullable(),
+  code: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type DockerSignInView = z.infer<typeof dockerSignInViewSchema>;
+
+/** Whether the sandbox instance is signed in to Docker (null: sbx could not tell, see `problem`). */
+export const dockerStatusRpc = defineRpc({
+  name: "hosts.docker-status",
+  input: z.object({}),
+  output: z.object({
+    signedIn: z.boolean().nullable(),
+    problem: z.string().nullable(),
+    signIn: dockerSignInViewSchema.nullable(),
+  }),
+});
+
+/** Starts the sandbox instance's Docker sign-in, or returns the one under way. */
+export const dockerSignInRpc = defineRpc({
+  name: "hosts.docker-sign-in",
+  input: z.object({}),
+  output: dockerSignInViewSchema,
+});
+
+export const dockerSignInCancelRpc = defineRpc({
+  name: "hosts.docker-sign-in-cancel",
+  input: z.object({}),
+  output: z.object({ cancelled: z.boolean() }),
+});

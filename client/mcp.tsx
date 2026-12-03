@@ -290,7 +290,7 @@ function ServerCard({
   );
 }
 
-function Step({ number, title, theme, children }: { number: number; title: string; theme: Theme; children: ReactNode }) {
+export function Step({ number, title, theme, children }: { number: number; title: string; theme: Theme; children: ReactNode }) {
   const accent = toneColor(theme, "accent");
   return (
     <View style={{ gap: 8 }}>

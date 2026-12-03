@@ -8,9 +8,14 @@ import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
-import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
+import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
+import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
 import {
   applyInstanceSettings,
+  DockerSignInNeeded,
+  dockerSignedIn,
+  INSTANCE_ENVIRONMENT,
+  requireDockerSignIn,
   ensureInstance,
   globalAllows,
   instanceReady,
@@ -20,7 +25,7 @@ import {
 } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
-import { hostPaths, type HostPaths } from "../server/hosts/paths";
+import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
@@ -29,16 +34,20 @@ import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranche
 
 let root: string;
 let paths: HostPaths;
+/** Short, as the plugin's runtime folder is: sbx would not bind sockets under a long state link. */
+let runtimeDir: string;
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "paseo-sbx-hosts-")));
-  paths = hostPaths({ XDG_STATE_HOME: join(root, "state") }, join(root, "home"));
+  runtimeDir = mkdtempSync("/tmp/r");
+  paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: runtimeDir }, join(root, "home"));
 });
 afterEach(() => {
   vi.useRealTimers();
   // Module state: a test that fails halfway must not leave the next ones waiting or refused.
   setInstanceReady(Promise.resolve());
   rmSync(root, { recursive: true, force: true });
+  rmSync(runtimeDir, { recursive: true, force: true });
 });
 
 function gitRun(cwd: string, ...args: string[]): string {
@@ -85,17 +94,42 @@ describe("sbx environment", () => {
       GH_TOKEN: "t",
       HOME: "/h",
       XDG_CACHE_HOME: "/shared",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
       SSH_AUTH_SOCK: "/run/user/1000/ssh-agent",
       SSH_AGENT_PID: "123",
     });
     expect(env.SSH_AUTH_SOCK).toBeUndefined();
     expect(env.SSH_AGENT_PID).toBeUndefined();
-    expect(env.XDG_STATE_HOME).toBe(paths.sbxState);
+    expect(env.XDG_STATE_HOME).toBe(paths.sbxStateLink);
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${paths.noBus}`);
     expect(env.XDG_CONFIG_HOME).toBe(paths.sbxConfig);
     expect(env.XDG_CACHE_HOME).toBe(paths.sbxCache);
     expect(env.PASEO_PASSWORD).toBeUndefined();
     expect(env.GH_TOKEN).toBeUndefined();
     expect(env.PATH).toBe("/bin");
+  });
+
+  it("gives sbx a short link to the instance's state, made again when missing or wrong", () => {
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+    expect(statSync(paths.sbxConfig).mode & 0o777).toBe(0o700);
+    rmSync(paths.sbxStateLink);
+    symlinkSync(root, paths.sbxStateLink);
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+    rmSync(paths.sbxStateLink);
+    ensureSbxStateLink(paths);
+    expect(realpathSync(paths.sbxStateLink)).toBe(paths.sbxState);
+  });
+
+  it("refuses a state path sbx would bind through its shared link, and a path that is not its link", async () => {
+    const long = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: join(root, "r".repeat(60)) }, join(root, "home"));
+    expect(() => ensureSbxStateLink(long)).toThrow(/too long: sbx would share sockets/);
+    const result = await sbxRunner(long, "true")([]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/too long/);
+    writeFileSync(paths.sbxStateLink, "");
+    expect(() => ensureSbxStateLink(paths)).toThrow(/is not the sandbox instance's state link/);
   });
 
   it("calls back on Cancel only once sbx has exited", async () => {
@@ -204,6 +238,42 @@ describe("instance policy", () => {
     expect(await applyInstanceSettings(sbx.run, pending())).toBe(true);
     expect(sbx.state.calls).toContain("daemon restart");
     expect(existsSync(pending())).toBe(false);
+  });
+
+  it("restarts a sandboxd started another way once, even with the settings right", async () => {
+    const sbx = statefulSbx({ "ssh.agentForwardingEnabled": "false", "browser.enabled": "false" });
+    sbx.state.sandboxes = [{ name: "paseo-host-a-0000000a", status: "running" }];
+    const stamp = join(root, "stamp");
+    expect(await applyInstanceSettings(sbx.run, pending(), stamp)).toBe(true);
+    expect(sbx.state.calls).toEqual([
+      "settings get ssh.agentForwardingEnabled",
+      "settings get browser.enabled",
+      "ls --json",
+      "stop paseo-host-a-0000000a",
+      "daemon restart",
+    ]);
+    expect(readFileSync(stamp, "utf8")).toBe(INSTANCE_ENVIRONMENT);
+    expect(await applyInstanceSettings(sbx.run, pending(), stamp)).toBe(false);
+    // A failed restart writes no stamp: the next start restarts again.
+    rmSync(stamp);
+    sbx.state.restartFails = true;
+    await expect(applyInstanceSettings(sbx.run, pending(), stamp)).rejects.toThrow(/did not come back/);
+    expect(existsSync(stamp)).toBe(false);
+  });
+
+  it("tells a missing Docker sign-in from other sbx failures", async () => {
+    const answer = { current: { code: 1, stdout: "", stderr: "error: not signed in to Docker\n  try: sbx login" } as SbxResult };
+    const run: SbxRunner = async () => answer.current;
+    await expect(requireDockerSignIn(run)).rejects.toBeInstanceOf(DockerSignInNeeded);
+    expect(await dockerSignedIn(run)).toBe(false);
+    // Asked to restart with the settings wrong, it says what to do instead of sbx's own words.
+    await expect(applyInstanceSettings(async (args) => (args[0] === "settings" ? ok("true") : answer.current), pending())).rejects.toThrow(
+      /not signed in to Docker: sign it in on the New sandbox workspace screen/,
+    );
+    answer.current = { code: 1, stdout: "", stderr: "connection refused" };
+    await expect(dockerSignedIn(run)).rejects.toThrow(/connection refused/);
+    answer.current = ok("[]");
+    expect(await dockerSignedIn(run)).toBe(true);
   });
 
   it("writes nothing on an sbx ls it cannot read", async () => {
@@ -1411,7 +1481,7 @@ exec "${realGit}" "$@"
     daemons.start.mockImplementation(() => order.push("B started"));
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
-    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/could not be secured at plugin start.*did not come back/);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/could not be secured, so this host was not started.*did not come back/);
     // Start tries the settings again; still failing, it is refused.
     await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).rejects.toThrow(/could not be secured/);
     expect(order).toEqual(["daemon restart", "daemon restart"]);
@@ -1420,6 +1490,30 @@ exec "${realGit}" "$@"
     restartFails = false;
     await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).resolves.toMatchObject({ state: "active", error: null });
     expect(order).toEqual(["daemon restart", "daemon restart", "daemon restart", "B started"]);
+  });
+
+  it("holds the hosts back until the instance is signed in to Docker, then brings them up", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let signedIn = false;
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (args[0] === "ls") {
+        calls.push(args);
+        return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker\n  try: sbx login" };
+      }
+      return base(args, options);
+    };
+    await startHostRuntime(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/not started: the sandbox instance is not signed in to Docker/);
+    expect(instanceSecured()).toBe(false);
+    signedIn = true;
+    await bringUpHosts(deps);
+    expect(instanceSecured()).toBe(true);
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBeNull();
+    // The first bring-up with this environment restarted sandboxd, which then started with it.
+    expect(calls.filter((args) => args[0] === "daemon")).toEqual([["daemon", "restart"]]);
   });
 
   it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
@@ -1515,8 +1609,18 @@ exec "${realGit}" "$@"
 
   it("registers its RPCs", () => {
     const handled: string[] = [];
-    registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps, new HostObserver(deps, async () => 30));
+    registerHostHandlers(
+      { handle: (contract: { name: string }) => handled.push(contract.name) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+    );
     expect(handled).toEqual([
+      "hosts.docker-status",
+      "hosts.docker-sign-in",
+      "hosts.docker-sign-in-cancel",
       "hosts.create",
       "hosts.cancel",
       "hosts.branches",
@@ -1531,3 +1635,63 @@ exec "${realGit}" "$@"
   });
 });
 
+
+describe("Docker sign-in", () => {
+  function fakeLogin() {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill: vi.fn(() => {
+        child.emit("exit", null);
+        return true;
+      }),
+    });
+    return child;
+  }
+  const PROMPT =
+    "Your one-time device confirmation code is: ABCD-EF12\nComplete sign-in in your browser, then return to this terminal.\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n\nWaiting for authentication...\n";
+
+  afterEach(() => {
+    cancelDockerSignIn();
+  });
+
+  it("shows Docker's page and code, follows the sign-in to the end, and runs one at a time", async () => {
+    const child = fakeLogin();
+    const spawnLogin = vi.fn(() => child as never);
+    const onSignedIn = vi.fn();
+    const starting = startDockerSignIn(spawnLogin, onSignedIn);
+    child.stdout.emit("data", Buffer.from(PROMPT));
+    const view = await starting;
+    expect(view).toMatchObject({ state: "waiting", code: "ABCD-EF12", url: "https://login.docker.com/activate?user_code=ABCD-EF12" });
+    expect(await startDockerSignIn(spawnLogin, onSignedIn)).toMatchObject({ id: view.id, state: "waiting" });
+    expect(spawnLogin).toHaveBeenCalledTimes(1);
+    child.emit("exit", 0);
+    expect(dockerSignInView()).toMatchObject({ id: view.id, state: "done", error: null });
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports sbx's error, a Cancel, and a code nobody confirms", async () => {
+    vi.useFakeTimers();
+    const failing = fakeLogin();
+    const failed = startDockerSignIn(() => failing as never, vi.fn());
+    failing.stderr.emit("data", Buffer.from("error: auth login failed: access denied\n"));
+    failing.emit("exit", 1);
+    expect(await failed).toMatchObject({ state: "failed", error: "auth login failed: access denied" });
+
+    const cancelled = fakeLogin();
+    const waiting = startDockerSignIn(() => cancelled as never, vi.fn());
+    expect(cancelDockerSignIn()).toBe(true);
+    expect(await waiting).toMatchObject({ state: "cancelled" });
+    expect(cancelled.kill).toHaveBeenCalled();
+
+    const idle = fakeLogin();
+    const onSignedIn = vi.fn();
+    const started = startDockerSignIn(() => idle as never, onSignedIn);
+    idle.stdout.emit("data", Buffer.from(PROMPT));
+    await started;
+    vi.advanceTimersByTime(SIGN_IN_TIMEOUT_MS);
+    expect(dockerSignInView()).toMatchObject({ state: "failed", error: expect.stringMatching(/within 15 minutes/) });
+    expect(idle.kill).toHaveBeenCalled();
+    expect(onSignedIn).not.toHaveBeenCalled();
+  });
+});

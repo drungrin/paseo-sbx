@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
-import type { HostPaths } from "./paths";
+import { ensureSbxStateLink, type HostPaths } from "./paths";
 
 /** Port B listens on inside the VM; published on a host loopback port. */
 export const GUEST_PORT = 6767;
@@ -92,7 +92,14 @@ export async function waitHealthy(port: number, timeoutMs = 60_000, fetchFn: Fet
 export type Spawner = (args: string[]) => ChildProcess;
 
 export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
-  return (args) => spawn(command, args, { env: hostSbxEnv(paths), stdio: ["ignore", "ignore", "pipe"] });
+  return (args) => {
+    try {
+      ensureSbxStateLink(paths);
+    } catch {
+      // sbx then fails to reach sandboxd, and the supervisor logs it and tries again.
+    }
+    return spawn(command, args, { env: hostSbxEnv(paths), stdio: ["ignore", "ignore", "pipe"] });
+  };
 }
 
 /**
