@@ -24,8 +24,6 @@ export function formatSize(bytes: number): string {
   return `${Math.round(bytes / 1024 ** 2)} MiB`;
 }
 
-export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
-
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
