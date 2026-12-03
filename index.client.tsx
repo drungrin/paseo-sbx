@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } f
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { DOCKER_ICON } from "./client/docker-icon";
 import { sandboxTerminalRpc } from "./shared/rpc";
+import { NewSandboxScreen } from "./client/new-sandbox-screen";
 import { SandboxesScreen } from "./client/sandboxes-screen";
 import { SettingsScreen } from "./client/settings-screen";
 import { WorkspacePanel } from "./client/workspace-panel";
@@ -16,12 +17,26 @@ function SandboxesItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   );
 }
 
+/** Beside New workspace: a workspace in its own VM, served by a Paseo inside it. */
+function NewSandboxItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return (
+    <SidebarRow
+      icon="Container"
+      label="New sandbox workspace"
+      active={currentScreen?.screenId === "new-sandbox"}
+      onPress={() => openScreen({ screenId: "new-sandbox" })}
+    />
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   function Screen(props: PluginScreenProps) {
     return <SandboxesScreen {...props} openSettings={() => client.openSettings("defaults")} />;
   }
   client.addScreen({ id: "sandboxes", title: "Docker Sandboxes", Component: Screen });
   client.addSidebarHeaderItem({ id: "sandboxes", title: "Docker Sandboxes", Component: SandboxesItem });
+  client.addScreen({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxScreen });
+  client.addSidebarHeaderItem({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxItem });
   client.addWorkspacePanel({
     id: "sandbox",
     title: "Sandbox dashboard",

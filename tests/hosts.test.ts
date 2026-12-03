@@ -12,10 +12,10 @@ import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/
 import { mountProblems } from "../server/hosts/mounts";
 import { ensurePaseoLink, findPaseoInstall } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
-import { cloneStaging, inspectSource, isNetworkUrl, remoteUrlForVm } from "../server/hosts/staging";
+import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
 let paths: HostPaths;
@@ -56,6 +56,8 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
     state: "active",
+    step: null,
+    workspaceId: null,
     error: null,
     createdAt: 1,
     ...overrides,
@@ -71,6 +73,19 @@ describe("sbx environment", () => {
     expect(env.PASEO_PASSWORD).toBeUndefined();
     expect(env.GH_TOKEN).toBeUndefined();
     expect(env.PATH).toBe("/bin");
+  });
+
+  it("calls back on Cancel only once sbx has exited", async () => {
+    const script = join(root, "slow-sbx");
+    const marker = join(root, "exited");
+    // Takes a while to handle TERM, and leaves a mark as it exits.
+    writeFileSync(script, `#!/bin/sh\ntrap 'sleep 0.3; touch "$1"; exit 1' TERM\nwhile :; do sleep 0.05; done\n`, { mode: 0o755 });
+    const controller = new AbortController();
+    const running = sbxRunner(paths, script)([marker], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    const result = await running;
+    expect(existsSync(marker)).toBe(true);
+    expect(result.stderr).toMatch(/^cancelled;/);
   });
 
   it("says when sbx was cut by the timeout", async () => {
@@ -251,6 +266,26 @@ describe("staging clone", () => {
     );
   });
 
+  it("stops cloning when cancelled", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const dest = join(root, "staging", "s");
+    const controller = new AbortController();
+    controller.abort();
+    await expect(cloneStaging(await inspectSource(repo), "main", dest, controller.signal)).rejects.toThrow(/cannot clone/);
+    expect(existsSync(dest)).toBe(false);
+  });
+
+  it("refuses branch names git would expand", async () => {
+    await expect(checkBranchName("@{-1}")).rejects.toThrow(/not a valid branch name/);
+    await expect(checkBranchName("feat/ok")).resolves.toBeUndefined();
+  });
+
+  it("lists local branches", async () => {
+    const repo = makeRepo(join(root, "app"));
+    gitRun(repo, "branch", "feature");
+    expect((await listBranches(repo)).sort()).toEqual(["feature", "main"]);
+  });
+
   it("starts a worktree's clone on its branch", async () => {
     const repo = makeRepo(join(root, "app"));
     const worktree = join(root, "wt");
@@ -321,6 +356,8 @@ describe("B", () => {
     expect(args[5]).toBe("paseo-host-app-0123abcd");
     expect(args.at(-1)).toContain('export PATH="/l/paseo-runtime/bin:');
     expect(args.at(-1)).toContain("PASEO_RELAY_ENABLED=false");
+    // A B left running in the VM is replaced, not raced: it would hold ~/.paseo.
+    expect(args.at(-1)).toMatch(/paseo daemon stop .*exec paseo daemon run$/s);
     expect(args.join(" ")).not.toContain("leak-me");
   });
 
@@ -432,8 +469,9 @@ describe("provisioning", () => {
   let repo: string;
   let calls: string[][];
   let inspectMounts: object[];
-  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean };
+  let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
+  let createHangs: boolean;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
 
@@ -444,8 +482,15 @@ describe("provisioning", () => {
     calls = [];
     inspectMounts = [];
     rmResult = ok();
-    const run: SbxRunner = async (args) => {
+    createHangs = false;
+    const run: SbxRunner = async (args, options) => {
       calls.push(args);
+      if (args[0] === "create" && createHangs) {
+        // Like a real sbx create: it ends only when the signal kills it.
+        return new Promise((resolve) =>
+          options?.signal?.addEventListener("abort", () => resolve({ code: 127, stdout: "", stderr: "killed" })),
+        );
+      }
       if (args[0] === "policy" && args[1] === "ls") {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
@@ -476,6 +521,18 @@ describe("provisioning", () => {
       async update() {
         return {};
       },
+      workspaceCreates: [] as unknown[],
+      async client() {
+        return {
+          workspaces: {
+            async create(input: unknown) {
+              fakeHosts.workspaceCreates.push(input);
+              return { id: "ws_1" };
+            },
+          },
+          async dispose() {},
+        };
+      },
     };
     hostsApi = fakeHosts as unknown as typeof hostsApi;
     daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false };
@@ -503,7 +560,7 @@ describe("provisioning", () => {
     expect(create).toEqual(
       expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
     );
-    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name), `${paths.paseoLink}:ro`]);
+    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoLink}:ro`]);
     expect(calls.flat()).not.toContain("sk-real");
     expect(hostsApi.added).toEqual([
       {
@@ -519,7 +576,12 @@ describe("provisioning", () => {
       serverId: "srv_b",
       registrationId: "hst_1",
       gatewayPlaceholder: "sbx-cs-PH1",
+      workspaceId: "ws_1",
+      step: null,
     });
+    expect(hostsApi.workspaceCreates).toEqual([
+      { source: { kind: "directory", path: join(paths.stagingDir, name, "app") }, title: "app/main" },
+    ]);
     expect(readRecord(paths, name)?.state).toBe("active");
     expect(daemons.start).toHaveBeenCalledOnce();
   });
@@ -582,11 +644,101 @@ describe("provisioning", () => {
     expect(listRecords(paths)).toEqual([]);
   });
 
-  it("leaves a creation still running alone", async () => {
-    writeRecord(paths, record({ state: "provisioning" }));
-    await expect(removeHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/still being created/);
+  it("leaves a running creation to Cancel, which undoes it", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    const name = nameOf();
+    expect(readRecord(paths, name)).toMatchObject({ state: "provisioning", step: "Starting Paseo in the VM" });
+    await expect(removeHost(deps, hostsApi, name)).rejects.toThrow(/still being created/);
+    expect(cancelCreation(name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(daemons.stop).toHaveBeenCalledWith(name);
+    expect(readRecord(paths, name)).toBeNull();
+    expect(cancelCreation(name)).toBe(false);
+  });
+
+  it("kills sbx create on Cancel", async () => {
+    createHangs = true;
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(calls.some((args) => args[0] === "create")).toBe(true));
+    const name = nameOf();
+    expect(readRecord(paths, name)?.step).toBe("Creating the VM");
+    cancelCreation(name);
+    await expect(creation).rejects.toThrow("Cancelled: everything created for it was removed");
+    expect(calls).toContainEqual(["rm", "-f", name]);
+    expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+    expect(readRecord(paths, name)).toBeNull();
+  });
+
+  it("removes the staging folder only once git, killed by Cancel, has let go of it", async () => {
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    // A clone that runs until killed and, like git checking out, writes into the folder once more
+    // after the signal. Everything else goes to the real git.
+    writeFileSync(
+      join(bin, "git"),
+      `#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = clone ]; then
+    dest="\${@: -1}"
+    mkdir -p "$dest"
+    trap 'sleep 0.3; mkdir -p "$dest/late"; exit 1' TERM
+    while :; do sleep 0.05; done
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const creation = createHost(deps, hostsApi, { source: repo });
+      let name = "";
+      await vi.waitFor(() => {
+        name = listRecords(paths)[0]?.name ?? "";
+        expect(name).not.toBe("");
+        expect(existsSync(join(paths.stagingDir, name, "app"))).toBe(true);
+      });
+      expect(readRecord(paths, name)?.step).toBe("Cloning the repository");
+      cancelCreation(name);
+      await expect(creation).rejects.toThrow(/Cancelled/);
+      // Longer than the fake git's last write: removing the folder before git exits shows up here.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+      expect(readRecord(paths, name)).toBeNull();
+      expect(calls.filter((args) => args[0] !== "policy")).toEqual([]);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it("refuses a new branch named like its base before creating anything", async () => {
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "main" })).rejects.toThrow(/is the base branch/);
     expect(calls).toEqual([]);
-    expect(daemons.stop).not.toHaveBeenCalled();
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("removes a provisioning record no creation owns", async () => {
+    writeRecord(paths, record({ state: "provisioning" }));
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["rm", "-f", "paseo-host-app-0123abcd"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("cuts a new branch in the clone only, and names the host after it", async () => {
+    inspectMounts = [{ host_path: paths.paseoLink, container_target: paths.paseoLink, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo, newBranch: "feat/try" });
+    expect(created.record.branch).toBe("feat/try");
+    expect(gitRun(created.record.staging, "branch", "--show-current")).toBe("feat/try");
+    expect(gitRun(repo, "branch", "--list", "feat/try")).toBe("");
+    expect(hostsApi.added).toMatchObject([{ label: "sbx · app/feat/try" }]);
+    await expect(createHost(deps, hostsApi, { source: repo, newBranch: "bad..name" })).rejects.toThrow(/not a valid branch name/);
   });
 
   it("takes only sbx's own 'not found' for a VM already gone", async () => {
@@ -609,7 +761,7 @@ describe("provisioning", () => {
   });
 
   it("keeps a host failed, not active, when its staging clone cannot be deleted", async () => {
-    const staging = join(root, "locked");
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd", "app");
     mkdirSync(join(staging, "sub"), { recursive: true });
     writeFileSync(join(staging, "sub", "f"), "");
     writeRecord(paths, record({ staging }));
@@ -672,7 +824,7 @@ describe("provisioning", () => {
   it("registers its RPCs", () => {
     const handled: string[] = [];
     registerHostHandlers({ handle: (contract: { name: string }) => handled.push(contract.name) } as never, deps);
-    expect(handled).toEqual(["hosts.create", "hosts.list", "hosts.start", "hosts.remove"]);
+    expect(handled).toEqual(["hosts.create", "hosts.cancel", "hosts.branches", "hosts.list", "hosts.start", "hosts.remove"]);
   });
 });
 

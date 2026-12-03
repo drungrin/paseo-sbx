@@ -1,20 +1,26 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { killOnAbort } from "./sbx";
 
 /**
  * Runs git; null on any failure. fsmonitor is off, so the repository's config cannot start a
  * hook through it; `status` still runs the clean filters the repository's config defines, as the
  * user's own git does there.
  */
-export function git(args: string[], timeoutMs = 120_000): Promise<string | null> {
+export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
       { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout) => resolve(error ? null : stdout.trim()),
+      (error, stdout) => {
+        release();
+        resolve(error ? null : stdout.trim());
+      },
     );
+    // Calls back once git has exited, so a cancelled clone has let go of its folder.
+    const release = killOnAbort(child, signal);
   });
 }
 
@@ -38,6 +44,27 @@ export async function inspectSource(source: string): Promise<SourceInfo> {
   const branch = (await git(["-C", root, "symbolic-ref", "--short", "-q", "HEAD"])) || null;
   const status = (await git(["-C", root, "status", "--porcelain=v1", "--untracked-files=no"])) ?? "";
   return { root, branch, uncommitted: status === "" ? 0 : status.split("\n").length };
+}
+
+/** Local branches of a repository, most recently committed first. */
+export async function listBranches(root: string): Promise<string[]> {
+  const out = await git(["-C", root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads/"]);
+  return out ? out.split("\n").filter(Boolean) : [];
+}
+
+/** Throws unless `name` is a valid new branch name. */
+export async function checkBranchName(name: string): Promise<void> {
+  // `--branch` expands `@{-N}` from some reflog: only a name that comes back unchanged is one.
+  if (name.startsWith("-") || (await git(["check-ref-format", "--branch", name])) !== name) {
+    throw new Error(`${name} is not a valid branch name`);
+  }
+}
+
+/** Cuts `name` from the staging clone's current branch and checks it out. */
+export async function startBranch(dest: string, name: string): Promise<void> {
+  if ((await git(["-C", dest, "checkout", "-q", "-b", name])) === null) {
+    throw new Error(`cannot create branch ${name} in the sandbox's clone`);
+  }
 }
 
 /** A remote URL git reaches over the network, as opposed to a local path. */
@@ -75,12 +102,13 @@ export function remoteUrlForVm(url: string): string {
  * without credentials in their URLs, so sbx gives them to the clone in the VM; local-path remotes
  * are not.
  */
-export async function cloneStaging(source: SourceInfo, branch: string, dest: string): Promise<void> {
+export async function cloneStaging(source: SourceInfo, branch: string, dest: string, signal?: AbortSignal): Promise<void> {
   if (existsSync(dest)) throw new Error(`${dest} already exists`);
   const cloned = await git(
     // `--origin` so a clone.defaultRemoteName of the user's cannot hide the source path from the removal below.
     ["clone", "--quiet", "--no-local", "--no-hardlinks", "--template=", "--origin", "origin", "--branch", branch, "--", source.root, dest],
     600_000,
+    signal,
   );
   if (cloned === null) throw new Error(`cannot clone ${source.root} on branch ${branch}`);
   const remotes = (await git(["-C", source.root, "config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"])) ?? "";

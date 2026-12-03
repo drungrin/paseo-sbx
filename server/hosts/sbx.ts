@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import type { HostPaths } from "./paths";
 
 export interface SbxResult {
@@ -11,6 +11,8 @@ export interface RunOptions {
   timeoutMs?: number;
   /** Goes to stdin: values that must not appear on a command line. */
   input?: string;
+  /** Kills sbx when aborted (a cancelled creation). */
+  signal?: AbortSignal;
 }
 
 /** Runs sbx against the sandbox-host instance. Never throws for a non-zero exit. */
@@ -36,6 +38,20 @@ export function hostSbxEnv(paths: HostPaths, base: NodeJS.ProcessEnv = process.e
   };
 }
 
+/**
+ * Kills `child` when `signal` aborts; returns the cleanup. Not execFile's own `signal` option: on
+ * abort that calls back at once, while the process may still be writing (git into the folder the
+ * undo is about to delete, sbx into the VM it is about to remove). A plain kill calls back when
+ * the process has exited.
+ */
+export function killOnAbort(child: ChildProcess, signal?: AbortSignal): () => void {
+  if (!signal) return () => undefined;
+  const kill = () => child.kill();
+  if (signal.aborted) kill();
+  else signal.addEventListener("abort", kill, { once: true });
+  return () => signal.removeEventListener("abort", kill);
+}
+
 export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
   return (args, options = {}) =>
     new Promise((resolve) => {
@@ -45,13 +61,20 @@ export function sbxRunner(paths: HostPaths, command = "sbx"): SbxRunner {
         args,
         { env: hostSbxEnv(paths), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
         (error, stdout, stderr) => {
+          release();
           const code = error === null ? 0 : typeof error.code === "number" ? error.code : error.code ? 127 : 1;
           // Killed by the timeout: say so, or a partial "Pulling image..." reads like sbx's own error.
-          const timedOut = error !== null && error.killed && error.code == null;
+          const killed = error !== null && error.killed && error.code == null;
           const message = stderr || (error?.message ?? "");
-          resolve({ code, stdout: stdout ?? "", stderr: timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s; ${message}` : message });
+          const why = options.signal?.aborted
+            ? "cancelled"
+            : killed
+              ? `timed out after ${Math.round(timeoutMs / 1000)} s`
+              : null;
+          resolve({ code, stdout: stdout ?? "", stderr: why && error !== null ? `${why}; ${message}` : message });
         },
       );
+      const release = killOnAbort(child, options.signal);
       if (options.input !== undefined) {
         // sbx may exit (or never start) before reading stdin; its exit code comes in the callback.
         child.stdin?.on("error", () => undefined);
