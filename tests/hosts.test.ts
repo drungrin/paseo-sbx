@@ -721,6 +721,53 @@ describe("MCP", () => {
     expect(calls.some((args) => args[0] === "secret")).toBe(false);
   });
 
+  it("takes only sbx's own answer for a server the sandbox lacks as an unload done", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/docker socket not found/);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/docker socket/);
+  });
+
+  it("applies one change at a time to a sandbox, each from the record the last one left", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["deepwiki"] }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    run = async (args) => {
+      calls.push(args);
+      if (args[1] === "load" && args[2] === "exa") await held;
+      return ok();
+    };
+    const first = applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa"]);
+    const second = applyHostMcp(run, paths, "paseo-host-a-000000aa", []);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await Promise.all([first, second]);
+    expect(calls.map((args) => `${args[1]} ${args[2]}`)).toEqual(["unload deepwiki", "load exa", "unload exa"]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+  });
+
+  it("still lists every server when sbx cannot describe one", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "a", status: "ready" }, { name: "b", status: "ready" }]));
+    results["mcp inspect a"] = ok(JSON.stringify({ name: "a", url: "https://a.example/mcp" }));
+    results["mcp inspect b"] = { code: 1, stdout: "", stderr: "error: b is gone" };
+    const listed = await listHostMcp(run);
+    expect(listed.servers.map((server) => [server.name, server.url])).toEqual([
+      ["a", "https://a.example/mcp"],
+      ["b", null],
+    ]);
+    expect(listed.unrecognized).toMatch(/b is gone/);
+  });
+
+  it("says a server stayed registered without its key when the undo fails too", async () => {
+    results["mcp ls"] = ok("[]");
+    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked" };
+    results["mcp rm exa"] = { code: 1, stdout: "", stderr: "sandboxd is not running" };
+    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: "k" } })).rejects.toThrow(
+      /exa stays registered without its key/,
+    );
+  });
+
   it("gives the sign-in commands the instance's environment", () => {
     expect(instanceEnv(paths)).toBe(
       `XDG_STATE_HOME=${paths.sbxState} XDG_CONFIG_HOME=${paths.sbxConfig} XDG_CACHE_HOME=${paths.sbxCache}`,
@@ -1083,6 +1130,7 @@ describe("provisioning", () => {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
       if (args[0] === "settings") return ok("false");
+      if (args[0] === "mcp" && args[1] === "ls") return ok(JSON.stringify(["deepwiki", "exa"].map((name) => ({ name, status: "ready" }))));
       if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
@@ -1763,7 +1811,23 @@ exec "${realGit}" "$@"
     const create = calls.find((args) => args[0] === "create")!;
     expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki,exa");
     expect(readRecord(paths, name)?.mcp).toEqual(["deepwiki", "exa"]);
-    expect(calls.some((args) => args[0] === "mcp")).toBe(false);
+    expect(calls.some((args) => args[0] === "mcp" && args[1] !== "ls")).toBe(false);
+  });
+
+  it("leaves a server sbx no longer knows out of the fixed set, and shows why after creation", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async () => ["deepwiki", "gone"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[1] === "load" && args[2] === "gone"
+        ? (calls.push(args), { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' })
+        : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki");
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
+    expect(mcpApplyError(name)).toMatch(/gone/);
   });
 
   it("catches up with MCP servers changed while the host was being created", async () => {

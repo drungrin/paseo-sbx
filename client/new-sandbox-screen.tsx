@@ -50,7 +50,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [newBranch, setNewBranch] = useState("");
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
-  // The sandbox host whose Network or MCP section is open.
+  // The sandbox host whose section (Network, MCP or Secrets) is open, and which one.
   const [panel, setPanel] = useState<{ name: string; kind: "network" | "mcp" | "secrets" } | null>(null);
   const togglePanel = (name: string, kind: "network" | "mcp" | "secrets") =>
     setPanel(panel?.name === name && panel.kind === kind ? null : { name, kind });

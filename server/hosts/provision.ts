@@ -6,7 +6,7 @@ import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
-import { applyHostMcp, staticMcp } from "./mcp";
+import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
@@ -190,8 +190,11 @@ export async function createHost(
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
     const port = await deps.freePort();
-    // The sandbox's fixed MCP set: its repository's servers as they are now.
-    const servers = await deps.mcpServers(source.root);
+    // The sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
+    // create` refuses an unknown name); one it does not is tried after creation, which shows why.
+    const wantedServers = await deps.mcpServers(source.root);
+    const known = wantedServers.length > 0 ? new Set(await registeredHostMcp(deps.run)) : new Set<string>();
+    const servers = [...new Set(wantedServers)].filter((server) => known.has(server));
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -203,7 +206,7 @@ export async function createHost(
       gatewayPlaceholder: null,
       gatewayBaseUrl: null,
       gatewayRule: null,
-      mcp: [...new Set(servers)],
+      mcp: servers,
       state: "provisioning",
       step: "Cloning the repository",
       workspaceId: null,

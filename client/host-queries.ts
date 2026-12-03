@@ -183,7 +183,8 @@ export function useHostMcp(name: string | null) {
     queryKey: ["host-mcp", name],
     queryFn: () => get({ name: name! }),
     enabled: name !== null,
-    refetchInterval: 5000,
+    // Each refresh runs sbx once per registered server; changes made here refresh it at once.
+    refetchInterval: 15_000,
   });
 }
 
@@ -214,8 +215,11 @@ export function useRepositoryMcp(source: string | null) {
   const client = useQueryClient();
   const servers = settings.status === "ready" && source ? (settings.values.hostMcp[source] ?? []) : [];
   const save = useMutation({
-    mutationFn: async (next: string[]) => {
+    // Given what is on now when it runs, not when it was asked: a change made meanwhile (another
+    // server turned off while one is being registered) stays.
+    mutationFn: async (change: (current: string[]) => string[]) => {
       if (settings.status !== "ready" || !source) throw new Error("settings are not loaded");
+      const next = change(settings.values.hostMcp[source] ?? []);
       const hostMcp = { ...settings.values.hostMcp, [source]: [...new Set(next)].sort() };
       if (hostMcp[source].length === 0) delete hostMcp[source];
       await saveSettings(settings, { ...settings.values, hostMcp });

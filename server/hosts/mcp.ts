@@ -76,7 +76,8 @@ export async function listHostMcp(run: SbxRunner): Promise<{ servers: HostMcpSer
       try {
         return view(entry, await inspect(run, entry.name));
       } catch (error) {
-        if (!(error instanceof McpFormatError)) throw error;
+        // One server sbx cannot describe (or removed meanwhile) must not hide the others.
+        if (!(error instanceof McpFormatError || error instanceof HostSbxError)) throw error;
         unrecognized ??= error.message;
         return view(entry, null);
       }
@@ -122,8 +123,10 @@ export async function addHostMcp(run: SbxRunner, input: NewHostMcp): Promise<Hos
   if (input.apiKey) {
     const stored = await run(["secret", "set", "-f", `mcp:${input.name}:api-key`], { input: input.apiKey.value.trim(), timeoutMs: 60_000 });
     if (stored.code !== 0) {
-      await run(["mcp", "rm", input.name, "--force"]);
-      throw new HostSbxError(`sbx secret set mcp:${input.name}:api-key`, stored);
+      const undone = await run(["mcp", "rm", input.name, "--force"]);
+      const error = new HostSbxError(`sbx secret set mcp:${input.name}:api-key`, stored);
+      if (undone.code === 0) throw error;
+      throw new Error(`${error.message}; ${input.name} stays registered without its key: remove it from this screen and register it again`);
     }
   }
   const entry = (await registered(run)).find((candidate) => candidate.name === input.name);
@@ -131,12 +134,20 @@ export async function addHostMcp(run: SbxRunner, input: NewHostMcp): Promise<Hos
   return view(entry, await inspect(run, input.name));
 }
 
+/** The names registered in the sandbox-host instance. */
+export async function registeredHostMcp(run: SbxRunner): Promise<string[]> {
+  return (await registered(run)).map((entry) => entry.name);
+}
+
 /** `--static-mcp` for a new sandbox: its repository's servers, or none. */
 export function staticMcp(wanted: readonly string[]): string {
   return wanted.length > 0 ? [...new Set(wanted)].join(",") : "none";
 }
 
-const NOT_LOADED = /is not loaded|is not registered|not found/i;
+/** sbx's answer for a server the sandbox does not have (any other failure is a failure). */
+function notLoaded(name: string, output: string): boolean {
+  return output.includes(`"${name}" is not loaded`) || output.includes(`"${name}" is not registered`);
+}
 
 const applyErrors = new Map<string, string>();
 
@@ -145,12 +156,31 @@ export function mcpApplyError(sandbox: string): string | null {
   return applyErrors.get(sandbox) ?? null;
 }
 
+/** The last application per sandbox: one runs at a time on a sandbox, each reading the record anew. */
+const applying = new Map<string, Promise<unknown>>();
+
 /**
  * Brings one sandbox's gateway to `wanted`: loads what it lacks, unloads what the plugin loaded and
  * the repository dropped. The record keeps what was done, step by step, so a failure halfway leaves
- * it true; the failure is kept for the host's screen and the next round retries it.
+ * it true; the failure is kept for the host's screen and the next round retries it. Calls for the
+ * same sandbox (a settings round, a creation catching up, a server's removal) run one after another.
  */
-export async function applyHostMcp(
+export function applyHostMcp(
+  run: SbxRunner,
+  paths: HostPaths,
+  sandbox: string,
+  wanted: readonly string[],
+): Promise<{ loaded: string[]; unloaded: string[] }> {
+  const previous = applying.get(sandbox) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(() => applyNow(run, paths, sandbox, wanted));
+  applying.set(sandbox, next);
+  void next.finally(() => {
+    if (applying.get(sandbox) === next) applying.delete(sandbox);
+  }).catch(() => undefined);
+  return next;
+}
+
+async function applyNow(
   run: SbxRunner,
   paths: HostPaths,
   sandbox: string,
@@ -165,7 +195,7 @@ export async function applyHostMcp(
     // Unloads first: a load sbx refuses must not keep a dropped server in the sandbox.
     for (const name of current.filter((entry) => !wanted.includes(entry))) {
       const result = await run(["mcp", "unload", name, "--sandbox", sandbox]);
-      if (result.code !== 0 && !NOT_LOADED.test(`${result.stderr}\n${result.stdout}`)) throw new HostSbxError(`sbx mcp unload ${name}`, result);
+      if (result.code !== 0 && !notLoaded(name, `${result.stderr}\n${result.stdout}`)) throw new HostSbxError(`sbx mcp unload ${name}`, result);
       current = current.filter((entry) => entry !== name);
       updateRecord(paths, sandbox, { mcp: current });
       unloaded.push(name);

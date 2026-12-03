@@ -23,7 +23,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
   const turn = (name: string, wanted: boolean) => {
     // A refused Remove's reason is about the choice being changed now.
     remove.reset();
-    repository.save.mutate(wanted ? [...on, name] : on.filter((entry) => entry !== name));
+    repository.save.mutate((current) => (wanted ? [...current, name] : current.filter((entry) => entry !== name)));
   };
 
   function state(name: string): string {
