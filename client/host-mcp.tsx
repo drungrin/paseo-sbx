@@ -49,7 +49,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
       ) : null}
       {mcp.data?.unrecognized ? <Note tone="danger" theme={theme}>{mcp.data.unrecognized}</Note> : null}
 
-      {mcp.data && mcp.data.servers.length === 0 ? <Note theme={theme}>No server is registered for sandbox hosts yet.</Note> : null}
+      {mcp.data?.listed && mcp.data.servers.length === 0 ? <Note theme={theme}>No server is registered for sandbox hosts yet.</Note> : null}
       {(mcp.data?.servers ?? []).map((server, index) => (
         <View key={server.name} style={{ gap: 6 }}>
           <ListRow
@@ -92,7 +92,7 @@ export function HostMcpSection({ record, theme, onClose }: { record: HostRecord;
         </View>
       ))}
       {on
-        .filter((name) => mcp.data && !registered.has(name))
+        .filter((name) => mcp.data?.listed && !registered.has(name))
         .map((name) => (
           <ListRow
             key={`missing:${name}`}

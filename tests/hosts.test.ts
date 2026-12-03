@@ -632,7 +632,9 @@ describe("MCP", () => {
       ["ctx7", "oauth", "sbx mcp auth ctx7"],
     ]);
     results["mcp ls"] = ok(JSON.stringify({ servers: [] }));
-    expect((await listHostMcp(run)).unrecognized).toMatch(/unexpected shape/);
+    const unreadable = await listHostMcp(run);
+    expect(unreadable.unrecognized).toMatch(/unexpected shape/);
+    expect(unreadable.listed).toBe(false);
   });
 
   it("registers a server without signing in, its API key through stdin only", async () => {
@@ -713,12 +715,33 @@ describe("MCP", () => {
     writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
     await expect(removeHostMcp({ paths, run }, "exa", { "/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
     expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
     await removeHostMcp({ paths, run }, "exa", { "/src/a": [] });
     expect(calls.slice(-3)).toEqual([
       ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
-      ["mcp", "rm", "exa", "--force"],
       ["secret", "ls", "--json"],
+      ["mcp", "rm", "exa", "--force"],
     ]);
+  });
+
+  it("keeps a server registered when its secrets cannot be listed or removed, so Remove again finishes", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = { code: 1, stdout: "", stderr: "error: store locked" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [{ scope: "global", name: "mcp:exa:api-key" }] }));
+    results["secret rm mcp:exa:api-key"] = { code: 1, stdout: "", stderr: "error: store locked" };
+    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    expect(calls.some((args) => args[0] === "mcp" && args[1] === "rm")).toBe(false);
+  });
+
+  it("removes a server whose leftover unload went through even when another server of the repository is refused", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
+    results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
+    results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    await removeHostMcp({ paths, run }, "exa", { "/src/a": ["gone"] });
+    expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
+    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
   });
 
   it("removes a server's API key and the other secrets sbx keeps for it, and no one else's", async () => {
@@ -733,9 +756,9 @@ describe("MCP", () => {
     }));
     await removeHostMcp({ paths, run }, "exa", {});
     expect(calls.filter((args) => args[1] === "rm")).toEqual([
-      ["mcp", "rm", "exa", "--force"],
       ["secret", "rm", "mcp:exa:api-key", "-f"],
       ["secret", "rm", "mcp:exa:api-key:endpoint", "-f"],
+      ["mcp", "rm", "exa", "--force"],
     ]);
   });
 
@@ -767,6 +790,14 @@ describe("MCP", () => {
     results["mcp ls"] = ok("[]");
     await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "x-api-key", value: "a\nX-Other: y" } })).rejects.toThrow(/one line/);
     expect(calls.some((args) => args[1] === "add" || args[0] === "secret")).toBe(false);
+  });
+
+  it("loads what the repository turned on even when an unload is refused", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
+    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["deepwiki"])).rejects.toThrow(/not registered/);
+    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", "paseo-host-a-000000aa"]);
+    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "deepwiki"]);
   });
 
   it("takes only sbx's own answer for a server the sandbox lacks as an unload done", async () => {

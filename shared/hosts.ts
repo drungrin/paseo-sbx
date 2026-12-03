@@ -219,6 +219,8 @@ export const hostMcpRpc = defineRpc({
   output: z.object({
     source: z.string(),
     servers: z.array(mcpServerSchema),
+    /** False when sbx's list itself could not be read: `servers` then says nothing about what is registered. */
+    listed: z.boolean(),
     /** What sbx printed that the plugin could not read (its output format changed), if anything. */
     unrecognized: z.string().nullable(),
     loaded: z.array(z.string()),

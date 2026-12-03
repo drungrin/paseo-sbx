@@ -41,6 +41,8 @@ const inspectSchema = z.object({
   headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
 });
 
+const secretListSchema = z.object({ secrets: z.array(z.object({ scope: z.string().optional(), name: z.string() })) });
+
 async function registered(run: SbxRunner): Promise<z.infer<typeof listSchema>> {
   return parseJson(listSchema, await sbxOk(run, ["mcp", "ls", "--json"], "sbx mcp ls"), "sbx mcp ls --json");
 }
@@ -61,13 +63,16 @@ function view(entry: z.infer<typeof listSchema>[number], details: z.infer<typeof
   };
 }
 
-/** The servers registered in the sandbox-host instance; `unrecognized` says what sbx printed that does not fit. */
-export async function listHostMcp(run: SbxRunner): Promise<{ servers: HostMcpServer[]; unrecognized: string | null }> {
+/**
+ * The servers registered in the sandbox-host instance; `unrecognized` says what sbx printed that does
+ * not fit, and `listed` is false when that was the list itself (then `servers` says nothing).
+ */
+export async function listHostMcp(run: SbxRunner): Promise<{ servers: HostMcpServer[]; listed: boolean; unrecognized: string | null }> {
   let entries: z.infer<typeof listSchema>;
   try {
     entries = await registered(run);
   } catch (error) {
-    if (error instanceof McpFormatError) return { servers: [], unrecognized: error.message };
+    if (error instanceof McpFormatError) return { servers: [], listed: false, unrecognized: error.message };
     throw error;
   }
   let unrecognized: string | null = null;
@@ -83,7 +88,7 @@ export async function listHostMcp(run: SbxRunner): Promise<{ servers: HostMcpSer
       }
     }),
   );
-  return { servers, unrecognized };
+  return { servers, listed: true, unrecognized };
 }
 
 export interface NewHostMcp {
@@ -195,16 +200,19 @@ async function applyNow(
   const loaded: string[] = [];
   const unloaded: string[] = [];
   try {
-    // Unloads first: a load sbx refuses must not keep a dropped server in the sandbox.
+    // One server sbx refuses (to unload or to load) does not keep the others out; the first refusal
+    // is reported. Unloads first: a load sbx refuses must not keep a dropped server in the sandbox.
+    let refused: unknown = null;
     for (const name of current.filter((entry) => !wanted.includes(entry))) {
       const result = await run(["mcp", "unload", name, "--sandbox", sandbox]);
-      if (result.code !== 0 && !notLoaded(name, `${result.stderr}\n${result.stdout}`)) throw new HostSbxError(`sbx mcp unload ${name}`, result);
+      if (result.code !== 0 && !notLoaded(name, `${result.stderr}\n${result.stdout}`)) {
+        refused ??= new HostSbxError(`sbx mcp unload ${name}`, result);
+        continue;
+      }
       current = current.filter((entry) => entry !== name);
       updateRecord(paths, sandbox, { mcp: current });
       unloaded.push(name);
     }
-    // One server sbx refuses does not keep the others out; the first refusal is reported.
-    let refused: unknown = null;
     for (const name of [...new Set(wanted)].filter((entry) => !current.includes(entry))) {
       try {
         if (!MCP_NAME_PATTERN.test(name)) throw new Error(`not an MCP server name: ${JSON.stringify(name)}`);
@@ -255,8 +263,9 @@ export async function reconcileMcp(
 
 /**
  * Removes a server from the sandbox-host instance, with the secrets sbx keeps for it (`mcp:<name>:…`,
- * its API key among them) in the instance's own store. Refused while a repository still loads it
- * (turn it off there first, which unloads it from its sandboxes).
+ * its API key among them) in the instance's own store. Refused while a repository still turns it on
+ * (turn it off there first, which unloads it from its sandboxes). The secrets go before the server:
+ * a step that fails leaves it registered, and Remove again finishes the job.
  */
 export async function removeHostMcp(
   deps: { paths: HostPaths; run: SbxRunner },
@@ -270,18 +279,22 @@ export async function removeHostMcp(
   // removed from sbx while loaded, it would stay in that sandbox's gateway.
   for (const record of listRecords(deps.paths)) {
     if (WITH_SANDBOX.has(record.state) && record.mcp.includes(name)) {
-      await applyHostMcp(deps.run, deps.paths, record.name, choices[record.source] ?? []);
+      try {
+        await applyHostMcp(deps.run, deps.paths, record.name, choices[record.source] ?? []);
+      } catch (error) {
+        // Only a failure that left it loaded keeps it registered; another server's is the host's own.
+        if (readRecord(deps.paths, record.name)?.mcp.includes(name)) throw error;
+      }
     }
   }
-  await sbxOk(deps.run, ["mcp", "rm", name, "--force"], `sbx mcp rm ${name}`);
-  const listed = JSON.parse((await sbxOk(deps.run, ["secret", "ls", "--json"], "sbx secret ls")) || "{}") as {
-    secrets?: Array<{ scope?: string; name?: string }>;
-  };
-  const own = (listed.secrets ?? []).filter((secret) => (secret.scope ?? "global") === "global" && secret.name?.startsWith(`mcp:${name}:`));
+  const listed = parseJson(secretListSchema, await sbxOk(deps.run, ["secret", "ls", "--json"], "sbx secret ls"), "sbx secret ls --json");
+  const own = listed.secrets.filter((secret) => (secret.scope ?? "global") === "global" && secret.name.startsWith(`mcp:${name}:`));
   for (const secret of own) {
-    await sbxOk(deps.run, ["secret", "rm", secret.name!, "-f"], `sbx secret rm ${secret.name}`);
+    await sbxOk(deps.run, ["secret", "rm", secret.name, "-f"], `sbx secret rm ${secret.name}`);
   }
+  await sbxOk(deps.run, ["mcp", "rm", name, "--force"], `sbx mcp rm ${name}`);
 }
+
 
 function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./:=@-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
