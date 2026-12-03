@@ -17,7 +17,8 @@ import { reconcileRecreatingMarkers } from "./server/state";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
-import { instanceSecured } from "./server/hosts/instance";
+import { instanceReady, instanceSecured } from "./server/hosts/instance";
+import { changedKeys } from "./server/hosts/network";
 import { HostObserver } from "./server/hosts/observer";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
@@ -97,6 +98,9 @@ export default function contribute(server: PluginServerContext) {
     hostNetwork = next;
     const changed = before === null ? undefined : changedKeys(before, next);
     if (changed && changed.size === 0) return;
+    // The round at start waits for the instance's settings (they may restart sandboxd); if they
+    // could not be applied, it runs anyway and each host keeps its own error.
+    if (!changed) networking = networking.then(() => instanceReady().catch(() => undefined));
     networking = networking.then(() => reconcileNetwork(hostDeps, (source) => next[source] ?? [], changed));
   }
 
@@ -139,10 +143,4 @@ export default function contribute(server: PluginServerContext) {
     hostObserver.stop();
     hostDeps.daemons.stopAll();
   };
-}
-
-/** Keys whose list differs between two records of lists. */
-function changedKeys(before: Record<string, string[]>, after: Record<string, string[]>): Set<string> {
-  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-  return new Set([...keys].filter((key) => JSON.stringify(before[key] ?? []) !== JSON.stringify(after[key] ?? [])));
 }

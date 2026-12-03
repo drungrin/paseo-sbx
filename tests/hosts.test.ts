@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
-import { blockedDestinations, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
+import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import {
   applyInstanceSettings,
@@ -466,6 +466,13 @@ describe("network", () => {
       ["pypi.org:443", 2],
       ["registry.npmjs.org:443", 1],
     ]);
+  });
+
+  it("finds the repositories whose rules changed, a removed one included", () => {
+    const before = { "/src/a": ["a.example"], "/src/b": ["b.example"], "/src/c": ["c.example"] };
+    expect(changedKeys(before, { "/src/a": ["a.example"], "/src/b": ["b.example", "x.example"] })).toEqual(new Set(["/src/b", "/src/c"]));
+    expect(changedKeys(before, before)).toEqual(new Set());
+    expect(changedKeys({}, { "/src/a": [] })).toEqual(new Set());
   });
 
   it("keeps the gateway's rule as created, and guesses it for a host recorded before", () => {
@@ -1433,6 +1440,20 @@ exec "${realGit}" "$@"
     expect(allows).toEqual(["172.17.0.1:8317", "registry.npmjs.org:443"]);
     expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "registry.npmjs.org:443"]);
     expect(readRecord(paths, name)?.gatewayRule).toBe("172.17.0.1:8317");
+  });
+
+  it("finishes a creation whose repository rule sbx refuses, and shows why on the host", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.networkRules = async () => ["refused.example"];
+    const run = deps.run;
+    deps.run = async (args, options) =>
+      args[1] === "allow" && args.at(-1) === "refused.example"
+        ? (calls.push(args), { code: 1, stdout: "", stderr: "error: invalid resource" })
+        : run(args, options);
+    await createHost(deps, hostsApi, { source: repo });
+    const name = nameOf();
+    expect(readRecord(paths, name)?.state).toBe("active");
+    expect(rulesApplyError(name)).toMatch(/invalid resource/);
   });
 
   it("catches up with rules changed while the host was being created", async () => {

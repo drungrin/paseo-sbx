@@ -26,11 +26,13 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
   const add = (rule: string, fromField: boolean) => {
     const trimmed = rule.trim();
     if (!RULE.test(trimmed) || rules.includes(trimmed)) return;
-    repository.save.mutate([...rules, trimmed], { onSuccess: fromField ? () => setNewRule("") : undefined });
+    repository.save.mutate([...rules, trimmed], { onSuccess: fromField ? () => setNewRule("") : undefined, onSettled: () => check.reset() });
   };
   const applyError = network.data?.applyError ?? null;
-  const remove = (rule: string) => repository.save.mutate(rules.filter((item) => item !== rule));
+  const remove = (rule: string) => repository.save.mutate(rules.filter((item) => item !== rule), { onSettled: () => check.reset() });
   const applied = new Set((network.data?.rules ?? []).map((rule) => rule.resource));
+  // Removed from the repository but still in the sandbox: until it is gone there, it still lets traffic out.
+  const leftover = (network.data?.rules ?? []).filter((rule) => rule.source === "repository" && !rules.includes(rule.resource));
 
   return (
     <Section
@@ -42,6 +44,12 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
         Everything is blocked except the rules below. Repository rules apply to every sandbox host created from{" "}
         {record.source}.
       </Note>
+
+      {applyError ? (
+        <Note tone="danger" theme={theme}>
+          The repository's rules could not be applied to this sandbox: {applyError}. They are tried again with the next change.
+        </Note>
+      ) : null}
 
       {(network.data?.rules ?? [])
         .filter((rule) => rule.source !== "repository")
@@ -55,6 +63,15 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
           detail={applied.has(rule) ? "Repository" : applyError ? `Repository · not applied: ${applyError}` : "Repository · applying…"}
           monospace
           aside={<Button label="Remove" small busy={pending} onPress={() => remove(rule)} theme={theme} />}
+          theme={theme}
+        />
+      ))}
+      {leftover.map((rule) => (
+        <ListRow
+          key={`leftover:${rule.resource}`}
+          title={rule.resource}
+          detail={applyError ? "Repository · removed, still allowed" : "Repository · removing…"}
+          monospace
           theme={theme}
         />
       ))}
@@ -78,7 +95,10 @@ export function HostNetworkSection({ record, theme, onClose }: { record: HostRec
         label="Test access"
         hint="A host, host:port or URL, as the sandbox would reach it."
         value={target}
-        onChangeText={setTarget}
+        onChangeText={(value) => {
+          setTarget(value);
+          check.reset();
+        }}
         onSubmit={() => RULE.test(target.trim()) && check.mutate({ name: record.name, target: target.trim() })}
         placeholder="example.com:443"
         monospace

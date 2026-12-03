@@ -70,6 +70,12 @@ export async function reconcileSandboxRules(
   return { added, removed };
 }
 
+/** The repositories whose rules differ between two `hostNetwork` values; a removed key counts as `[]`. */
+export function changedKeys(before: Record<string, string[]>, after: Record<string, string[]>): Set<string> {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return new Set([...keys].filter((key) => JSON.stringify(before[key] ?? []) !== JSON.stringify(after[key] ?? [])));
+}
+
 const applyErrors = new Map<string, string>();
 
 /**

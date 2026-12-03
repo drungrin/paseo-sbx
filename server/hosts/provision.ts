@@ -6,7 +6,7 @@ import { CANCELLING, type HostRecord } from "../../shared/hosts";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
-import { applyRepositoryRules, reconcileSandboxRules } from "./network";
+import { applyRepositoryRules } from "./network";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { HostPaths } from "./paths";
@@ -239,10 +239,14 @@ export async function createHost(
         const placeholder = await installGateway(deps.run, name, gateway);
         record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
       }
+      // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
+      // is tried again with the next change, as on any host.
       const rules = await deps.networkRules(source.root);
       if (rules.length > 0) {
         step("Opening the repository's network rules");
-        await reconcileSandboxRules(deps.run, name, rules, gateway?.rule ?? null);
+        await applyRepositoryRules(deps.run, name, rules, gateway?.rule ?? null).catch((error: unknown) => {
+          console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
+        });
       }
 
       step("Starting Paseo in the VM");
