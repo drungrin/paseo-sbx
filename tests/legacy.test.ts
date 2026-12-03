@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,7 +10,8 @@ import type { RunOptions, SbxResult } from "../server/hosts/sbx";
 import {
   claudeConversations,
   claudeProjectDir,
-  codexConversations,
+  cliCodexSessions,
+  codexThreads,
   importedAgentId,
   legacyPaths,
   listOldSandboxes,
@@ -121,15 +122,36 @@ describe("conversations of an old sandbox", () => {
     expect(rootConversation.target("/clone/app")).toBe(".claude/projects/-clone-app");
   });
 
-  it("finds the Codex threads of the shared home by their session's folder", () => {
+  it("finds Codex threads by their session's folder, in the shared home and in a sandbox's own CLI", async () => {
     const day = join(paths.homesDir, "codex", "sessions", "2026", "11", "30");
     mkdirSync(day, { recursive: true });
     writeFileSync(join(day, "rollout-a.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-1", cwd: workspace } }));
     writeFileSync(join(day, "rollout-b.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-2", cwd: "/elsewhere" } }));
     writeFileSync(join(day, "notes.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-3", cwd: workspace } }));
-    const found = codexConversations(paths.homesDir, workspace);
-    expect(found.map((conversation) => conversation.id)).toEqual(["t-1"]);
-    expect(found[0].target("/x")).toBe(".codex/sessions/2026/11/30");
+    const shared = codexThreads(join(paths.homesDir, "codex", "sessions"));
+    expect(shared.map((thread) => thread.id)).toEqual(["t-1", "t-2"]);
+    expect(shared[0].target("/x")).toBe(".codex/sessions/2026/11/30");
+    const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    const cli = join(cliCodexSessions(config), "2026", "12", "01");
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(join(cli, "rollout-c.jsonl"), jsonl({ type: "session_meta", payload: { id: "t-4", cwd: workspace } }));
+    const listed = await listOldSandboxes({ paths, run: async () => ok("[]"), hosts: {} as HostDeps }, () => false);
+    expect(listed.sandboxes[0]).toMatchObject({ claudeSessions: 1, codexThreads: 2 });
+  });
+
+  it("never follows a link in an old sandbox's config folder, which its VM could write", () => {
+    const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    const secret = join(root, "id_ed25519");
+    writeFileSync(secret, "private");
+    const folder = join(config, "projects", claudeProjectDir(workspace));
+    mkdirSync(join(folder, "s-1"), { recursive: true });
+    symlinkSync(secret, join(folder, "s-1", "x"));
+    symlinkSync(root, join(folder, "s-1", "home"));
+    writeFileSync(join(root, "s-2-target.jsonl"), jsonl({ cwd: workspace }));
+    symlinkSync(join(root, "s-2-target.jsonl"), join(folder, "s-2.jsonl"));
+    const found = claudeConversations(config, workspace);
+    expect(found.map((conversation) => conversation.id)).toEqual(["s-1"]);
+    expect(found[0].files).toEqual(["s-1.jsonl"]);
   });
 
   it("moves every cwd under the workspace to the clone and leaves the rest of each line", () => {
@@ -253,7 +275,7 @@ describe("list and remove", () => {
     });
     const failing = await listOldSandboxes({ paths, run: async () => ({ code: 1, stdout: "", stderr: "daemon down" }), hosts: {} as HostDeps }, () => false);
     expect(failing.error).toContain("daemon down");
-    expect(failing.sandboxes[0].status).toBeNull();
+    expect(failing.sandboxes[0].status).toBe("unknown");
   });
 
   it("removes one old sandbox and what named it, and the old model's leftovers with the last one", async () => {
@@ -285,6 +307,7 @@ describe("list and remove", () => {
     expect(await removeOldSandbox(legacy, "paseo-app-00000002")).toEqual({ lastOne: true });
     expect(existsSync(second)).toBe(false);
     expect(removed).toEqual(["paseo-app-00000001", "paseo-app-00000002", "paseo-prep-0000000f", "paseo-catalog-claude-0000000c"]);
+    expect(readdirSync(paths.root).sort()).toEqual(["cli-auth"]);
     for (const gone of [paths.homesDir, paths.catalogDir, paths.stateDir, paths.claudeConfigs, paths.stateHome, join(paths.root, "agents"), join(paths.root, "gsd-session-dirs.json")]) {
       expect(existsSync(gone)).toBe(false);
     }
@@ -374,6 +397,23 @@ describe("retiring the old model", () => {
     expect(readRetired(paths)).toBeNull();
   });
 
+  it("stops the old VMs on a later request when sbx could not, without archiving again", async () => {
+    oldSandbox("paseo-app-00000001");
+    const { paseo, archived } = fakePaseo({});
+    await retireOldModel({ paths, run: async () => ({ code: 1, stdout: "", stderr: "sandboxd down" }) }, paseo);
+    expect(readRetired(paths)).toMatchObject({ archivedAgents: 2, vmsStopped: false });
+    const stopped: string[] = [];
+    const run = async (args: string[]) => {
+      if (args[0] === "ls") return ok(JSON.stringify([{ name: "paseo-app-00000001", status: "running" }]));
+      stopped.push(args[1]);
+      return ok();
+    };
+    await retireOldModel({ paths, run }, paseo);
+    expect(stopped).toEqual(["paseo-app-00000001"]);
+    expect(archived).toEqual(["a-1", "a-2"]);
+    expect(readRetired(paths)).toMatchObject({ archivedAgents: 2, vmsStopped: true });
+  });
+
   it("tries again on the next request when it failed", async () => {
     oldSandbox("paseo-app-00000001");
     const failing = {
@@ -396,5 +436,42 @@ describe("the old instance's folder", () => {
     const run = async (args: string[]) => (args[0] === "daemon" ? { code: 1, stdout: "", stderr: "busy" } : ok());
     expect(await removeOldSandbox({ paths, run, hosts: {} as HostDeps }, "paseo-app-00000001")).toEqual({ lastOne: true });
     expect(existsSync(paths.stateHome)).toBe(true);
+  });
+});
+
+describe("removal that cannot finish", () => {
+  it("keeps the last old sandbox listed when a leftover VM cannot be removed, and Remove again finishes", async () => {
+    oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    writeJson(join(paths.catalogDir, "claude.json"), { name: "paseo-catalog-claude-0000000c" });
+    const legacy = (failCatalog: boolean) => ({
+      paths,
+      run: async (args: string[]) => (failCatalog && args[2]?.startsWith("paseo-catalog") ? { code: 1, stdout: "", stderr: "timed out" } : ok()),
+      hosts: {} as HostDeps,
+    });
+    await expect(removeOldSandbox(legacy(true), "paseo-app-00000001")).rejects.toThrow("timed out");
+    expect((await listOldSandboxes(legacy(false), () => false)).sandboxes.map((sandbox) => sandbox.name)).toEqual(["paseo-app-00000001"]);
+    expect(await removeOldSandbox(legacy(false), "paseo-app-00000001")).toEqual({ lastOne: true });
+    expect(existsSync(paths.stateDir)).toBe(false);
+  });
+
+  it("takes only sbx's own words for a VM already gone", async () => {
+    oldSandbox("paseo-app-00000001");
+    const run = async () => ({ code: 1, stdout: "", stderr: "dial unix sandboxd.sock: socket not found" });
+    await expect(removeOldSandbox({ paths, run, hosts: {} as HostDeps }, "paseo-app-00000001")).rejects.toThrow("socket not found");
+    expect(existsSync(join(paths.stateDir, "paseo-app-00000001.json"))).toBe(true);
+  });
+
+  it("lists an unreadable record, so removing another one never takes its conversations", async () => {
+    oldSandbox("paseo-app-00000001");
+    const other = join(paths.claudeConfigs, "paseo-app-00000002");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(paths.stateDir, "paseo-app-00000002.json"), "{cut");
+    const legacy = { paths, run: async () => ok("[]"), hosts: {} as HostDeps };
+    expect((await listOldSandboxes(legacy, () => false)).sandboxes.map((sandbox) => [sandbox.name, sandbox.workspace])).toEqual([
+      ["paseo-app-00000001", workspace],
+      ["paseo-app-00000002", null],
+    ]);
+    expect(await removeOldSandbox(legacy, "paseo-app-00000001")).toEqual({ lastOne: false });
+    expect(existsSync(other)).toBe(true);
   });
 });

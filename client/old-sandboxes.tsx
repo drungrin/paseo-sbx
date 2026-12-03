@@ -44,6 +44,13 @@ export function OldSandboxesSection({
   const migrate = useMigrateOldSandbox();
   const remove = useRemoveOldSandbox();
   const sandboxes = old.data?.sandboxes ?? [];
+  if (old.isError && !old.data) {
+    return (
+      <Section title="Sandboxes of the old model" theme={theme}>
+        <Note tone="danger" theme={theme}>{`The old model's sandboxes could not be listed: ${errorMessage(old.error)}`}</Note>
+      </Section>
+    );
+  }
   if (sandboxes.length === 0) return null;
   const archived = old.data?.archivedAgents ?? 0;
   const last = sandboxes.length === 1;
@@ -51,7 +58,7 @@ export function OldSandboxesSection({
   return (
     <Section title="Sandboxes of the old model" theme={theme}>
       <Note theme={theme}>
-        {`This version runs agents only in sandbox hosts: the Claude (sandbox) and Codex (sandbox) providers are gone${
+        {`This version runs agents only in sandbox hosts: the Claude (sandbox) and Codex (sandbox) providers are turned off${
           archived > 0 ? `, and their ${plural(archived, "open agent")} on this daemon ${archived === 1 ? "was" : "were"} archived` : ""
         }. Migrate creates a sandbox host for an old sandbox's workspace, from the branch checked out there, and imports its conversations; the old sandbox stays until you remove it. Remove deletes the old sandbox's VM and its conversations.`}
       </Note>

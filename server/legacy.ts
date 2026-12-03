@@ -1,6 +1,6 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { listOldSandboxesRpc, migrateOldSandboxRpc, migrationSchema, removeOldSandboxRpc, type Migration, type OldSandbox } from "../shared/legacy";
@@ -101,7 +101,10 @@ function writeJson(file: string, value: unknown): void {
   renameSync(tmp, file);
 }
 
-/** Old working sandboxes by name; `all` keeps template preparations too. */
+/**
+ * Old working sandboxes by name; `all` keeps template preparations too. A record that cannot be read
+ * is listed with nothing known about it, so it can be removed and never counts as gone.
+ */
 export function oldRecords(paths: LegacyPaths, all = false): Map<string, OldRecord> {
   const records = new Map<string, OldRecord>();
   let files: string[] = [];
@@ -112,10 +115,11 @@ export function oldRecords(paths: LegacyPaths, all = false): Map<string, OldReco
   }
   for (const file of files.sort()) {
     const name = file.slice(0, -".json".length);
-    const record = readJson(join(paths.stateDir, file));
-    if (!OLD_NAME.test(name) || record === null || typeof record !== "object") continue;
-    if (!all && (record as OldRecord).kind === "template-prep") continue;
-    records.set(name, record as OldRecord);
+    if (!OLD_NAME.test(name)) continue;
+    const stored = readJson(join(paths.stateDir, file));
+    const record = (stored !== null && typeof stored === "object" ? stored : {}) as OldRecord;
+    if (!all && record.kind === "template-prep") continue;
+    records.set(name, record);
   }
   return records;
 }
@@ -165,14 +169,25 @@ function within(path: string, folder: string): boolean {
   return path === folder || path.startsWith(`${folder}/`);
 }
 
-/** The first `cwd` a JSONL file names, at the top of a line or in Codex's `session_meta` payload. */
-function firstCwd(file: string): string | null {
-  let text: string;
+/** The first bytes of a file (its first lines), without reading a large transcript whole. */
+function readHead(file: string, bytes = 256 * 1024): string | null {
+  let fd: number | null = null;
   try {
-    text = readFileSync(file, "utf8");
+    fd = openSync(file, "r");
+    const buffer = Buffer.alloc(bytes);
+    const read = readSync(fd, buffer, 0, bytes, 0);
+    return buffer.subarray(0, read).toString("utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
+}
+
+/** The first `cwd` a JSONL file names, at the top of a line or in Codex's `session_meta` payload. */
+function firstCwd(file: string): string | null {
+  const text = readHead(file);
+  if (text === null) return null;
   for (const line of text.split("\n").slice(0, 200)) {
     if (!line.includes('"cwd"')) continue;
     try {
@@ -191,6 +206,9 @@ export function claudeProjectDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
 
+const isFile = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+const isDirectory = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
 function filesUnder(folder: string): string[] {
   const found: string[] = [];
   const walk = (dir: string) => {
@@ -201,8 +219,10 @@ function filesUnder(folder: string): string[] {
       return;
     }
     for (const entry of entries) {
+      // lstat: a link (which an old VM could have written in its writable config folder) is
+      // never followed, so nothing outside the folder is read on the host.
       const path = join(dir, entry);
-      const stat = statSync(path, { throwIfNoEntry: false });
+      const stat = lstatSync(path, { throwIfNoEntry: false });
       if (stat?.isDirectory()) walk(path);
       else if (stat?.isFile()) found.push(path);
     }
@@ -234,12 +254,12 @@ export function claudeConversations(claudeConfigDir: string, workspace: string):
       continue;
     }
     for (const entry of entries.sort()) {
-      if (!entry.endsWith(".jsonl")) continue;
+      if (!entry.endsWith(".jsonl") || !isFile(join(folder, entry))) continue;
       const id = entry.slice(0, -".jsonl".length);
       const cwd = firstCwd(join(folder, entry));
       if (!cwd || !within(cwd, workspace)) continue;
       const own = join(folder, id);
-      const files = [join(folder, entry), ...(existsSync(own) ? filesUnder(own) : [])];
+      const files = [join(folder, entry), ...(isDirectory(own) ? filesUnder(own) : [])];
       found.push({
         provider: "claude",
         id,
@@ -253,22 +273,25 @@ export function claudeConversations(claudeConfigDir: string, workspace: string):
   return found;
 }
 
-/** Codex threads in the old shared home (`homes/codex/sessions/**\/rollout-*.jsonl`) that worked in `workspace`. */
-export function codexConversations(homesDir: string, workspace: string): Conversation[] {
-  const sessions = join(homesDir, "codex", "sessions");
+/**
+ * Every Codex thread in a `sessions` folder (`**\/rollout-*.jsonl`), with the folder its session
+ * worked in: the old shared home's (`homes/codex/sessions`, the `codex-sbx` provider's) or a
+ * sandbox's own, where Codex ran as an additional CLI (`<config>/.paseo-sbx/cli/codex/codex/sessions`).
+ */
+export function codexThreads(sessions: string): Conversation[] {
   const found: Conversation[] = [];
   for (const file of filesUnder(sessions).sort()) {
-    if (!/rollout-.*\.jsonl$/.test(file)) continue;
+    if (!/rollout-[^/]*\.jsonl$/.test(file)) continue;
     type Meta = { payload?: { id?: unknown; cwd?: unknown } } | null;
     let meta: Meta;
     try {
-      meta = JSON.parse(readFileSync(file, "utf8").split("\n", 1)[0]) as Meta;
+      meta = JSON.parse((readHead(file) ?? "").split("\n", 1)[0]) as Meta;
     } catch {
       continue;
     }
     const id = meta?.payload?.id;
     const cwd = meta?.payload?.cwd;
-    if (typeof id !== "string" || typeof cwd !== "string" || !within(cwd, workspace)) continue;
+    if (typeof id !== "string" || typeof cwd !== "string") continue;
     const folder = dirname(file);
     found.push({
       provider: "codex",
@@ -280,6 +303,25 @@ export function codexConversations(homesDir: string, workspace: string): Convers
     });
   }
   return found;
+}
+
+/** The sessions folder of Codex run as an additional CLI in an old sandbox. */
+export function cliCodexSessions(claudeConfigDir: string): string {
+  return join(claudeConfigDir, ".paseo-sbx", "cli", "codex", "codex", "sessions");
+}
+
+/**
+ * The conversations of an old sandbox that worked in its workspace: Claude's, and Codex threads from
+ * the shared home (`sharedCodex`, scanned once by the caller) and from its own additional CLI.
+ */
+export function oldConversations(record: OldRecord, sharedCodex: readonly Conversation[]): Conversation[] {
+  const workspace = record.workspace;
+  if (!workspace) return [];
+  const own = record.claudeConfigDir ? codexThreads(cliCodexSessions(record.claudeConfigDir)) : [];
+  return [
+    ...(record.claudeConfigDir ? claudeConversations(record.claudeConfigDir, workspace) : []),
+    ...[...sharedCodex, ...own].filter((thread) => within(thread.cwd, workspace)),
+  ];
 }
 
 /**
@@ -312,6 +354,10 @@ export function rewriteCwd(text: string, from: string, to: string): string {
 }
 
 // Migrate ----------------------------------------------------------------------------------------
+
+function sharedCodexSessions(paths: LegacyPaths): string {
+  return join(paths.homesDir, "codex", "sessions");
+}
 
 export interface LegacyDeps {
   paths: LegacyPaths;
@@ -416,10 +462,7 @@ export async function migrateOldSandbox(
   if (!existsSync(workspace)) throw new Error(`${workspace} is gone: there is nothing to create a sandbox host from`);
   const existing = readMigrations(deps.paths)[name];
   if (existing) throw new Error(`${name} was already migrated to ${existing.host}`);
-  const conversations = [
-    ...(record.claudeConfigDir ? claudeConversations(record.claudeConfigDir, workspace) : []),
-    ...codexConversations(deps.paths.homesDir, workspace),
-  ];
+  const conversations = oldConversations(record, codexThreads(sharedCodexSessions(deps.paths)));
   const created = await create(workspace);
   const host = created.record;
   let imported = 0;
@@ -454,14 +497,16 @@ export async function listOldSandboxes(
     error = cause instanceof Error ? cause.message : String(cause);
   }
   const migrations = readMigrations(deps.paths);
+  const sharedCodex = codexThreads(sharedCodexSessions(deps.paths));
   const sandboxes = [...records].map(([name, record]): OldSandbox => {
-    const workspace = record.workspace ?? null;
+    const conversations = oldConversations(record, sharedCodex);
     return {
       name,
-      workspace,
-      status: statuses.get(name) ?? null,
-      claudeSessions: workspace && record.claudeConfigDir ? claudeConversations(record.claudeConfigDir, workspace).length : 0,
-      codexThreads: workspace ? codexConversations(deps.paths.homesDir, workspace).length : 0,
+      workspace: record.workspace ?? null,
+      // Unknown, not "not created", when sbx could not say.
+      status: error ? "unknown" : (statuses.get(name) ?? null),
+      claudeSessions: conversations.filter((conversation) => conversation.provider === "claude").length,
+      codexThreads: conversations.filter((conversation) => conversation.provider === "codex").length,
       migration: migrations[name] ?? null,
       busy: busy(name),
     };
@@ -471,8 +516,9 @@ export async function listOldSandboxes(
 
 async function removeOldVm(run: LegacyRunner, name: string): Promise<void> {
   const result = await run(["rm", "-f", name], 300_000);
-  // Already gone (removed by hand) counts as removed.
-  if (result.code !== 0 && !/not found/i.test(result.stderr + result.stdout)) {
+  // Already gone (removed by hand) counts as removed; sbx says so in these words, and no other
+  // "not found" passes for it.
+  if (result.code !== 0 && !`${result.stderr}\n${result.stdout}`.includes(`sandbox '${name}' not found`)) {
     throw new Error(`sbx rm ${name} failed in the old instance (exit ${result.code}): ${(result.stderr || result.stdout).trim()}`);
   }
 }
@@ -504,11 +550,18 @@ export async function removeOldSandbox(deps: LegacyDeps, name: string): Promise<
   // Only a folder the old model kept for it: a record pointing elsewhere does not delete that.
   if (config && dirname(config) === deps.paths.claudeConfigs) rmSync(config, { recursive: true, force: true });
   for (const folder of ["agents", "workspaces"]) removeReferences(deps.paths.root, folder, name);
-  rmSync(join(deps.paths.stateDir, `${name}.json`), { force: true });
-  recordMigration(deps.paths, name, null);
-  if (oldRecords(deps.paths).size > 0) return { lastOne: false };
-  // Template preparations left behind and the catalogs (the + menu's model lists) are VMs too.
-  for (const leftover of [...oldRecords(deps.paths, true).keys(), ...catalogNames(deps.paths)]) await removeOldVm(deps.run, leftover);
+  const lastOne = [...oldRecords(deps.paths).keys()].every((other) => other === name);
+  if (!lastOne) {
+    rmSync(join(deps.paths.stateDir, `${name}.json`), { force: true });
+    recordMigration(deps.paths, name, null);
+    return { lastOne: false };
+  }
+  // Template preparations left behind and the catalogs (the + menu's model lists) are VMs too. The
+  // record stays until they are gone: a failure here leaves the sandbox listed, and Remove again
+  // finishes the job.
+  for (const leftover of [...oldRecords(deps.paths, true).keys(), ...catalogNames(deps.paths)]) {
+    if (leftover !== name) await removeOldVm(deps.run, leftover);
+  }
   for (const path of deps.paths.leftovers) rmSync(path, { recursive: true, force: true });
   rmSync(deps.paths.stateDir, { recursive: true, force: true });
   rmSync(deps.paths.claudeConfigs, { recursive: true, force: true });
@@ -525,11 +578,15 @@ export async function removeOldSandbox(deps: LegacyDeps, name: string): Promise<
 interface Retired {
   at: number;
   archivedAgents: number;
+  /** The old VMs were stopped; until then each request tries again. */
+  vmsStopped: boolean;
 }
 
 export function readRetired(paths: LegacyPaths): Retired | null {
   const stored = readJson(paths.retired) as Partial<Retired> | null;
-  return stored && typeof stored.at === "number" ? { at: stored.at, archivedAgents: stored.archivedAgents ?? 0 } : null;
+  return stored && typeof stored.at === "number"
+    ? { at: stored.at, archivedAgents: stored.archivedAgents ?? 0, vmsStopped: stored.vmsStopped === true }
+    : null;
 }
 
 /** Whether this daemon ran the old model: its state folders are there. */
@@ -577,30 +634,36 @@ async function retireConfig(paseo: PaseoApi): Promise<void> {
 /** Stops the old instance's running VMs: nothing runs sessions in them any more. Disks are kept. */
 async function stopOldVms(run: LegacyRunner): Promise<void> {
   const statuses = await oldStatuses(run);
+  const failed: string[] = [];
   for (const [name, status] of statuses) {
     if (!OLD_NAME.test(name) || status === "stopped" || status === "exited") continue;
     const result = await run(["stop", name], 120_000);
-    if (result.code !== 0) console.warn(`[paseo-sbx] stopping old sandbox ${name}: ${(result.stderr || result.stdout).trim()}`);
+    if (result.code !== 0) failed.push(`${name}: ${(result.stderr || result.stdout).trim()}`);
   }
+  if (failed.length > 0) throw new Error(`sbx stop failed for ${failed.join("; ")}`);
 }
 
 let retiring: Promise<void> | null = null;
 
 /**
  * Once per daemon, on the first request that brings Paseo's API: archives the agents of the old
- * providers, turns those providers off, drops the Sandbox terminal profile and stops the old VMs.
- * Recorded in `retired.json`, with the number of agents archived for the screen's notice. A
- * failure is logged and tried again on the next request.
+ * providers, turns those providers off, drops the Sandbox terminal profile, then stops the old VMs.
+ * Each step is recorded in `retired.json` once done (with the number of agents archived, for the
+ * screen's notice); a failure is logged and the steps left are tried again on the next request.
  */
 export function retireOldModel(deps: Pick<LegacyDeps, "paths" | "run">, paseo: PaseoApi): Promise<void> {
-  if (readRetired(deps.paths) || !ranOldModel(deps.paths)) return Promise.resolve();
+  const before = readRetired(deps.paths);
+  if (before?.vmsStopped || !ranOldModel(deps.paths)) return Promise.resolve();
   retiring ??= (async () => {
-    const archivedAgents = await archiveOldAgents(paseo);
-    await retireConfig(paseo);
-    writeJson(deps.paths.retired, { at: Date.now(), archivedAgents } satisfies Retired);
-    await stopOldVms(deps.run).catch((error: unknown) =>
-      console.warn(`[paseo-sbx] stopping the old sandboxes: ${error instanceof Error ? error.message : error}`),
-    );
+    let retired = before;
+    if (!retired) {
+      const archivedAgents = await archiveOldAgents(paseo);
+      await retireConfig(paseo);
+      retired = { at: Date.now(), archivedAgents, vmsStopped: false };
+      writeJson(deps.paths.retired, retired);
+    }
+    await stopOldVms(deps.run);
+    writeJson(deps.paths.retired, { ...retired, vmsStopped: true } satisfies Retired);
   })()
     .catch((error: unknown) => console.warn(`[paseo-sbx] retiring the old model: ${error instanceof Error ? error.message : error}`))
     .finally(() => {
