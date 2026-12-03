@@ -52,15 +52,18 @@ async function runningSandboxes(run: SbxRunner): Promise<string[]> {
   if (!Array.isArray(listed)) throw new Error("sbx ls --json returned an unexpected format; not restarting sandboxd");
   return (listed as Array<{ name?: string; status?: string }>)
     .filter((sandbox) => !NOT_RUNNING.has(sandbox.status ?? ""))
-    .map((sandbox) => sandbox.name ?? "?");
+    .map((sandbox) => {
+      if (!sandbox.name) throw new Error(`sbx ls --json listed a running sandbox without a name: ${JSON.stringify(sandbox)}`);
+      return sandbox.name;
+    });
 }
 
 /**
  * Brings the instance's settings to `INSTANCE_SETTINGS`, at plugin start, before any B is launched
  * and before creations and Starts may run (they wait for it). sandboxd reads its settings when it
  * starts while `settings get` reads the stored value, so a change takes a restart: the instance's
- * running VMs are stopped first (they keep their disks; their B is launched again right after),
- * then the settings are written and sandboxd restarts. `pendingFile` exists from the first write
+ * running VMs are stopped first (they keep their disks; plugin start launches the B of active hosts
+ * again only if this succeeds), then the settings are written and sandboxd restarts. `pendingFile` exists from the first write
  * until the restart succeeds: if anything fails or the process dies in between, the next plugin
  * start sees it and restarts again even though the stored values already match. Returns whether it
  * restarted sandboxd.
@@ -84,20 +87,37 @@ export async function applyInstanceSettings(run: SbxRunner, pendingFile: string)
 }
 
 let ready: Promise<void> = Promise.resolve();
+let secured = true;
+let retry: (() => Promise<unknown>) | null = null;
+let failed = false;
 
-/** Settles once plugin start has applied the instance settings; rejects with why it could not. */
+/** True once the instance's settings are known to be applied: B may be launched. */
+export function instanceSecured(): boolean {
+  return secured;
+}
+
+/**
+ * Settles once the instance's settings are applied; rejects with why they could not be. After a
+ * failure, the next call tries again (a passing glitch, such as a keyring not yet unlocked at boot,
+ * does not lock creations out until Paseo restarts).
+ */
 export function instanceReady(): Promise<void> {
+  if (failed && retry) setInstanceReady(retry(), retry);
   return ready;
 }
 
-/** Called by plugin start with its settings work, so creations and Starts wait for it. */
-export function setInstanceReady(work: Promise<unknown>): void {
+/** Plugin start hands over its settings work, and how to run it again after a failure. */
+export function setInstanceReady(work: Promise<unknown>, again: (() => Promise<unknown>) | null = null): void {
+  secured = false;
+  failed = false;
+  retry = again;
   ready = work.then(
-    () => undefined,
+    () => {
+      secured = true;
+    },
     (error: unknown) => {
-      throw new Error(
-        `the sandbox instance could not be secured at plugin start (${error instanceof Error ? error.message : error}): restart the plugin to try again`,
-      );
+      failed = true;
+      throw new Error(`the sandbox instance could not be secured (${error instanceof Error ? error.message : error})`);
     },
   );
   // A rejection is reported where it is awaited; keep it from counting as unhandled here.

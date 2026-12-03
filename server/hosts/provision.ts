@@ -174,7 +174,9 @@ export async function createHost(
   creating.set(name, controller);
   try {
     // Plugin start may still be securing the instance (`applyInstanceSettings`); Cancel ends the wait.
-    await abortable(signal, instanceReady());
+    await abortable(signal, instanceReady()).catch((error: unknown) => {
+      throw error instanceof Cancelled ? new Error("Cancelled: nothing was created yet") : error;
+    });
     await ensureInstance(deps.run);
     const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.

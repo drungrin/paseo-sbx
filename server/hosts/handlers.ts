@@ -99,11 +99,23 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
     }
   }
   // The instance's settings first: no B may run on a sandboxd that forwards the user's SSH agent.
-  const secured = applyInstanceSettings(deps.run, join(deps.paths.root, "instance-restart-pending"));
-  setInstanceReady(secured);
+  const secure = () => applyInstanceSettings(deps.run, join(deps.paths.root, "instance-restart-pending"));
+  const secured = secure();
+  setInstanceReady(secured, secure);
   try {
     if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
   } catch (error) {
+    // Shown with each host: its VM may be stopped and its B is not started; Start tries again.
+    const why = `the sandbox instance could not be secured at plugin start, so this host was not started: ${error instanceof Error ? error.message : error}`;
+    for (const record of listRecords(deps.paths)) {
+      if (record.state === "active") {
+        try {
+          updateRecord(deps.paths, record.name, { error: why });
+        } catch {
+          // the warning below still says it
+        }
+      }
+    }
     console.warn(`[paseo-sbx] securing the sandbox instance, sandbox hosts not started: ${error instanceof Error ? error.message : error}`);
     return;
   }

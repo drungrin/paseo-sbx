@@ -8,12 +8,20 @@ import type { HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { installGateway, readGateway } from "../server/hosts/gateway";
 import { registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
-import { applyInstanceSettings, ensureInstance, globalAllows, parsePolicyRules, setInstanceReady } from "../server/hosts/instance";
+import {
+  applyInstanceSettings,
+  ensureInstance,
+  globalAllows,
+  instanceReady,
+  instanceSecured,
+  parsePolicyRules,
+  setInstanceReady,
+} from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
-import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
@@ -27,6 +35,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  // Module state: a test that fails halfway must not leave the next ones waiting or refused.
+  setInstanceReady(Promise.resolve());
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -214,8 +224,20 @@ describe("instance policy", () => {
     secure();
     await checking;
     setInstanceReady(Promise.reject(new Error("sandboxd did not come back")));
-    await expect(ensureInstance(run)).rejects.toThrow(/could not be secured at plugin start \(sandboxd did not come back\)/);
-    setInstanceReady(Promise.resolve());
+    await expect(ensureInstance(run)).rejects.toThrow(/could not be secured \(sandboxd did not come back\)/);
+  });
+
+  it("tries again after a failed attempt", async () => {
+    let attempts = 0;
+    const secure = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("the keyring is locked");
+    };
+    setInstanceReady(secure(), secure);
+    await expect(instanceReady()).rejects.toThrow(/keyring is locked/);
+    await expect(instanceReady()).resolves.toBeUndefined();
+    expect(attempts).toBe(2);
+    expect(instanceSecured()).toBe(true);
   });
 
   it("refuses an instance with a global allow", async () => {
@@ -519,6 +541,20 @@ describe("B", () => {
     expect(children).toHaveLength(2);
     vi.advanceTimersByTime(60_000);
     expect(children).toHaveLength(2);
+    daemons.stopAll();
+  });
+
+  it("launches no B while the instance is not secured, whoever asks", () => {
+    const children: EventEmitter[] = [];
+    let secured = false;
+    const logged: string[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children), "/l", (message) => logged.push(message), () => secured);
+    daemons.start(record());
+    expect(children).toHaveLength(0);
+    expect(logged[0]).toMatch(/not secured yet/);
+    secured = true;
+    daemons.start(record());
+    expect(children).toHaveLength(1);
     daemons.stopAll();
   });
 
@@ -1235,11 +1271,36 @@ exec "${realGit}" "$@"
     daemons.start.mockImplementation(() => order.push("B started"));
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/could not be secured at plugin start.*did not come back/);
+    // Start tries the settings again; still failing, it is refused.
     await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).rejects.toThrow(/could not be secured/);
+    expect(order).toEqual(["daemon restart", "daemon restart"]);
 
+    // Once a retry succeeds, Start goes on.
     restartFails = false;
-    await startHostRuntime(deps);
-    expect(order).toEqual(["daemon restart", "daemon restart", "B started"]);
+    await expect(startHost(deps, hostsApi, "paseo-host-b-0000000b")).resolves.toMatchObject({ state: "active", error: null });
+    expect(order).toEqual(["daemon restart", "daemon restart", "daemon restart", "B started"]);
+  });
+
+  it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
+    let secure!: () => void;
+    setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    let started = false;
+    const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
+    const prepared = await prepareHost({ source: repo });
+    const creation = createHost(deps, hostsApi, { source: repo }, prepared);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toBe(false);
+    expect(daemons.start).not.toHaveBeenCalled();
+    // Waiting, the creation has written nothing yet; Cancel ends the wait.
+    expect(readRecord(paths, prepared.name)).toBeNull();
+    expect(cancelCreation(prepared.name)).toBe(true);
+    await expect(creation).rejects.toThrow(/Cancelled/);
+    expect(calls.filter((args) => args[0] !== "settings")).toEqual([]);
+    secure();
+    await starting;
+    expect(started).toBe(true);
   });
 
   it("registers its RPCs", () => {

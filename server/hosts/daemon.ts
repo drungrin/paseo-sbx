@@ -108,9 +108,15 @@ export class HostDaemons {
     private readonly spawner: Spawner,
     private readonly paseoRuntime: string,
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
+    /** No B is launched while this is false: its VM would run on an instance not yet secured. */
+    private readonly canLaunch: () => boolean = () => true,
   ) {}
 
   start(record: HostRecord): void {
+    if (!this.canLaunch()) {
+      this.log(`${record.name}: B not started: the sandbox instance is not secured yet`);
+      return;
+    }
     const current = this.wanted.get(record.name);
     if (current?.child) return;
     const entry = current ?? { record, child: null, failures: 0, timer: null };
