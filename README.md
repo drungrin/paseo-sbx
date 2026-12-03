@@ -10,8 +10,11 @@ A Paseo plugin that gives each sandboxed workspace its own [Docker Sandboxes](ht
 >
 > - **Plugins of a sandbox host.** The plugin starts each sandbox's daemon with plugins off, so a
 >   sandbox host has no plugin of its own. Since 0.19 the app asks once per host and plugin before
->   it runs a plugin's code. A prompt to allow a plugin of a sandbox host means an agent turned
->   plugins on there: block it. Keep the app's prompt on (a General setting turns it off).
+>   it runs a plugin's code. A prompt to allow a plugin of a sandbox host (its host is labelled
+>   `sbx · …`) means an agent turned plugins on there: block it, and never allow it. An allowed
+>   plugin can run commands on this machine through your daemon, and the app does not ask again
+>   when the host later changes that plugin's code. Keep the app's prompt on (General → "Run
+>   plugins without asking" turns it off).
 > - **Agent tools.** Since 0.19 Paseo's agent tools are on by default, and their orchestration
 >   tools reach every connected host, sandbox hosts included: your daemon's agents can start and
 >   prompt agents in a sandbox and read their replies, which a hostile agent can word to steer
