@@ -28,7 +28,13 @@ function SandboxesItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 function NewSandboxItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const reconcile = useRpc(reconcileHostsRpc);
   useEffect(() => {
-    reconcile({}).catch(() => undefined);
+    // Idempotent; repeated so a plugin process that restarted under a mounted sidebar gets it too.
+    const send = () => {
+      reconcile({}).catch((error: unknown) => console.warn(`[paseo-sbx] handing the API to the sandbox host observer: ${error}`));
+    };
+    send();
+    const timer = setInterval(send, 60_000);
+    return () => clearInterval(timer);
   }, [reconcile]);
   return (
     <SidebarRow

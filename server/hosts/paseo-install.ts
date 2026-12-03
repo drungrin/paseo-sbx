@@ -1,4 +1,4 @@
-import { cp } from "node:fs/promises";
+import { cp, rm } from "node:fs/promises";
 import {
   existsSync,
   lstatSync,
@@ -6,7 +6,6 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -80,7 +79,7 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
   if (current === JSON.stringify(stamp)) return { dir, changed: false };
 
   const next = join(dir, `.next-${process.pid}`);
-  rmSync(next, { recursive: true, force: true });
+  await rm(next, { recursive: true, force: true });
   mkdirSync(join(next, "bin"), { recursive: true });
   await cp(join(installRoot, "bin", "node"), join(next, "bin", "node"), { preserveTimestamps: true });
   symlinkSync(join("..", PASEO_CLI), join(next, "bin", "paseo"));
@@ -91,12 +90,13 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
   });
   for (const entry of ["bin", "lib"]) {
     const old = join(dir, `.old-${entry}`);
-    rmSync(old, { recursive: true, force: true });
+    await rm(old, { recursive: true, force: true });
     if (existsSync(join(dir, entry))) renameSync(join(dir, entry), old);
     renameSync(join(next, entry), join(dir, entry));
   }
   writeFileSync(stampFile, JSON.stringify(stamp));
-  for (const leftover of [next, join(dir, ".old-bin"), join(dir, ".old-lib")]) rmSync(leftover, { recursive: true, force: true });
+  // Hundreds of MB of node_modules: removed without blocking the plugin's process.
+  for (const leftover of [next, join(dir, ".old-bin"), join(dir, ".old-lib")]) await rm(leftover, { recursive: true, force: true });
   return { dir, changed: true };
 }
 

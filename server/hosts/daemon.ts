@@ -46,8 +46,8 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 }
 
 /**
- * `sbx exec` arguments that run B in the foreground: the daemon's own Paseo install (read-only
- * mount), the VM's tools, B's password from the VM, and the gateway URL and placeholder. Nothing
+ * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, and the gateway URL and placeholder. Nothing
  * from this daemon's environment.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {

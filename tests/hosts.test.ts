@@ -12,7 +12,7 @@ import { ensureInstance, globalAllows, parsePolicyRules } from "../server/hosts/
 import { mountProblems } from "../server/hosts/mounts";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { HostObserver, ARCHIVE_GRACE_MS, type HostActivity } from "../server/hosts/observer";
+import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import { cancelCreation, createHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
@@ -467,6 +467,14 @@ describe("Paseo install", () => {
     expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
   });
 
+  it("refreshes the copy when only the node binary changed", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    await syncPaseoRuntime(paths, install);
+    writeFileSync(join(install, "bin", "node"), "a rebuilt node, longer than before", { mode: 0o755 });
+    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
+  });
+
   it("syncs the copy once when asked twice at the same time", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
@@ -912,6 +920,26 @@ exec "${realGit}" "$@"
     await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
     expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
     expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+
+    // An active host whose B was not running (between restarts) becomes stopped, so Start is offered.
+    calls.length = 0;
+    updates.length = 0;
+    writeRecord(paths, record({ state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+  });
+
+  it("keeps supervising a host whose VM would not stop", async () => {
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+    deps.run = async (args) => {
+      calls.push(args);
+      return args[0] === "stop" ? { code: 1, stdout: "", stderr: "timed out after 120 s" } : ok();
+    };
+    await expect(stopHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/timed out/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "active", error: expect.stringContaining("stopping the VM") });
+    expect(daemons.start).toHaveBeenCalledOnce();
   });
 
   it("leaves a creation that started meanwhile alone at plugin start", async () => {
@@ -1008,6 +1036,29 @@ exec "${realGit}" "$@"
       await vi.advanceTimersByTimeAsync(60_000);
       observer.stop();
       expect(logged).toEqual(["watching the sandbox hosts: settings are invalid"]);
+    });
+
+    it("gives up on a host that does not answer and goes on with the others", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ name: "paseo-host-a-0000000a", registrationId: "hst_1", serverId: "srv_hung" }));
+      writeRecord(paths, record({ name: "paseo-host-b-0000000b", registrationId: "hst_1", serverId: "srv_b" }));
+      const observer = new HostObserver(
+        deps,
+        async () => 30,
+        async (_hosts, serverId) => (serverId === "srv_hung" ? new Promise<HostActivity>(() => undefined) : { workspaces: 0, agents: 0 }),
+        60_000,
+        () => undefined,
+      );
+      observer.attach(hostsApi);
+      observer.stop();
+      const first = observer.tick(0);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await first;
+      const second = observer.tick(ARCHIVE_GRACE_MS);
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      await second;
+      expect(readRecord(paths, "paseo-host-b-0000000b")?.state).toBe("archived");
+      expect(readRecord(paths, "paseo-host-a-0000000a")?.state).toBe("active");
     });
 
     it("leaves a host it cannot reach alone", async () => {

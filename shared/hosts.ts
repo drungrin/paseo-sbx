@@ -94,8 +94,9 @@ export const stopHostRpc = defineRpc({
 });
 
 /**
- * Called by the client when the app connects: hands this daemon's API to the plugin, which needs it
- * to watch the sandbox hosts' activity (stop idle ones, archive emptied ones).
+ * Called by the client while the New sandbox sidebar item is mounted (at mount, then every minute,
+ * so a restarted plugin gets it back): hands this daemon's API to the plugin, which needs it to watch
+ * the sandbox hosts' activity (stop idle ones, archive emptied ones).
  */
 export const reconcileHostsRpc = defineRpc({
   name: "hosts.reconcile",

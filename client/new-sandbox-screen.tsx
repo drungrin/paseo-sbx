@@ -100,6 +100,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // Start opens the workspace it brings back, like a creation, while the screen is open.
   const startAndOpen = (name: string) => start.mutate(name, { onSuccess: (started) => open(started) });
   const busy = (mutation: { isPending: boolean; variables?: string }, name: string) => mutation.isPending && mutation.variables === name;
+  // One Start or Stop at a time: the screen follows (and opens) the result of the last one only.
+  const lifecycleBusy = start.isPending || stop.isPending;
 
   return (
     <Frame
@@ -275,13 +277,27 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               aside={
                 <>
                   {record.state === "stopped" ? (
-                    <Button label="Start" small busy={busy(start, record.name)} onPress={() => startAndOpen(record.name)} theme={theme} />
+                    <Button
+                      label="Start"
+                      small
+                      busy={busy(start, record.name)}
+                      disabled={lifecycleBusy && !busy(start, record.name)}
+                      onPress={() => startAndOpen(record.name)}
+                      theme={theme}
+                    />
                   ) : (
                     <>
                       {record.serverId && record.workspaceId ? (
                         <Button label="Open" small onPress={() => open(record)} theme={theme} />
                       ) : null}
-                      <Button label="Stop" small busy={busy(stop, record.name)} onPress={() => stop.mutate(record.name)} theme={theme} />
+                      <Button
+                        label="Stop"
+                        small
+                        busy={busy(stop, record.name)}
+                        disabled={lifecycleBusy && !busy(stop, record.name)}
+                        onPress={() => stop.mutate(record.name)}
+                        theme={theme}
+                      />
                     </>
                   )}
                   <ConfirmButton
@@ -315,7 +331,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               detail={`All its workspaces were archived · staging clone: ${record.staging}${record.error ? ` · ${record.error}` : ""}`}
               aside={
                 <>
-                  <Button label="Restore" small busy={busy(start, record.name)} onPress={() => startAndOpen(record.name)} theme={theme} />
+                  <Button
+                    label="Restore"
+                    small
+                    busy={busy(start, record.name)}
+                    disabled={lifecycleBusy && !busy(start, record.name)}
+                    onPress={() => startAndOpen(record.name)}
+                    theme={theme}
+                  />
                   <ConfirmButton
                     label="Remove"
                     confirmLabel="Remove the VM and its work"

@@ -345,7 +345,8 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
  * its agents' history; seen with Paseo 0.18.2), since none is left open. Only a complete
  * host starts: one whose creation or removal failed is removed and created again. If this Start
  * brought the host up and a step fails, it is taken down again (B, the VM, the registration) and
- * keeps its state, with the error; a B that was already running is left as it was.
+ * keeps its stopped or archived state (an active one becomes stopped), with the error; a B that was
+ * already running is left as it was.
  */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -372,9 +373,13 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     }
   } catch (error) {
     if (!wasRunning) {
-      // `sbx exec` started the VM and B in it: a stopped or archived host goes back down.
+      // `sbx exec` started the VM and B in it: the host goes back down, and an active one whose B
+      // was not running is stopped now (Start is offered for it).
       const left = await takeDown(deps, hosts, name, registrationId);
-      updateRecord(deps.paths, name, { error: [`starting it: ${message(error)}`, ...left].join("; ") });
+      updateRecord(deps.paths, name, {
+        state: record.state === "active" ? "stopped" : record.state,
+        error: [`starting it: ${message(error)}`, ...left].join("; "),
+      });
     }
     throw error;
   }
@@ -411,8 +416,16 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
   if (record.state !== "active" && !(record.state === "stopped" && to === "archived")) {
     throw new Error(`sandbox host ${name} is ${record.state}: only a running one stops`);
   }
+  // B first: its supervisor would start the VM again once `sbx stop` ended its session.
   deps.daemons.stop(name);
-  await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  try {
+    await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  } catch (error) {
+    // Still running: B is supervised again and the record says why it did not stop.
+    if (record.state === "active") deps.daemons.start(record);
+    updateRecord(deps.paths, name, { error: `stopping the VM: ${message(error)}` });
+    throw error;
+  }
   let stopped = updateRecord(deps.paths, name, { state: to, workspaceId: to === "archived" ? null : record.workspaceId, error: null });
   if (record.registrationId) {
     try {

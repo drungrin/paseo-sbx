@@ -21,6 +21,17 @@ export const probeActivity: ActivityProbe = async (hosts, serverId) => {
   }
 };
 
+/** A host whose B does not answer within this is treated as unreachable for the round. */
+export const PROBE_TIMEOUT_MS = 15_000;
+
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** Archiving a workspace offers Undo for a moment: an emptied host waits this long first. */
 export const ARCHIVE_GRACE_MS = 2 * 60_000;
 
@@ -79,7 +90,7 @@ export class HostObserver {
       for (const record of active) {
         let activity: HostActivity;
         try {
-          activity = await this.probe(hosts, record.serverId!);
+          activity = await withTimeout(this.probe(hosts, record.serverId!), PROBE_TIMEOUT_MS);
         } catch {
           continue;
         }
