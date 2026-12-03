@@ -13,7 +13,6 @@ import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
 import { sbxRunner } from "./server/hosts/sbx";
-import { legacyPaths, legacyRunner, registerLegacyHandlers, retireOldModel, type LegacyDeps } from "./server/legacy";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings({ ...sandboxSettings, migrate: migrateSettings });
@@ -50,9 +49,6 @@ export default function contribute(server: PluginServerContext) {
     networkRules: async (source) => (await readSettings()).hostNetwork[source] ?? [],
     mcpServers: async (source) => (await readSettings()).hostMcp[source] ?? [],
   };
-  // The old model's sandboxes, until each one is migrated or removed.
-  const legacy = legacyPaths();
-  const legacyDeps: LegacyDeps = { paths: legacy, run: legacyRunner(legacy), hosts: hostDeps };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
   registerHostHandlers(
     server,
@@ -60,9 +56,7 @@ export default function contribute(server: PluginServerContext) {
     hostObserver,
     sbxLoginSpawner(hosts),
     async () => (await readSettings()).hostMcp,
-    (paseo) => void retireOldModel(legacyDeps, paseo),
   );
-  registerLegacyHandlers(server, legacyDeps);
   void startHostRuntime(hostDeps);
 
   // A repository's network rules reach its sandbox hosts as soon as they change (and once at start,

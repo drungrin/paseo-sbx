@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   addHostMcpRpc,
   cancelHostRpc,
@@ -58,8 +58,6 @@ export function registerHostHandlers(
   spawnLogin: LoginSpawner,
   /** Every repository's MCP servers (plugin settings, `hostMcp`). */
   mcpChoices: () => Promise<Record<string, string[]>>,
-  /** Called with this daemon's API on each `hosts.reconcile` (the old model's retirement needs it). */
-  onApi: (paseo: PluginHandlerContext["paseo"]) => void = () => undefined,
 ): void {
   server.handle(getOperationRpc, ({ id }) => getOperation(id));
   server.handle(dockerStatusRpc, async () => {
@@ -109,7 +107,6 @@ export function registerHostHandlers(
   });
   server.handle(reconcileHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
-    onApi(paseo);
     return { watching: observer.watching };
   });
   server.handle(startHostRpc, async ({ name }, { paseo }) => {

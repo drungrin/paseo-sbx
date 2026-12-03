@@ -38,7 +38,7 @@ With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHR
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. After the upgrade, the plugin archives those agents, turns the providers off, removes the **Sandbox terminal** profile and stops the old VMs. **Sandboxes of the old model**, in **Sandbox hosts**, lists each old sandbox: **Migrate** creates a sandbox host for its workspace and imports its Claude conversations there; **Remove** deletes the old sandbox and its conversations, and with the last one, the old model's leftovers. Old sandboxes stay until you remove them. The old settings go, except the Kubernetes and additional-CLI settings; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
+Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. The upgrade neither migrates nor cleans up anything of that model: before upgrading, archive the old agents and remove the old sandboxes from the old **Docker Sandboxes** screen. What is left otherwise (the old providers and the Sandbox terminal in Paseo's config, the old VMs, the old model's folders) is cleaned by hand, as the README's [Upgrading from the old model](README.md#upgrading-from-the-old-model) describes. The old settings go, except the Kubernetes and additional-CLI settings; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Limits
 

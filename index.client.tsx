@@ -11,7 +11,7 @@ import { SettingsScreen } from "./client/settings-screen";
 /**
  * Beside New workspace: a workspace in its own VM, served by a Paseo inside it. Mounted whenever
  * the sidebar is, it also hands this daemon's API to the plugin (`hosts.reconcile`), which needs
- * it to stop idle sandbox hosts, archive emptied ones and retire the old model.
+ * it to stop idle sandbox hosts and archive emptied ones.
  */
 function NewSandboxItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const reconcile = useRpc(reconcileHostsRpc);

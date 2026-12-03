@@ -23,7 +23,6 @@ import {
   stopHostRpc,
   unpublishHostPortRpc,
 } from "../shared/hosts";
-import { listOldSandboxesRpc, migrateOldSandboxRpc, migrationSchema, removeOldSandboxRpc } from "../shared/legacy";
 import { getOperationRpc, type OperationView } from "../shared/operations";
 import { sandboxSettings, type SandboxSettings } from "../shared/settings";
 
@@ -322,39 +321,5 @@ export function useUnpublishHostPort() {
   return useMutation({
     mutationFn: async (input: PortInput) => awaitOperation(await unpublish(input)),
     onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
-  });
-}
-
-/** The old model's sandboxes left on this host; polled while a Migrate or Remove runs. */
-export function useOldSandboxes() {
-  const list = useRpc(listOldSandboxesRpc);
-  return useQuery({
-    queryKey: ["old-sandboxes"],
-    queryFn: () => list({}),
-    refetchInterval: (query) => (query.state.data?.sandboxes.some((sandbox) => sandbox.busy) ? 3000 : 30_000),
-  });
-}
-
-/** Migrates an old sandbox into a new sandbox host; can take minutes (creation, then the imports). */
-export function useMigrateOldSandbox() {
-  const migrate = useRpc(migrateOldSandboxRpc);
-  const awaitOperation = useAwaitOperation();
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: async (name: string) => migrationSchema.parse(await awaitOperation(await migrate({ name }))),
-    onSettled: () => {
-      void client.invalidateQueries({ queryKey: ["old-sandboxes"] });
-      invalidateHost(client);
-    },
-  });
-}
-
-export function useRemoveOldSandbox() {
-  const remove = useRpc(removeOldSandboxRpc);
-  const awaitOperation = useAwaitOperation();
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: async (name: string) => awaitOperation(await remove({ name })),
-    onSettled: () => void client.invalidateQueries({ queryKey: ["old-sandboxes"] }),
   });
 }
