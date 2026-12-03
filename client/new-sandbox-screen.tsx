@@ -312,7 +312,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               key={record.name}
               first={index === 0}
               title={`${baseName(record.source)}/${record.branch}`}
-              detail={`All its workspaces were archived · staging clone: ${record.staging}`}
+              detail={`All its workspaces were archived · staging clone: ${record.staging}${record.error ? ` · ${record.error}` : ""}`}
               aside={
                 <>
                   <Button label="Restore" small busy={busy(start, record.name)} onPress={() => startAndOpen(record.name)} theme={theme} />
@@ -332,8 +332,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           <Note theme={theme}>Restore starts the VM and opens the workspace on its clone again, with its agents' history.</Note>
         </Section>
       ) : null}
-      {start.error ? <Note tone="danger" theme={theme}>{errorMessage(start.error)}</Note> : null}
-      {stop.error ? <Note tone="danger" theme={theme}>{errorMessage(stop.error)}</Note> : null}
+      {start.error ? (
+        <Note tone="danger" theme={theme}>
+          Starting {start.variables}: {errorMessage(start.error)}
+        </Note>
+      ) : null}
+      {stop.error ? (
+        <Note tone="danger" theme={theme}>
+          Stopping {stop.variables}: {errorMessage(stop.error)}
+        </Note>
+      ) : null}
       {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
     </Frame>
   );

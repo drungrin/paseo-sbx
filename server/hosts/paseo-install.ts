@@ -56,7 +56,19 @@ function stampOf(installRoot: string): RuntimeStamp {
  * install changes (path, Paseo version or node binary), by swapping its folders inside the
  * directory, so every VM sees the new version the next time B starts. Returns the directory.
  */
-export async function syncPaseoRuntime(paths: HostPaths, installRoot: string): Promise<{ dir: string; changed: boolean }> {
+export function syncPaseoRuntime(paths: HostPaths, installRoot: string): Promise<{ dir: string; changed: boolean }> {
+  // One sync at a time: plugin start and a creation may both find the copy out of date.
+  const run = syncing.then(() => syncNow(paths, installRoot));
+  syncing = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+let syncing: Promise<void> = Promise.resolve();
+
+async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: string; changed: boolean }> {
   const dir = paths.paseoRuntime;
   mkdirSync(dirname(dir), { recursive: true });
   // The first layout was a link to the install.

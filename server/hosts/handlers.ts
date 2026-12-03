@@ -85,6 +85,15 @@ export function registerHostHandlers(server: PluginServerContext, deps: HostDeps
  * again. Returns once they are started; a failure stays with its host.
  */
 export async function startHostRuntime(deps: HostDeps): Promise<void> {
+  // Before anything awaits: once RPCs can run, a provisioning record may be a live creation.
+  for (const record of listRecords(deps.paths)) {
+    if (record.state !== "provisioning" || isCreating(record.name)) continue;
+    try {
+      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+    } catch (error) {
+      console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
+    }
+  }
   try {
     const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall());
     if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's install`);
@@ -94,11 +103,7 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
   // One host's trouble stays with it: the rest of the plugin starts anyway.
   for (const record of listRecords(deps.paths)) {
     try {
-      if (record.state === "provisioning") {
-        updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
-      } else {
-        resumeHosts(deps, [record]);
-      }
+      resumeHosts(deps, [record]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }

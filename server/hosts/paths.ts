@@ -18,8 +18,9 @@ export interface HostPaths {
   /** One JSON record per sandbox host. */
   recordsDir: string;
   /**
-   * Link to this daemon's Paseo install (node + @getpaseo/cli), mounted read-only in every VM. Its
-   * name ends without a digit: sbx 0.54 mounts `<path ending in .0>:ro` writable.
+   * Copy of this daemon's Paseo install (node + @getpaseo/cli), kept by `syncPaseoRuntime` and
+   * mounted read-only in every VM. Its name ends without a digit: sbx 0.54 mounts
+   * `<path ending in .0>:ro` writable.
    */
   paseoRuntime: string;
   locksDir: string;

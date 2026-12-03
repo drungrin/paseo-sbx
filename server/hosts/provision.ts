@@ -344,8 +344,8 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
  * An archived host also has its clone's workspace opened again (B brings back the archived one, with
  * its agents' history; seen with Paseo 0.18.2), since none is left open. Only a complete
  * host starts: one whose creation or removal failed is removed and created again. If this Start
- * brought B up and a step fails, B is stopped (no restarts in the background) and the record keeps
- * the error; a B that was already running is left as it was.
+ * brought the host up and a step fails, it is taken down again (B, the VM, the registration) and
+ * keeps its state, with the error; a B that was already running is left as it was.
  */
 export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -355,11 +355,12 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
   const wasRunning = deps.daemons.isRunning(name);
+  const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;
   try {
     deps.daemons.start(record);
     await deps.waitHealthy(record.port);
-    await hosts.update(record.registrationId, { enabled: true });
+    await hosts.update(registrationId, { enabled: true });
     if (record.state === "archived") {
       await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);
       const b = await hosts.client(record.serverId);
@@ -371,12 +372,32 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     }
   } catch (error) {
     if (!wasRunning) {
-      deps.daemons.stop(name);
-      updateRecord(deps.paths, name, { error: `starting it: ${message(error)}` });
+      // `sbx exec` started the VM and B in it: a stopped or archived host goes back down.
+      const left = await takeDown(deps, hosts, name, registrationId);
+      updateRecord(deps.paths, name, { error: [`starting it: ${message(error)}`, ...left].join("; ") });
     }
     throw error;
   }
   return updateRecord(deps.paths, name, { state: "active", workspaceId, error: null });
+}
+
+/** Stops B, the VM and the registration, as far as it can; returns what it could not do. */
+async function takeDown(deps: HostDeps, hosts: HostsApi, name: string, registrationId: string | null): Promise<string[]> {
+  const left: string[] = [];
+  deps.daemons.stop(name);
+  try {
+    await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 });
+  } catch (error) {
+    left.push(`stopping the VM: ${message(error)}`);
+  }
+  if (registrationId) {
+    try {
+      await hosts.update(registrationId, { enabled: false });
+    } catch (error) {
+      left.push(`disabling its registration: ${message(error)}`);
+    }
+  }
+  return left;
 }
 
 /**

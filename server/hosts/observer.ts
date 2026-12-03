@@ -48,7 +48,11 @@ export class HostObserver {
   /** Gives the observer this daemon's API; the first call starts it. */
   attach(hosts: HostsApi): void {
     this.hosts = hosts;
-    if (!this.timer) this.timer = setInterval(() => void this.tick(), this.intervalMs);
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        this.tick().catch((error) => this.log(`watching the sandbox hosts: ${error instanceof Error ? error.message : error}`));
+      }, this.intervalMs);
+    }
   }
 
   get watching(): boolean {
@@ -105,9 +109,11 @@ export class HostObserver {
     this.emptySince.delete(name);
     this.idleSince.delete(name);
     try {
-      // An operation like the user's own Stop: it waits for nothing else on this host to run.
+      // An operation like the user's own Stop: while another one runs on this host it fails as
+      // busy, and the wait starts over.
       const view = await runOperation("stop-host", name, () => stopHost(this.deps, hosts, name, to));
-      this.log(`${name}: ${to === "archived" ? "archiving: no workspace left on it" : "stopping: no agent left on it"} (${view.status})`);
+      const what = to === "archived" ? "archiving: no workspace left on it" : "stopping: no agent left on it";
+      this.log(`${name}: ${what} (${view.status}${view.error ? `: ${view.error}` : ""})`);
     } catch (error) {
       this.log(`${name}: could not stop it: ${error instanceof Error ? error.message : error}`);
     }

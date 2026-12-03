@@ -467,6 +467,14 @@ describe("Paseo install", () => {
     expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
   });
 
+  it("syncs the copy once when asked twice at the same time", async () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
+    expect(results.map((result) => result.changed)).toEqual([true, false]);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
+    expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
+  });
+
   it("keeps a copy of the install that follows it, under a name sbx mounts correctly", async () => {
     // The first layout was a link to the install.
     mkdirSync(dirname(paths.paseoRuntime), { recursive: true });
@@ -857,12 +865,18 @@ exec "${realGit}" "$@"
     expect((await stopHost(deps, hostsApi, "paseo-host-app-0123abcd", "archived")).workspaceId).toBeNull();
   });
 
-  it("starts an archived host with a new workspace on its clone", async () => {
-    const opened: unknown[] = [];
+  it("starts an archived host: registration enabled, online, then its workspace opened again", async () => {
+    const steps: string[] = [];
+    hostsApi.status = "offline";
+    hostsApi.update = async (...args: unknown[]) => {
+      steps.push(`update ${JSON.stringify(args)}`);
+      hostsApi.status = "online";
+      return {} as never;
+    };
     hostsApi.client = (async () => ({
       workspaces: {
         async open(input: unknown) {
-          opened.push(input);
+          steps.push(`open ${JSON.stringify(input)}`);
           return { id: "ws_2" };
         },
       },
@@ -871,8 +885,46 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
     const started = await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
     expect(started).toMatchObject({ state: "active", workspaceId: "ws_2" });
-    expect(opened).toEqual([{ cwd: record().staging }]);
+    expect(steps).toEqual([`update ["hst_1",{"enabled":true}]`, `open {"cwd":"${record().staging}"}`]);
     expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  it("takes a host whose Start failed down again, keeping its state", async () => {
+    const updates: unknown[] = [];
+    hostsApi.update = async (...args: unknown[]) => {
+      updates.push(args);
+      return {} as never;
+    };
+    hostsApi.client = (async () => {
+      throw new Error("B is not answering");
+    }) as never;
+    writeRecord(paths, record({ state: "archived", registrationId: "hst_1", serverId: "srv_b" }));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/not answering/);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "archived", error: expect.stringContaining("not answering") });
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(updates.at(-1)).toEqual(["hst_1", { enabled: false }]);
+
+    calls.length = 0;
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    deps.waitHealthy = async () => {
+      throw new Error("no answer");
+    };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/no answer/);
+    expect(calls).toContainEqual(["stop", "paseo-host-app-0123abcd"]);
+    expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("stopped");
+  });
+
+  it("leaves a creation that started meanwhile alone at plugin start", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    let healthy!: () => void;
+    deps.waitHealthy = () => new Promise<void>((resolve) => (healthy = resolve));
+    const creation = createHost(deps, hostsApi, { source: repo });
+    await vi.waitFor(() => expect(healthy).toBeTypeOf("function"));
+    await startHostRuntime(deps);
+    const name = nameOf();
+    expect(readRecord(paths, name)?.state).toBe("provisioning");
+    healthy();
+    await expect(creation).resolves.toMatchObject({ record: { state: "active" } });
   });
 
   it("marks an interrupted creation failed, refreshes the Paseo copy and resumes active hosts at start", async () => {
@@ -937,6 +989,25 @@ exec "${realGit}" "$@"
       await never.tick(0);
       await never.tick(10 * 60 * 60_000);
       expect(readRecord(paths, "paseo-host-app-0123abcd")?.state).toBe("active");
+    });
+
+    it("keeps watching when a round fails", async () => {
+      vi.useFakeTimers();
+      writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b" }));
+      const logged: string[] = [];
+      const observer = new HostObserver(
+        deps,
+        async () => {
+          throw new Error("settings are invalid");
+        },
+        async () => ({ workspaces: 1, agents: 0 }),
+        60_000,
+        (message) => logged.push(message),
+      );
+      observer.attach(hostsApi);
+      await vi.advanceTimersByTimeAsync(60_000);
+      observer.stop();
+      expect(logged).toEqual(["watching the sandbox hosts: settings are invalid"]);
     });
 
     it("leaves a host it cannot reach alone", async () => {
