@@ -15,13 +15,13 @@ Leaving the screen loses nothing; **Cancel** undoes a creation.
 
 **Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and four sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
 
-A host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone.
+Once the app has loaded the sidebar since the plugin started, a host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone.
 
 Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>` to the staging clone (shown in **Details**). Run `git fetch sandbox-<sandbox>` there, then fetch from the staging clone in your repository.
 
 ## What crosses the VM's boundary
 
-- The port of the VM's Paseo, published on this host's `127.0.0.1` only, protected by a password generated in the VM and kept only in your daemon's registration.
+- The port of the VM's Paseo, published on this host's `127.0.0.1` only, protected by a password generated in the VM (it stays there, in a file B reads) and kept on this host only in your daemon's registration.
 - The Paseo copy and the staging clone, both read-only. No other folder of this host is mounted.
 - Network destinations: everything is denied except the agent kit's own destinations, your Claude gateway and the repository's rules.
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to requests for the service's hosts. Your gateway's token is stored this way for each sandbox.
@@ -34,11 +34,11 @@ The plugin's sbx instance is its own: its sandboxes, settings, network policy, s
 
 Requires a Linux host with `sbx` (developed with 0.54) and Paseo 0.18 or later, with the daemon running from an npm install of `@getpaseo/cli`: each VM runs a copy of that install. The first time, open **New sandbox workspace** and press **Sign in to Docker**: open Docker's page here or on another device, check the code and confirm. That sign-in is the plugin instance's own; your own `sbx login` does not count. The first creation downloads sbx's Claude kit image (about 1.6 GB with sbx 0.54).
 
-With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. Otherwise store an `anthropic` secret for the sandbox in its **Secrets**.
+With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Otherwise store an `anthropic` secret for the sandbox in its **Secrets**.
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. After the upgrade, the plugin archives those agents, turns the providers off, removes the **Sandbox terminal** profile and stops the old VMs. **Sandboxes of the old model**, in **Sandbox hosts**, lists each old sandbox: **Migrate** creates a sandbox host for its workspace and imports its Claude conversations there; **Remove** deletes the old sandbox and its conversations, and with the last one, the old model's leftovers. Old sandboxes stay until you remove them. The old settings go, except the network and MCP settings of sandbox hosts and the Kubernetes and additional-CLI settings.
+Versions before sandbox hosts ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. After the upgrade, the plugin archives those agents, turns the providers off, removes the **Sandbox terminal** profile and stops the old VMs. **Sandboxes of the old model**, in **Sandbox hosts**, lists each old sandbox: **Migrate** creates a sandbox host for its workspace and imports its Claude conversations there; **Remove** deletes the old sandbox and its conversations, and with the last one, the old model's leftovers. Old sandboxes stay until you remove them. The old settings go, except the keep-alive, the network and MCP settings of sandbox hosts, and the Kubernetes and additional-CLI settings.
 
 ## Limits
 
