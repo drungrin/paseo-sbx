@@ -185,21 +185,27 @@ function firstLine<T>(file: string, pick: (line: string) => T | null, maxLines =
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     const chunk = Buffer.alloc(64 * 1024);
-    let pending = "";
+    // Bytes of the line under way: decoded once whole, so a long line costs one pass and a
+    // character split between two chunks stays whole.
+    let pending: Buffer[] = [];
     let lines = 0;
     let position = 0;
     for (;;) {
       const read = readSync(fd, chunk, 0, chunk.length, position);
       position += read;
-      pending += chunk.subarray(0, read).toString("utf8");
-      const parts = pending.split("\n");
-      pending = read === 0 ? "" : (parts.pop() ?? "");
-      for (const line of parts) {
+      const bytes = chunk.subarray(0, read);
+      let start = 0;
+      for (let end = bytes.indexOf(10, start); end !== -1 || read === 0; end = bytes.indexOf(10, start)) {
+        if (read === 0 && pending.length === 0) return null;
+        const piece = read === 0 ? Buffer.alloc(0) : bytes.subarray(start, end);
+        const line = Buffer.concat([...pending, piece]).toString("utf8");
+        pending = [];
         const picked = pick(line);
         if (picked !== null) return picked;
-        if (++lines >= maxLines) return null;
+        if (++lines >= maxLines || read === 0) return null;
+        start = end + 1;
       }
-      if (read === 0) return null;
+      pending.push(Buffer.from(bytes.subarray(start)));
     }
   } catch {
     return null;
@@ -580,12 +586,23 @@ export async function migrateOldSandbox(
     if (existing.failed.length === 0) throw new Error(`${name} was already migrated to ${existing.host}`);
     const host = readRecord(deps.hosts.paths, existing.host);
     if (host?.state !== "active") throw new Error(`${existing.host} is not running: start it, then Migrate again`);
+    const listed = (failure: Migration["failed"][number]) =>
+      conversations.find((item) => item.provider === failure.provider && item.id === failure.id);
     const retry = existing.failed.flatMap((failure) => {
-      const conversation = conversations.find((item) => item.provider === failure.provider && item.id === failure.id);
+      const conversation = listed(failure);
       return conversation ? [{ conversation, agentId: failure.agentId }] : [];
     });
+    // One no longer listed was never brought: it stays failed, with why.
+    const missing = existing.failed
+      .filter((failure) => !listed(failure))
+      .map((failure) => ({ ...failure, error: "no longer found in the old sandbox" }));
     const result = await bringConversations(deps, host, retry);
-    const migration: Migration = { ...existing, at: Date.now(), imported: existing.imported + result.imported, failed: result.failed };
+    const migration: Migration = {
+      ...existing,
+      at: Date.now(),
+      imported: existing.imported + result.imported,
+      failed: [...missing, ...result.failed],
+    };
     recordMigration(deps.paths, name, migration);
     return migration;
   }

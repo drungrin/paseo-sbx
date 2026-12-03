@@ -160,11 +160,24 @@ describe("conversations of an old sandbox", () => {
     expect(codexThreads(viaDir, cliCodexSessions(viaDir))).toEqual([]);
   });
 
+  it("keeps a character split between two chunks whole in the cwd", () => {
+    const accented = join(root, "work", "joão");
+    mkdirSync(accented, { recursive: true });
+    const config = join(paths.claudeConfigs, "paseo-app-00000001");
+    const folder = join(config, "projects", claudeProjectDir(accented));
+    mkdirSync(folder, { recursive: true });
+    const prefix = `{"pad":"`;
+    const before = `","cwd":"${join(root, "work", "jo")}`;
+    const pad = "x".repeat(64 * 1024 - Buffer.byteLength(prefix) - Buffer.byteLength(before) - 1);
+    writeFileSync(join(folder, "s-1.jsonl"), `${prefix}${pad}","cwd":"${accented}"}\n`);
+    expect(claudeConversations(config, accented).map((conversation) => conversation.cwd)).toEqual([accented]);
+  });
+
   it("reads a first line longer than a chunk (a pasted image) to its end", () => {
     const config = join(paths.claudeConfigs, "paseo-app-00000001");
     const folder = join(config, "projects", claudeProjectDir(workspace));
     mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "s-1.jsonl"), jsonl({ cwd: workspace, message: { image: "x".repeat(300 * 1024) } }));
+    writeFileSync(join(folder, "s-1.jsonl"), jsonl({ cwd: workspace, message: { image: "x".repeat(3 * 1024 * 1024) } }));
     expect(claudeConversations(config, workspace).map((conversation) => conversation.cwd)).toEqual([workspace]);
   });
 
@@ -290,10 +303,19 @@ describe("migrate", () => {
     };
     await expect(migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", noCreate)).rejects.toThrow("is not running");
     writeRecord(deps(run).hosts.paths, hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"));
-    calls.length = 0;
-    const again = await migrateOldSandbox(deps(async (args, options) => (args.includes("import") ? ok(JSON.stringify({ id: "agent-2" })) : run(args, options))), {} as never, "paseo-app-00000001", noCreate);
+    const reimported: string[] = [];
+    const again = await migrateOldSandbox(
+      deps(async (args, options) => {
+        if (!args.includes("import")) return run(args, options);
+        reimported.push(args.at(-5)!);
+        return ok(JSON.stringify({ id: "agent-2" }));
+      }),
+      {} as never,
+      "paseo-app-00000001",
+      noCreate,
+    );
     expect(again).toMatchObject({ host: "paseo-host-app-0000000a", imported: 2, failed: [], uncommitted: 2 });
-    expect(calls.filter((args) => args.includes("import")).map((args) => args.at(-5))).toEqual([]);
+    expect(reimported).toEqual(["s-2"]);
     await expect(migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", noCreate)).rejects.toThrow("already migrated");
   });
 
@@ -321,6 +343,41 @@ describe("migrate", () => {
     });
     expect(again).toMatchObject({ imported: 1, failed: [] });
     expect(imports).toEqual(["s-1"]);
+  });
+
+  it("keeps a failed conversation failed when it is no longer listed at Retry", async () => {
+    const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    const run = async (args: string[]) => (args.includes("import") ? { code: 1, stdout: "", stderr: "B starting" } : ok());
+    const record = hostRecord("paseo-host-app-0000000a", workspace, "/clone/app");
+    await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => ({ record, uncommitted: 0 }));
+    writeRecord(deps(run).hosts.paths, record);
+    rmSync(join(config, "projects", claudeProjectDir(workspace), "s-1.jsonl"));
+    const again = await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => {
+      throw new Error("not again");
+    });
+    expect(again.failed).toEqual([{ provider: "claude", id: "s-1", agentId: null, error: "no longer found in the old sandbox" }]);
+  });
+
+  it("does not copy through a folder that became a link after it was listed", async () => {
+    const config = oldSandbox("paseo-app-00000001", { "s-1": workspace });
+    const own = join(config, "projects", claudeProjectDir(workspace), "s-1");
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, "result.txt"), "fine");
+    const outside = join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "result.txt"), "private");
+    const copied: string[] = [];
+    const run = async (args: string[], options?: RunOptions) => {
+      if ((args[args.indexOf("-c") + 1] ?? "").includes("base64 -d")) copied.push(Buffer.from(options!.input!, "base64").toString("utf8"));
+      return args.includes("import") ? ok(JSON.stringify({ id: "agent-1" })) : ok();
+    };
+    const migration = await migrateOldSandbox(deps(run), {} as never, "paseo-app-00000001", async () => {
+      rmSync(own, { recursive: true });
+      symlinkSync(outside, own);
+      return { record: hostRecord("paseo-host-app-0000000a", workspace, "/clone/app"), uncommitted: 0 };
+    });
+    expect(migration.failed[0].error).toContain("is reached through a link");
+    expect(copied.some((content) => content.includes("private"))).toBe(false);
   });
 
   it("does not copy a file that became a link after it was listed", async () => {
