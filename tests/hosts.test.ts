@@ -26,7 +26,7 @@ import {
   setInstanceReady,
 } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
-import { hostDetails, isPaseoPort, publishHostPort, unpublishHostPort } from "../server/hosts/dashboard";
+import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, unpublishHostPort } from "../server/hosts/dashboard";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
@@ -105,6 +105,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     ports: [],
     state: "active",
     step: null,
+    recreating: false,
     workspaceId: null,
     error: null,
     createdAt: 1,
@@ -2148,7 +2149,7 @@ exec "${realGit}" "$@"
       expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
       expect(hostsApi.removed).toEqual([]);
       expect(daemons.start).toHaveBeenCalledOnce();
-      expect(readRecord(paths, before.name)).toMatchObject({ state: "active", mix: before.mix, error: null });
+      expect(readRecord(paths, before.name)).toMatchObject({ state: "active", mix: before.mix, error: null, step: null, recreating: false });
     });
 
     it("leaves a failed host with its staging clone when the new VM cannot be built, and Recreate builds it later", async () => {
@@ -2159,7 +2160,7 @@ exec "${realGit}" "$@"
         /Recreate failed: sbx create failed .*no space left.*Recreate again, or Remove/,
       );
       const failed = readRecord(paths, before.name)!;
-      expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null });
+      expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null, recreating: true });
       expect(existsSync(before.staging)).toBe(true);
       expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       // Its new secret went again with the undo.
@@ -2168,7 +2169,52 @@ exec "${realGit}" "$@"
       deps.run = base;
       listed = [];
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
-      expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2 });
+      expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2, recreating: false });
+    });
+
+    it("undoes a Recreate cancelled while its VM is made, and Remove waits for it", async () => {
+      const before = await hostWithWork();
+      const base = deps.run;
+      let removing: Promise<void> | null = null;
+      deps.run = async (args, options) => {
+        if (args[0] !== "create") return base(args, options);
+        calls.push(args);
+        expect(readRecord(paths, before.name)).toMatchObject({ state: "provisioning", recreating: true });
+        removing = removeHost(deps, hostsApi, before.name);
+        removing.catch(() => undefined);
+        cancelCreation(before.name);
+        return { code: 1, stdout: "", stderr: "interrupted" };
+      };
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/Recreate was cancelled.*Recreate again, or Remove/);
+      await expect(removing).rejects.toThrow(/still being created/);
+      expect(calls).toContainEqual(["rm", "-f", before.name]);
+      expect(readRecord(paths, before.name)).toMatchObject({ state: "failed", recreating: true, step: null });
+      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+    });
+
+    it("changes nothing when cancelled while it brings the commits in", async () => {
+      const before = await hostWithWork();
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "stopped" });
+      listed = [{ name: before.name, status: "stopped" }];
+      const base = deps.run;
+      deps.run = async (args, options) => {
+        if (args[0] === "exec") {
+          expect(readRecord(paths, before.name)).toMatchObject({ state: "provisioning", step: "Bringing in the VM's commits", recreating: true });
+          cancelCreation(before.name);
+        }
+        return base(args, options);
+      };
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["codex"] })).rejects.toThrow(/Recreate was cancelled: nothing was changed/);
+      expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
+      expect(calls).toContainEqual(["stop", before.name]);
+      expect(readRecord(paths, before.name)).toMatchObject({ state: "stopped", step: null, recreating: false, mix: before.mix });
+    });
+
+    it("refuses a host that failed while being created or removed", async () => {
+      const before = await hostWithWork();
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "failed", error: "removing it" });
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/failed while being created or removed: remove it/);
+      expect(calls.some((args) => args[0] === "rm" || args[0] === "exec")).toBe(false);
     });
 
     it("refuses while it is being created, or without its staging clone", async () => {
@@ -2849,5 +2895,21 @@ describe("Docker sign-in", () => {
     expect(idle.kill).toHaveBeenCalled();
     expect(onSignedIn).toHaveBeenCalledTimes(1);
     expect(onSignedIn).toHaveBeenCalledWith("failed");
+  });
+});
+
+describe("listedSandbox", () => {
+  it("reads a VM's status and resources from sbx's list, keeping whole positive numbers only", async () => {
+    const run: SbxRunner = async () => ({
+      code: 0,
+      stdout: JSON.stringify([
+        { name: "a", status: "running", memory_mib: 4096, cpus: 2 },
+        { name: "b", status: "stopped", memory_mib: 3891.5, cpus: 0 },
+      ]),
+      stderr: "",
+    });
+    expect(await listedSandbox(run, "a")).toEqual({ status: "running", memoryMiB: 4096, cpus: 2 });
+    expect(await listedSandbox(run, "b")).toEqual({ status: "stopped", memoryMiB: null, cpus: null });
+    expect(await listedSandbox(run, "c")).toBeNull();
   });
 });

@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
 import { agentStates, credentialModes, guestProviders, mixOf } from "../server/hosts/agents";
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
-import { badKey, claudeBlocked, keyServices, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
-import { hostAgentsLine, newerVersions, startingMix } from "../client/format";
+import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
 import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
@@ -255,5 +255,27 @@ describe("the agent cards' credential rules", () => {
     expect(badKey(both, listed(false), { openai: "sk-o\nmore" })).toBe(true);
     expect(badKey(["claude"], listed(false), { openai: "sk-o\nmore" })).toBe(false);
     expect(badKey(both, listed(false), keys)).toBe(false);
+  });
+});
+
+describe("Recreate on the client", () => {
+  const credentials = (gateway: boolean): AgentCredentials => ({ gateway, gatewayError: null, global: [] });
+
+  it("says which of a host's own secrets go on a chosen agent's card, and which in Secrets", () => {
+    const own = ["openai", "anthropic", "github"];
+    const rows: Array<[string[], AgentCredentials, string[], string[]]> = [
+      [["claude", "codex"], credentials(true), ["openai"], ["anthropic", "github"]],
+      [["claude", "codex"], credentials(false), ["openai", "anthropic"], ["github"]],
+      [["claude"], credentials(true), [], ["openai", "anthropic", "github"]],
+    ];
+    for (const [mix, known, onCards, others] of rows) expect(ownSecretsAdvice(own, mix, known)).toEqual({ onCards, others });
+  });
+
+  it("applies to a host not being created, and to a failed one only when Recreate failed it", () => {
+    expect(recreatable({ state: "active", recreating: false })).toBe(true);
+    expect(recreatable({ state: "stopped", recreating: false })).toBe(true);
+    expect(recreatable({ state: "provisioning", recreating: true })).toBe(false);
+    expect(recreatable({ state: "failed", recreating: true })).toBe(true);
+    expect(recreatable({ state: "failed", recreating: false })).toBe(false);
   });
 });

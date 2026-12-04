@@ -70,7 +70,7 @@ export function InProgressSection({
               />
             ) : (
               <>
-                {onDetails ? <Button label="Details" small onPress={() => onDetails(record.name)} theme={theme} /> : null}
+                {onDetails && record.recreating ? <Button label="Details" small onPress={() => onDetails(record.name)} theme={theme} /> : null}
                 <ConfirmButton
                   label="Remove"
                   confirmLabel="Remove what is left"

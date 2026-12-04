@@ -1,18 +1,15 @@
 import { useState } from "react";
 import { Text } from "react-native";
-import { CATALOG } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
-import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
+import { badKey, claudeBlocked, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
-import { baseName, errorMessage, startingMix } from "./format";
+import { baseName, errorMessage, recreatable, startingMix } from "./format";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 import { Actions, Button, ConfirmButton, Note, Section, text, type Theme } from "./kit";
 
 /** How to keep a host's own secrets through Recreate: an agent's key on its card, the others in Secrets after. */
-function ownAdvice(own: readonly string[]): string {
-  const agents = new Set(CATALOG.flatMap((agent) => (agent.credential ? [agent.credential.service] : [])));
-  const onCards = own.filter((service) => agents.has(service));
-  const others = own.filter((service) => !agents.has(service));
+function ownAdvice(own: readonly string[], mix: readonly string[], known: AgentCredentials | undefined): string {
+  const { onCards, others } = ownSecretsAdvice(own, mix, known);
   return [
     onCards.length > 0 ? ` Type ${onCards.join(" and ")} again on its agent's card to keep it.` : "",
     others.length > 0 ? ` Store ${others.join(", ")} again in Secrets once it is recreated.` : "",
@@ -31,7 +28,7 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
   const recreate = useRecreateHost();
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
-  const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && record.state !== "provisioning";
+  const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && recreatable(record);
   const own = secrets.data?.sandbox ?? [];
 
   function submit() {
@@ -61,7 +58,7 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
           "• Uncommitted work in the VM. Its commits come into the staging clone first; if a branch there moved apart from the VM's, nothing changes.",
           "• B's agents and their history.",
           own.length > 0
-            ? `• This host's own secrets: ${own.join(", ")}.${ownAdvice(own)}`
+            ? `• This host's own secrets: ${own.join(", ")}.${ownAdvice(own, mix, known)}`
             : secrets.data
               ? "• This host's own secrets: it has none."
               : "• This host's own secrets, if it has any.",
@@ -71,6 +68,9 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
         Made again for the new VM: the Claude gateway (with Claude), the repository's MCP servers and network rules, and the ports
         published on this host.
       </Note>
+      {record.state === "failed" && !record.recreating ? (
+        <Note tone="warning" theme={theme}>This host failed while being created or removed: Remove it, then create it again.</Note>
+      ) : null}
       {secrets.error ? <Note tone="warning" theme={theme}>{`This host's secrets could not be listed: ${errorMessage(secrets.error)}`}</Note> : null}
       <Actions>
         <ConfirmButton

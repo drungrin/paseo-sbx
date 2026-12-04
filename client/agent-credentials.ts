@@ -35,3 +35,12 @@ export function typedSecrets(mix: readonly string[], credentials: AgentCredentia
 export function badKey(mix: readonly string[], credentials: AgentCredentials | undefined, keys: Record<string, string>): boolean {
   return keyServices(mix, credentials).some((service) => /[\r\n]/.test((keys[service] ?? "").trim()));
 }
+
+/**
+ * A host's own secrets through Recreate: those a chosen agent's card asks for can be typed there
+ * again; the others are stored again in Secrets once it is recreated.
+ */
+export function ownSecretsAdvice(own: readonly string[], mix: readonly string[], credentials: AgentCredentials | undefined) {
+  const cards = new Set(keyServices(mix, credentials));
+  return { onCards: own.filter((service) => cards.has(service)), others: own.filter((service) => !cards.has(service)) };
+}

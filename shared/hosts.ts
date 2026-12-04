@@ -42,14 +42,17 @@ export const hostRecordSchema = z.object({
    * the catalog: they run sbx's `claude` workload, with Claude only ("Claude (old base)").
    */
   workload: z.string().nullable().default(null),
-  /** The agents' mixins it was created with, as the catalog pinned them then. Never changed in place: Recreate builds a new VM. */
+  /** The agents' mixins its VM was made with (creation or Recreate), as the catalog pinned them then. Never changed in place. */
   mix: z.array(z.object({ id: z.string(), ref: z.string(), version: z.string() })).default([]),
   /**
-   * Which agents of its mix B offers, decided once at creation: on with a credential (or, for
-   * Claude, the gateway), else off, with why.
+   * Which agents of its mix B offers, decided when its VM was made (creation or Recreate): on with a
+   * credential (or, for Claude, the gateway), else off, with why.
    */
   agents: z.array(z.object({ id: z.string(), enabled: z.boolean(), reason: z.string().nullable() })).default([]),
-  /** The VM's memory and CPUs as asked at creation (null: sbx's default), which Recreate keeps. */
+  /**
+   * The VM's memory and CPUs as asked at creation (null: sbx's default), which Recreate keeps. A host
+   * from before they were recorded gets what `sbx ls` reported at its first Recreate.
+   */
   memoryMiB: z.number().int().nullable().default(null),
   cpus: z.number().int().nullable().default(null),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
@@ -69,6 +72,11 @@ export const hostRecordSchema = z.object({
   state: z.enum(["provisioning", "active", "stopped", "archived", "failed"]),
   /** What a creation (or Recreate) is doing now; only meaningful while provisioning. */
   step: z.string().nullable().default(null),
+  /**
+   * A Recreate is under way or did not finish: a failed host with it is rebuilt by Recreate again
+   * (its staging clone holds the VM's commits); one a creation or Remove left failed is not.
+   */
+  recreating: z.boolean().default(false),
   /** The workspace the creation opened on B. */
   workspaceId: z.string().nullable().default(null),
   error: z.string().nullable(),

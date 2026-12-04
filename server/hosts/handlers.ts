@@ -287,7 +287,12 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
   for (const record of listRecords(deps.paths)) {
     if (record.state !== "provisioning" || isCreating(record.name)) continue;
     try {
-      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+      updateRecord(deps.paths, record.name, {
+        state: "failed",
+        error: record.recreating
+          ? "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove"
+          : "the plugin stopped while creating it",
+      });
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }

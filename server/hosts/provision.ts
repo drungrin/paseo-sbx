@@ -419,6 +419,7 @@ export async function createHost(
       ports: [],
       state: "provisioning",
       step: "Cloning the repository",
+      recreating: false,
       workspaceId: null,
       error: null,
       createdAt: now(),
@@ -512,7 +513,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
   if (isCreating(name)) throw new Error(`sandbox host ${name} is still being created: cancel it first`);
   // Failed before the first destructive step: if the plugin stops midway, its next start does not
   // bring B back for a half-removed host, and another Remove finishes it.
-  updateRecord(deps.paths, name, { state: "failed", error: "removing it" });
+  updateRecord(deps.paths, name, { state: "failed", error: "removing it", recreating: false });
   deps.daemons.stop(name);
   try {
     if (record.registrationId) {
@@ -559,6 +560,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
   if (isCreating(name) || record.state === "provisioning") throw new Error(`sandbox host ${name} is being created: wait for it, or cancel it`);
+  // A failed creation or Remove is finished with Remove: Recreate would bring back a host its user
+  // was removing, or build one whose clone never reached its branch.
+  if (record.state === "failed" && !record.recreating) throw new Error(`sandbox host ${name} failed while being created or removed: remove it`);
   if (!existsSync(record.staging)) throw new Error(`the staging clone ${record.staging} is gone: nothing to build from, remove the host`);
   const mix = mixOf(input.agents);
   const gateway = mix.some((agent) => agent.provider === "claude") ? deps.readGateway() : null;
@@ -569,35 +573,40 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
 
-  // 1. Its commits, while nothing is lost yet.
-  const listed = await listedSandbox(deps.run, name);
-  deps.daemons.stop(name);
-  if (listed) {
-    // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
-    const started = listed.status !== "running";
-    try {
-      if (started) await sbxOk(deps.run, ["exec", name, "true"], "start the VM to read its commits", { timeoutMs: 180_000 });
-      ensureSbxStateLink(deps.paths);
-      await saveSandboxCommits(record.staging, name, hostSbxEnv(deps.paths));
-    } catch (error) {
-      if (record.state === "active") deps.daemons.start(record);
-      else if (started) {
-        await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 }).catch((stopping: unknown) => {
-          console.warn(`[paseo-sbx] ${name}: stopping the VM again: ${message(stopping)}`);
-        });
-      }
-      throw new Error(`Nothing was changed: ${message(error)}`);
-    }
-  }
-
-  // 2 and 3, as a creation: Cancel applies, and Remove waits.
+  // As a creation from here: its steps show, Cancel applies, and Remove waits.
   const controller = new AbortController();
   const signal = controller.signal;
   creating.set(name, controller);
   try {
+    // 1. Its commits, while nothing is lost yet.
+    const listed = await listedSandbox(deps.run, name);
+    updateRecord(deps.paths, name, { state: "provisioning", step: "Bringing in the VM's commits", recreating: true });
+    deps.daemons.stop(name);
+    if (listed) {
+      // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
+      const started = listed.status !== "running";
+      try {
+        if (started) await sbxOk(deps.run, ["exec", name, "true"], "start the VM to read its commits", { timeoutMs: 180_000, signal });
+        ensureSbxStateLink(deps.paths);
+        await saveSandboxCommits(record.staging, name, hostSbxEnv(deps.paths), signal);
+        if (signal.aborted) throw new Cancelled();
+      } catch (error) {
+        // Back as it was: the host's state, its B if it ran, its VM stopped if it was.
+        updateRecord(deps.paths, name, { state: record.state, step: null, recreating: record.recreating });
+        if (record.state === "active") deps.daemons.start(record);
+        else if (started) {
+          await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 }).catch((stopping: unknown) => {
+            console.warn(`[paseo-sbx] ${name}: stopping the VM again: ${message(stopping)}`);
+          });
+        }
+        throw new Error(signal.aborted ? "Recreate was cancelled: nothing was changed" : `Nothing was changed: ${message(error)}`);
+      }
+    }
+
+    // 2 and 3.
     const memoryMiB = record.memoryMiB ?? listed?.memoryMiB ?? null;
     const cpus = record.cpus ?? listed?.cpus ?? null;
-    let current = updateRecord(deps.paths, name, { state: "provisioning", step: "Removing the old VM", error: null, repository, memoryMiB, cpus });
+    let current = updateRecord(deps.paths, name, { step: "Removing the old VM", error: null, repository, memoryMiB, cpus });
     const step = (label: string) => {
       if (signal.aborted) throw new Cancelled();
       current = updateRecord(deps.paths, name, { step: label });
@@ -652,7 +661,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       } catch (caught) {
         error = `ports not published again: ${message(caught)}`;
       }
-      current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error });
+      current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error, recreating: false });
       await catchUp(deps, name, repository, built.rules, servers, gateway?.rule ?? null);
       return readRecord(deps.paths, name) ?? current;
     } catch (caught) {

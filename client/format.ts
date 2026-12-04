@@ -54,3 +54,8 @@ export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "ag
     })
     .join("\n");
 }
+
+/** Recreate applies to a host that is not being created, and, failed, only to a failed Recreate. */
+export function recreatable(record: Pick<HostRecord, "state" | "recreating">): boolean {
+  return record.state !== "provisioning" && (record.state !== "failed" || record.recreating);
+}
