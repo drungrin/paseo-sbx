@@ -46,7 +46,7 @@ export function checkSecrets(mix: readonly CatalogAgent[], gateway: boolean, sec
 /**
  * How sbx gave each service's credential to the VM at creation (`SBX_CRED_<SERVICE>_MODE`, as
  * read: `apikey`, `oauth`, `none`): the mixins' install hooks read it once then, and set up their
- * agent for it or for a sign-in inside the VM. A service sbx sets no mode for reads as `none`.
+ * agent for it or for a sign-in inside the VM. A service sbx sets no mode for reads as "".
  */
 export async function credentialModes(run: SbxRunner, sandbox: string, services: readonly string[]): Promise<Record<string, string>> {
   const modes: Record<string, string> = {};
@@ -57,7 +57,8 @@ export async function credentialModes(run: SbxRunner, sandbox: string, services:
     const match = /^SBX_CRED_([A-Z0-9_]+)_MODE=(.*)$/.exec(line.trim());
     if (match) found.set(match[1], match[2]);
   }
-  for (const service of services) modes[service] = found.get(service.toUpperCase().replace(/[^A-Z0-9]/g, "_")) || "none";
+  // sbx 0.54 sets `none` itself: a variable it did not set at all is not read as "no key".
+  for (const service of services) modes[service] = found.get(service.toUpperCase().replace(/[^A-Z0-9]/g, "_")) ?? "";
   return modes;
 }
 
@@ -71,14 +72,16 @@ export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, 
   return mix.map((agent) => {
     if (!agent.credential || usesGateway(agent, gateway)) return { id: agent.id, enabled: true, reason: null };
     const { label } = agent.credential;
-    const mode = modes[agent.credential.service] ?? "none";
+    const mode = modes[agent.credential.service] ?? "";
     if (mode === "apikey") return { id: agent.id, enabled: true, reason: null };
     const reason =
       mode === "none"
         ? `no ${label} when it was created`
         : mode === "oauth"
           ? "its stored credential is a sign-in, which this version does not offer yet"
-          : `sbx gave its credential as "${mode}", which this version does not know`;
+          : mode === ""
+            ? "sbx did not say how it gave its credential"
+            : `sbx gave its credential as "${mode}", which this version does not know`;
     return { id: agent.id, enabled: false, reason };
   });
 }

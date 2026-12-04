@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Text } from "react-native";
+import { catalogAgent } from "../shared/catalog";
 import { SECRET_SERVICES, type HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
@@ -7,6 +8,12 @@ import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-qu
 
 type Service = (typeof SECRET_SERVICES)[number];
 const COMMON = ["github", "openai", "anthropic"] as const;
+
+/** The services whose global key this host's agents use (`openai` for a host from before the catalog). */
+function globalServices(record: HostRecord): string[] {
+  const services = record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []);
+  return services.length > 0 ? services : ["openai"];
+}
 
 /**
  * A sandbox host's service secrets: the ones stored for it (with Remove), the global ones that apply
@@ -77,9 +84,11 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
         />
       ))}
       <Note theme={theme}>Global secrets of the sandbox hosts' sbx apply to every sandbox host.</Note>
-      {secrets.data ? (
-        <Code value={`${secrets.data.instanceEnv} sbx secret set openai`} theme={theme} />
-      ) : null}
+      {secrets.data
+        ? globalServices(record).map((service) => (
+            <Code key={service} value={`${secrets.data!.instanceEnv} sbx secret set ${service}`} theme={theme} />
+          ))
+        : null}
       <Note theme={theme}>
         Run it in a terminal on this host to store a global key (the variables point sbx at the sandbox hosts' instance).
       </Note>

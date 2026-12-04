@@ -4,7 +4,7 @@ import { View } from "react-native";
 import { DEFAULT_MIX, knownMix } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
-import { AgentPicker, keyServices } from "./agent-picker";
+import { AgentPicker, claudeBlocked, keyServices } from "./agent-picker";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
@@ -57,6 +57,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [remembered, setRemembered] = useState<string | null>(null);
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
+  const known = credentials.isError ? "failed" : credentials.data;
   const create = useCreateHost();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
@@ -90,7 +91,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     !sameAsBase &&
     mix !== null &&
     mix.length > 0 &&
-    !Object.values(keys).some((key) => /[\r\n]/.test(key.trim())) &&
+    !claudeBlocked(mix, known) &&
+    !keyServices(mix, known).some((service) => /[\r\n]/.test((keys[service] ?? "").trim())) &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
 
@@ -115,7 +117,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   function submit() {
     if (!ready || source === null || base === null || mix === null) return;
-    const services = keyServices(mix, credentials.data);
+    const services = keyServices(mix, known);
     const secrets = services.flatMap((service) => (keys[service]?.trim() ? [{ service, value: keys[service].trim() }] : []));
     create.mutate(
       {
@@ -233,12 +235,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               onMix={setMix}
               keys={keys}
               onKeys={setKeys}
-              credentials={credentials.isError ? "failed" : credentials.data}
+              credentials={known}
               theme={theme}
             />
           )}
           {mix !== null && mix.length === 0 ? <Note tone="warning" theme={theme}>Choose at least one agent.</Note> : null}
-          {credentials.error ? <Note tone="warning" theme={theme}>{`Stored secrets could not be listed: ${errorMessage(credentials.error)}`}</Note> : null}
+          {credentials.error || credentials.data?.globalError ? (
+            <Note tone="warning" theme={theme}>
+              {`Stored secrets could not be listed: ${credentials.error ? errorMessage(credentials.error) : credentials.data?.globalError}`}
+            </Note>
+          ) : null}
           <Note theme={theme}>Each sandbox host keeps the agents it was created with; this choice is kept for this repository's next one.</Note>
         </Section>
       ) : null}

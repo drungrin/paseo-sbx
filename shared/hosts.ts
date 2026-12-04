@@ -130,7 +130,9 @@ export const agentCredentialsRpc = defineRpc({
     gateway: z.boolean(),
     /** Why the Claude settings could not be read: a host with Claude cannot be created until fixed. */
     gatewayError: z.string().nullable(),
-    global: z.array(z.string()),
+    /** The global secrets' services; null when they could not be listed (`globalError`). */
+    global: z.array(z.string()).nullable(),
+    globalError: z.string().nullable(),
   }),
 });
 

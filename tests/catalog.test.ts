@@ -82,7 +82,7 @@ describe("the catalog script's checks", () => {
 });
 
 describe("agents of a host", () => {
-  it("reads how sbx gave each credential, none when it set no mode", async () => {
+  it("reads how sbx gave each credential, and nothing when it set no mode", async () => {
     const modes = await credentialModes(
       async (args) => {
         expect(args.slice(0, 2)).toEqual(["exec", "s"]);
@@ -91,7 +91,7 @@ describe("agents of a host", () => {
       "s",
       ["openai", "google", "anthropic"],
     );
-    expect(modes).toEqual({ openai: "apikey", google: "weird", anthropic: "none" });
+    expect(modes).toEqual({ openai: "apikey", google: "weird", anthropic: "" });
     await expect(credentialModes(async () => ({ code: 1, stdout: "", stderr: "" }), "s", [])).resolves.toEqual({});
   });
 
@@ -123,6 +123,8 @@ describe("agents of a host", () => {
       { id: "claude", enabled: false, reason: "its stored credential is a sign-in, which this version does not offer yet" },
       { id: "codex", enabled: false, reason: 'sbx gave its credential as "api_key", which this version does not know' },
     ]);
+    // No mode at all is not read as "no key".
+    expect(agentStates(mixOf(["codex"]), {}, false)).toEqual([{ id: "codex", enabled: false, reason: "sbx did not say how it gave its credential" }]);
   });
 });
 
@@ -201,6 +203,8 @@ describe("credential bindings", () => {
     expect(JSON.parse(readFileSync(bindingsFile(paths), "utf8"))).toEqual({ bindings: { anthropic: { apiKey: { domains: ["api.anthropic.com"] } } } });
     writeFileSync(bindingsFile(paths), "bindings:\n  github:\n    apiKey:\n      domains: [api.github.com]\n");
     expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/changed outside the plugin/);
+    writeFileSync(bindingsFile(paths), JSON.stringify({ bindings: ["github"] }));
+    expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/bindings that are not an object/);
     // Nothing to approve: the file is not even read.
     expect(() => approveApiKeys(paths, [])).not.toThrow();
   });

@@ -51,6 +51,9 @@ export function approveApiKeys(paths: Pick<HostPaths, "sbxConfig">, approvals: r
     if (!isObject(parsed)) throw new Error(`${file} is not an object: fix or remove it, then create the sandbox again`);
     current = parsed;
   }
+  if (current.bindings !== undefined && !isObject(current.bindings)) {
+    throw new Error(`${file} has bindings that are not an object: fix or remove it, then create the sandbox again`);
+  }
   const bindings = isObject(current.bindings) ? { ...current.bindings } : {};
   for (const { service, domains } of approvals) bindings[service] = { apiKey: { domains: [...domains] } };
   const next = `${JSON.stringify({ ...current, bindings }, null, 2)}\n`;

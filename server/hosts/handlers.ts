@@ -111,7 +111,15 @@ export function registerHostHandlers(
     } catch (error) {
       gatewayError = error instanceof Error ? error.message : String(error);
     }
-    return { gateway, gatewayError, global: (await listHostSecrets(deps.run, "")).global };
+    // Apart: a failed list must not hide the gateway, or Claude's card would ask for a key the creation refuses.
+    let global: string[] | null = null;
+    let globalError: string | null = null;
+    try {
+      global = (await listHostSecrets(deps.run, "")).global;
+    } catch (error) {
+      globalError = error instanceof Error ? error.message : String(error);
+    }
+    return { gateway, gatewayError, global, globalError };
   });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);

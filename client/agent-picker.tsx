@@ -4,9 +4,15 @@ import { Disclosure, Field, surface, text, tint, toneColor, type Theme, type Ton
 
 /**
  * What New sandbox workspace knows about the credentials: Claude's gateway (or why the Claude
- * settings cannot be read), and the global secrets by service. `failed`: they could not be checked.
+ * settings cannot be read), and the global secrets by service (null: not listed). `failed`: none
+ * of it could be checked.
  */
-export type AgentCredentials = { gateway: boolean; gatewayError: string | null; global: readonly string[] } | "failed";
+export type AgentCredentials = { gateway: boolean; gatewayError: string | null; global: readonly string[] | null } | "failed";
+
+/** Claude is chosen but its settings cannot be read: the creation would be refused. */
+export function claudeBlocked(mix: readonly string[], credentials: AgentCredentials | undefined): boolean {
+  return typeof credentials === "object" && credentials.gatewayError !== null && CATALOG.some((agent) => agent.provider === "claude" && mix.includes(agent.id));
+}
 
 /** The services whose key a sandbox with these agents may be given, Claude's only without a gateway. */
 export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
@@ -33,11 +39,15 @@ function credentialLine(agent: CatalogAgent, credentials: AgentCredentials | und
   if (hasGateway(agent, credentials)) return { text: "Signs in through your Claude gateway.", tone: "success" };
   const approval = `Choosing it lets the sandbox use that key on ${hostsOf(agent)}.`;
   if (typed) return { text: `Uses the ${agent.credential.label} below, for this sandbox only. ${approval}`, tone: "success" };
-  if (credentials === "failed") {
+  if (credentials === "failed" || credentials.global === null) {
     return { text: `Stored keys could not be checked: type a ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
   }
   if (credentials.global.includes(agent.credential.service)) {
-    return { text: `Uses your stored ${agent.credential.label} (global). ${approval}`, tone: "success" };
+    // sbx lists a secret's name, not whether it is a key or a sign-in, which leaves the agent off.
+    return {
+      text: `Uses your stored ${agent.credential.service} credential (global) if it is an ${agent.credential.label}; a sign-in leaves ${agent.displayName} off for now, so type a key below to be sure. ${approval}`,
+      tone: "success",
+    };
   }
   return { text: `No ${agent.credential.label} stored: ${agent.displayName} will be installed and turned off.`, tone: "warning" };
 }
@@ -61,7 +71,9 @@ function AgentCard({
 }) {
   const accent = toneColor(theme, "accent");
   const line = credentialLine(agent, credentials, keyValue.trim() !== "");
-  const asksKey = selected && agent.credential && credentials && !hasGateway(agent, credentials);
+  // No key helps Claude while its settings cannot be read.
+  const blocked = agent.provider === "claude" && typeof credentials === "object" && credentials.gatewayError !== null;
+  const asksKey = selected && agent.credential && credentials && !hasGateway(agent, credentials) && !blocked;
   return (
     <View
       style={{
@@ -115,6 +127,7 @@ function AgentCard({
             secure
             value={keyValue}
             onChangeText={onKey}
+            error={/[\r\n]/.test(keyValue.trim()) ? "A key is one line." : null}
             theme={theme}
           />
         </View>

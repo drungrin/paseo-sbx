@@ -1321,7 +1321,8 @@ describe("provisioning", () => {
     inspectMounts = [];
     rmResult = ok();
     createHangs = false;
-    credentialEnv = "";
+    // sbx 0.54 sets each declared credential's mode, `none` without one.
+    credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
     guestConfig = null;
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
@@ -2442,6 +2443,38 @@ exec "${realGit}" "$@"
     deps.daemons.stopAll();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(daemons.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps the gateway in the agents' credentials when the global secrets cannot be listed", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 1, stdout: "", stderr: "sandboxd is not running" } : base(args, options));
+    deps.readGateway = () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" });
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+      async () => ({}),
+    );
+    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+      gateway: true,
+      gatewayError: null,
+      global: null,
+      globalError: expect.stringMatching(/sandboxd is not running/),
+    });
+    deps.readGateway = () => {
+      throw new Error("settings.json is not valid JSON");
+    };
+    deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 0, stdout: '{"secrets":[{"type":"service","name":"openai"}]}', stderr: "" } : base(args, options));
+    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+      gateway: false,
+      gatewayError: "settings.json is not valid JSON",
+      global: ["openai"],
+      globalError: null,
+    });
   });
 
   it("refuses to publish on another host's connection port, through the RPC", async () => {
