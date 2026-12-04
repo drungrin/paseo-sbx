@@ -1,12 +1,14 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HostRecord, KubernetesView } from "../../shared/hosts";
+import type { HostRecord, KubeContextView, KubernetesView } from "../../shared/hosts";
 import type { KubernetesChoice } from "../../shared/kubernetes";
 import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
 import { setCustomSecret, setGatewaySecret, type Gateway } from "./gateway";
-import { KubeFront } from "./kube-front";
-import { guestKubeconfig, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
+import { KubeCredentials } from "./kube-credentials";
+import { askCluster, KubeFront } from "./kube-front";
+import { guestKubeconfig, hostContexts, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
 import type { HostPaths } from "./paths";
 import { readRecord } from "./records";
 import { repositoryOf } from "./repository";
@@ -70,6 +72,28 @@ export interface KubeDeps {
   /** A repository's Kubernetes choices (plugin settings), by repository key. */
   kubeChoice: (repository: string) => Promise<KubernetesChoice>;
   readKubeconfig?: (file: string) => Promise<KubeDoc>;
+  /** The credentials of contexts that sign in with a command or an auth provider, shared by every front. */
+  credentials?: KubeCredentials;
+}
+
+/**
+ * Has this host's kubectl sign a context in (an OIDC auth provider refreshes its token and writes
+ * it back to the kubeconfig), with no terminal, then reads the kubeconfig again.
+ */
+export function kubectlRefresh(read: (file: string) => Promise<KubeDoc> = (file) => readHostKubeconfig(file)) {
+  return (context: string, file: string): Promise<KubeDoc> =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        "kubectl",
+        ["--context", context, "get", "--raw", "/version", "--request-timeout=20s"],
+        { env: { ...process.env, KUBECONFIG: file }, timeout: 30_000 },
+        (error, _stdout, stderr) => {
+          if (error) reject(new Error(`kubectl could not sign ${context} in: ${(stderr || error.message).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`));
+          else read(file).then(resolve, reject);
+        },
+      );
+      child.stdin?.end();
+    });
 }
 
 interface Running {
@@ -89,11 +113,14 @@ interface Running {
  */
 export class KubeFronts {
   private readonly running = new Map<string, Running>();
+  readonly credentials: KubeCredentials;
 
   constructor(
     private readonly deps: KubeDeps,
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
-  ) {}
+  ) {
+    this.credentials = deps.credentials ?? new KubeCredentials({ refresh: kubectlRefresh(deps.readKubeconfig) });
+  }
 
   /** Starts a host's front (nothing for a host made without Kubernetes, or one already running). */
   start(record: HostRecord): void {
@@ -166,9 +193,10 @@ export class KubeFronts {
       const secrets = [token, ...(await this.gatewayToken(record))];
       const choice = await this.deps.kubeChoice(await repositoryOf(this.deps.paths, record));
       let doc: KubeDoc = {};
+      const file = hostKubeconfigPath(choice.kubeconfig);
       if (choice.contexts.length > 0) {
-        const read = this.deps.readKubeconfig ?? ((file: string) => readHostKubeconfig(file));
-        doc = await read(hostKubeconfigPath(choice.kubeconfig));
+        const read = this.deps.readKubeconfig ?? ((path: string) => readHostKubeconfig(path));
+        doc = await read(file);
       }
       const guest = guestKubeconfig(doc, {
         names: choice.contexts,
@@ -183,7 +211,10 @@ export class KubeFronts {
       const skipped = [...guest.skipped];
       const contexts = guest.contexts.filter((context) => {
         try {
-          routes.set(context.id, upstreamOf(doc, context.name));
+          routes.set(
+            context.id,
+            upstreamOf(doc, context.name, undefined, (from, name) => this.credentials.source(from, name, file)),
+          );
           return true;
         } catch (error) {
           skipped.push({ name: context.name, reason: error instanceof Error ? error.message : String(error) });
@@ -200,13 +231,18 @@ export class KubeFronts {
       if (!current()) return;
       // Serving first: a kubectl that reads the new file finds its routes.
       entry.front.configure({ token, secrets, routes });
+      // A VM that did not get its kubeconfig keeps the one it has: the front still serves it.
+      let unwritten: string | null = null;
       await sbxOk(
         this.deps.run,
         ["exec", "-i", name, "sh", "-c", `umask 077; mkdir -p "$(dirname '${GUEST_KUBECONFIG}')"; cat > '${GUEST_KUBECONFIG}'`],
         "write the VM's kubeconfig",
         { input: `${JSON.stringify(guest.config, null, 2)}\n`, timeoutMs: 120_000 },
-      );
+      ).catch((error: unknown) => {
+        unwritten = `the VM's kubeconfig was not written: ${error instanceof Error ? error.message : String(error)}`;
+      });
       if (!current()) return;
+      if (unwritten) this.log(`${name}: Kubernetes front: ${unwritten}`);
       entry.view = {
         state: "ready",
         port: entry.port,
@@ -216,7 +252,7 @@ export class KubeFronts {
           url: `http://host.docker.internal:${entry.port}/c/${context.id}`,
         })),
         skipped,
-        error: choice.enabled ? null : "Kubernetes is off for this host's repository: its VM gets no context",
+        error: unwritten ?? (choice.enabled ? null : "Kubernetes is off for this host's repository: its VM gets no context"),
       };
     } catch (error) {
       if (!current()) return;
@@ -245,5 +281,81 @@ export class KubeFronts {
       throw new Error("sbx gave the Claude gateway's secret a new placeholder: Recreate the host");
     }
     return [gateway.token];
+  }
+}
+
+const ADMIN_TTL_MS = 5 * 60_000;
+const ADMIN_TIMEOUT_MS = 8000;
+
+/**
+ * Whether a context's identity may do anything in its cluster (`*` on `*`), asked with a
+ * SelfSubjectAccessReview: what a sandbox given it could do too.
+ */
+async function isAdmin(upstream: Upstream): Promise<boolean> {
+  const review = {
+    apiVersion: "authorization.k8s.io/v1",
+    kind: "SelfSubjectAccessReview",
+    spec: { resourceAttributes: { verb: "*", group: "*", resource: "*" } },
+  };
+  const answer = await askCluster(upstream, "POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", review, ADMIN_TIMEOUT_MS);
+  if (answer.status !== 201 && answer.status !== 200) {
+    let message = "";
+    try {
+      message = String((JSON.parse(answer.body) as { message?: unknown }).message ?? "");
+    } catch {
+      // not a Status
+    }
+    throw new Error(`the cluster answered ${answer.status}${message ? `: ${message.slice(0, 200)}` : ""}`);
+  }
+  return (JSON.parse(answer.body) as { status?: { allowed?: unknown } }).status?.allowed === true;
+}
+
+/** This host's kubeconfig contexts for the settings, each usable one asked whether it is an admin (kept a few minutes). */
+export class KubeContexts {
+  private readonly admins = new Map<string, { at: number; admin: boolean | null; error: string | null }>();
+
+  constructor(
+    private readonly credentials: KubeCredentials,
+    private readonly read: (file: string) => Promise<KubeDoc> = (file) => readHostKubeconfig(file),
+    private readonly now: () => number = Date.now,
+    private readonly admin: (upstream: Upstream) => Promise<boolean> = isAdmin,
+  ) {}
+
+  async list(setting: string): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[] }> {
+    const file = hostKubeconfigPath(setting);
+    let doc: KubeDoc;
+    try {
+      doc = await this.read(file);
+    } catch (error) {
+      return { file, error: error instanceof Error ? error.message : String(error), current: null, contexts: [] };
+    }
+    const contexts = await Promise.all(
+      hostContexts(doc).map(async (context): Promise<KubeContextView> => {
+        if (context.unsupported) return { ...context, admin: null, adminError: null };
+        return { ...context, ...(await this.adminOf(doc, context.name, file)) };
+      }),
+    );
+    return { file, error: null, current: doc["current-context"] || null, contexts };
+  }
+
+  private async adminOf(doc: KubeDoc, name: string, file: string): Promise<{ admin: boolean | null; adminError: string | null }> {
+    let upstream: Upstream;
+    try {
+      upstream = upstreamOf(doc, name, undefined, (from, context) => this.credentials.source(from, context, file));
+    } catch (error) {
+      return { admin: null, adminError: error instanceof Error ? error.message : String(error) };
+    }
+    // Same cluster, same identity: the answer kept is still good.
+    const user = doc.contexts?.find((entry) => entry.name === name)?.context.user;
+    const key = JSON.stringify([file, name, upstream.url.href, doc.users?.find((entry) => entry.name === user)?.user ?? null]);
+    const kept = this.admins.get(key);
+    if (kept && this.now() - kept.at < ADMIN_TTL_MS) return { admin: kept.admin, adminError: kept.error };
+    const answer = await this.admin(upstream).then(
+      (admin) => ({ admin, error: null }),
+      (error: unknown) => ({ admin: null, error: `could not ask the cluster: ${error instanceof Error ? error.message : String(error)}` }),
+    );
+    // A failure is asked again next time: it may have been the network, or a credential since renewed.
+    if (answer.error === null) this.admins.set(key, { at: this.now(), ...answer });
+    return { admin: answer.admin, adminError: answer.error };
   }
 }

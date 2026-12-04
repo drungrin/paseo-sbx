@@ -15,6 +15,7 @@ import {
   hostDetailsRpc,
   hostMcpRpc,
   hostSecretsRpc,
+  kubeContextsRpc,
   listHostsRpc,
   publishHostPortRpc,
   reconcileHostsRpc,
@@ -51,6 +52,7 @@ import {
   stopHost,
   type HostDeps,
 } from "./provision";
+import { KubeContexts } from "./kubernetes";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
@@ -182,6 +184,8 @@ export function registerHostHandlers(
     ]);
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
+  const kubeContexts = new KubeContexts(deps.fronts.credentials);
+  server.handle(kubeContextsRpc, async ({ kubeconfig }) => kubeContexts.list(kubeconfig));
   server.handle(hostDetailsRpc, async ({ name }) => ({
     ...(await hostDetails(deps.run, existingRecord(deps, name))),
     kubernetes: deps.fronts.view(name),

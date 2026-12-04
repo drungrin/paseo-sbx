@@ -9,9 +9,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { kubernetesChoice, type KubernetesChoice } from "../shared/kubernetes";
 import { forwardedHeaders, gate, KubeFront, WATCH_IDLE_MS, WATCH_QUIET_MS, type FrontConfig } from "../server/hosts/kube-front";
+import type { CredentialSource } from "../server/hosts/kube-credentials";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
 import { guestKubeconfig, hostContexts, hostKubeconfigPath, routeId, upstreamOf, type KubeDoc, type Upstream } from "../server/hosts/kubeconfig";
-import { installKube, KubeFronts, removeKubeToken } from "../server/hosts/kubernetes";
+import { installKube, KubeContexts, KubeFronts, removeKubeToken } from "../server/hosts/kubernetes";
+import { KubeCredentials } from "../server/hosts/kube-credentials";
 import { daemonArgs, HostDaemons } from "../server/hosts/daemon";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { writeRecord } from "../server/hosts/records";
@@ -91,7 +93,7 @@ describe("the host kubeconfig", () => {
       ["dev", "client-certificate", null],
       ["prod", "token", null],
       ["filed", "token-file", null],
-      ["aws", "exec", expect.stringMatching(/signs in with aws on this host/)],
+      ["aws", "exec", "its exec plugin (aws) names no apiVersion"],
       ["behind", "token", expect.stringMatching(/proxy-url/)],
       ["lost", "token", expect.stringMatching(/cluster gone is not in the kubeconfig/)],
     ]);
@@ -105,7 +107,7 @@ describe("the host kubeconfig", () => {
     expect(dev.cert?.toString()).toBe("cert");
     expect(upstreamOf(doc, "prod")).toMatchObject({ servername: "rancher", authorization: "Bearer t0ken" });
     expect(upstreamOf(doc, "filed", () => "from-file\n").authorization).toBe("Bearer from-file");
-    expect(() => upstreamOf(doc, "aws")).toThrow(/signs in with aws/);
+    expect(() => upstreamOf(doc, "aws")).toThrow(/exec plugin \(aws\) names no apiVersion/);
   });
 
   it("gives the VM the chosen contexts at the front, with the placeholder as as: and no credential", () => {
@@ -146,6 +148,8 @@ describe("the host kubeconfig", () => {
 });
 
 const upstream = (url: string, authorization: string | null = "Bearer cluster-token"): Upstream => ({
+  context: "dev",
+  credential: null,
   url: new URL(url),
   ca: null,
   servername: null,
@@ -163,7 +167,7 @@ describe("the front's gate", () => {
     headers: { host: "host.docker.internal:47000", "impersonate-user": TOKEN, ...headers },
   });
 
-  it("lets a request with the token through to its context, with the listed headers only and the host's credential", () => {
+  it("lets a request with the token through to its context, with the listed headers only", () => {
     const decided = gate(
       request(`/c/${id}/api/v1/pods?watch=1&labelSelector=app%3Dx`, {
         accept: "application/json",
@@ -180,7 +184,8 @@ describe("the front's gate", () => {
     expect(decided).toEqual({
       upstream: config.routes.get(id),
       path: "/prefix/api/v1/pods?watch=1&labelSelector=app%3Dx",
-      headers: { accept: "application/json", authorization: "Bearer cluster-token", "sec-websocket-protocol": "v5.channel.k8s.io" },
+      // The VM's Authorization goes: the host's credential is set when the request is sent.
+      headers: { accept: "application/json", "sec-websocket-protocol": "v5.channel.k8s.io" },
     });
     // The bearer form works too, and the absolute form a proxy sends.
     expect("upstream" in gate({ url: `http://host.docker.internal:47000/c/${id}/version`, headers: { host: "localhost:47000", authorization: `Bearer ${TOKEN}` } }, 47000, config, "")).toBe(true);
@@ -445,6 +450,115 @@ describe("the front", () => {
     expect(seen).toHaveLength(6);
   });
 
+  it("signs in with a credential got when needed, gets it again once refused, and says when it cannot", async () => {
+    const seen: IncomingMessage[] = [];
+    const cluster = http.createServer();
+    echoServer(cluster, seen);
+    const echo = cluster.listeners("request")[0] as (req: IncomingMessage, res: http.ServerResponse) => void;
+    cluster.removeAllListeners("request");
+    cluster.on("request", (req: IncomingMessage, res: http.ServerResponse) => {
+      if (req.url?.endsWith("/expired")) res.writeHead(401, { "content-type": "application/json" }).end('{"kind":"Status","code":401}');
+      else echo(req, res);
+    });
+    const clusterPort = await listen(cluster);
+    closing.push(() => new Promise<void>((resolve) => {
+      cluster.closeAllConnections();
+      cluster.close(() => resolve());
+    }));
+    let token = "dyn-1";
+    let failing: Error | null = null;
+    let invalidated = 0;
+    const credential: CredentialSource = {
+      get: async () => {
+        if (failing) throw failing;
+        return { authorization: `Bearer ${token}`, cert: null, key: null, expires: null };
+      },
+      invalidate: () => void invalidated++,
+    };
+    const { port, id } = await frontTo({ ...upstream(`http://127.0.0.1:${clusterPort}`, null), credential });
+
+    const got = await ask(port, `/c/${id}/version`);
+    expect(JSON.parse(got.body).headers.authorization).toBe("Bearer dyn-1");
+    expect((await ask(port, `/c/${id}/expired`)).status).toBe(401);
+    expect(invalidated).toBe(1);
+    token = "dyn-2";
+    expect(await upgrade(port, `/c/${id}/exec`, "websocket", "hi", /echo:hi/)).toMatch(/^HTTP\/1\.1 101 /);
+    expect(seen.at(-1)!.headers.authorization).toBe("Bearer dyn-2");
+
+    failing = new Error("aws failed: token expired, run aws sso login");
+    const refused = await ask(port, `/c/${id}/version`);
+    expect(refused.status).toBe(502);
+    expect(JSON.parse(refused.body).message).toBe("paseo-sbx: cannot sign in to dev on this host: aws failed: token expired, run aws sso login");
+    const refusedUpgrade = await upgrade(port, `/c/${id}/exec`, "websocket", "", /\}$/);
+    expect(refusedUpgrade).toMatch(/^HTTP\/1\.1 502 [\s\S]*cannot sign in to dev on this host/);
+    // Without a credential, nothing reached the cluster.
+    expect(seen).toHaveLength(2);
+  });
+
+  it("keeps a cluster's connections across a refresh that still serves it", async () => {
+    const sockets = new Set<number>();
+    const cluster = http.createServer((req, res) => {
+      sockets.add(req.socket.remotePort!);
+      res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+    const clusterPort = await listen(cluster);
+    closing.push(() => new Promise<void>((resolve) => {
+      cluster.closeAllConnections();
+      cluster.close(() => resolve());
+    }));
+    const { port, id, front } = await frontTo(upstream(`http://127.0.0.1:${clusterPort}`));
+    await ask(port, `/c/${id}/version`);
+    // The same cluster, read again from the kubeconfig: the connection stays.
+    front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, upstream(`http://127.0.0.1:${clusterPort}`)]]) });
+    await ask(port, `/c/${id}/version`);
+    expect(sockets.size).toBe(1);
+    // Another cluster: the first one's connections close.
+    front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, upstream(`http://127.0.0.1:${clusterPort}/other`)]]) });
+    await ask(port, `/c/${id}/version`);
+    expect(sockets.size).toBe(2);
+  });
+
+  it("holds an informer's watch back while the VM reads slowly, and ends it only once it has read everything", async () => {
+    const size = 8 * 1024 * 1024;
+    let closedEarly = false;
+    const cluster = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.on("close", () => (closedEarly = !res.writableFinished));
+      const block = Buffer.alloc(64 * 1024, "x");
+      let sent = 0;
+      const pump = () => {
+        while (sent < size) {
+          sent += block.length;
+          if (!res.write(block)) return void res.once("drain", pump);
+        }
+        res.end();
+      };
+      pump();
+    });
+    const clusterPort = await listen(cluster);
+    closing.push(() => new Promise<void>((resolve) => {
+      cluster.closeAllConnections();
+      cluster.close(() => resolve());
+    }));
+    const { port, id } = await frontTo(upstream(`http://127.0.0.1:${clusterPort}`));
+    const read = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, path: `/c/${id}/api/v1/pods?allowWatchBookmarks=true&watch=true`, headers: { host: `host.docker.internal:${port}`, "impersonate-user": TOKEN } },
+        (res) => {
+          let length = 0;
+          res.pause();
+          setTimeout(() => res.resume(), WATCH_IDLE_MS + 500);
+          res.on("data", (chunk: Buffer) => (length += chunk.length));
+          res.on("end", () => resolve(length));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(read).toBe(size);
+    expect(closedEarly).toBe(false);
+  });
+
   describe("over TLS", () => {
     let pki: string;
     beforeAll(() => {
@@ -485,6 +599,14 @@ describe("the front", () => {
       expect((seen[0].socket as import("node:tls").TLSSocket).getPeerCertificate().subject.CN).toBe("admin");
       expect(await upgrade(port, `/c/${id}/exec`, "websocket", "tls", /echo:tls/)).toMatch(/^HTTP\/1\.1 101 /);
 
+      // A client certificate that a command gives works the same.
+      const credential: CredentialSource = { get: async () => ({ authorization: null, cert: file("client.crt"), key: file("client.key"), expires: null }), invalidate: () => undefined };
+      front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, { ...tlsUpstream, cert: null, key: null, credential }]]) });
+      expect((await ask(port, `/c/${id}/version`)).status).toBe(200);
+      expect((seen.at(-1)!.socket as import("node:tls").TLSSocket).getPeerCertificate().subject.CN).toBe("admin");
+      expect(await upgrade(port, `/c/${id}/exec`, "websocket", "tls", /echo:tls/)).toMatch(/^HTTP\/1\.1 101 /);
+      seen.length = 2;
+
       // The wrong name: the certificate does not pass, and nothing reaches the cluster.
       front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, { ...tlsUpstream, servername: "other.test" }]]) });
       const wrong = await ask(port, `/c/${id}/version`);
@@ -492,6 +614,63 @@ describe("the front", () => {
       expect(JSON.parse(wrong.body).message).toMatch(/cannot reach the cluster/);
       expect(seen).toHaveLength(2);
     });
+  });
+});
+
+describe("the contexts the settings show", () => {
+  it("lists the host's contexts and asks each usable one's cluster whether it is an admin, a few minutes at a time", async () => {
+    const reviews: Array<{ authorization: string | undefined; body: string }> = [];
+    let allowed = true;
+    const cluster = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.url !== "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" || req.method !== "POST") return void res.writeHead(404).end();
+        reviews.push({ authorization: req.headers.authorization, body });
+        if (req.headers.authorization === "Bearer nobody") {
+          return void res.writeHead(401, { "content-type": "application/json" }).end('{"kind":"Status","message":"Unauthorized"}');
+        }
+        res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ status: { allowed } }));
+      });
+    });
+    const port = await listen(cluster);
+    const local: KubeDoc = {
+      "current-context": "admin",
+      clusters: [{ name: "k", cluster: { server: `http://127.0.0.1:${port}` } }],
+      users: [
+        { name: "root", user: { token: "root-token" } },
+        { name: "nobody", user: { token: "nobody" } },
+      ],
+      contexts: [
+        { name: "admin", context: { cluster: "k", user: "root", namespace: "ops" } },
+        { name: "stranger", context: { cluster: "k", user: "nobody" } },
+        { name: "aws", context: { cluster: "k", user: "missing" } },
+      ],
+    };
+    let now = 0;
+    const contexts = new KubeContexts(new KubeCredentials({ refresh: async () => local }), async () => local, () => now);
+    try {
+      const listed = await contexts.list("/k/config");
+      expect(listed).toMatchObject({ file: "/k/config", error: null, current: "admin" });
+      expect(listed.contexts).toEqual([
+        { name: "admin", server: `http://127.0.0.1:${port}`, namespace: "ops", auth: "token", unsupported: null, admin: true, adminError: null },
+        { name: "stranger", server: `http://127.0.0.1:${port}`, namespace: null, auth: "token", unsupported: null, admin: null, adminError: "could not ask the cluster: the cluster answered 401: Unauthorized" },
+        { name: "aws", server: `http://127.0.0.1:${port}`, namespace: null, auth: "none", unsupported: "its user missing is not in the kubeconfig", admin: null, adminError: null },
+      ]);
+      expect(JSON.parse(reviews[0].body).spec).toEqual({ resourceAttributes: { verb: "*", group: "*", resource: "*" } });
+      allowed = false;
+      await contexts.list("/k/config");
+      // The admin's answer is kept; the failure is asked again.
+      expect(reviews.map((review) => review.authorization).sort()).toEqual(["Bearer nobody", "Bearer nobody", "Bearer root-token"]);
+      now += 5 * 60_000;
+      expect((await contexts.list("/k/config")).contexts[0].admin).toBe(false);
+      const unreadable = new KubeContexts(new KubeCredentials({ refresh: async () => local }), async () => {
+        throw new Error("kubectl is not on the PATH of Paseo's daemon");
+      });
+      expect(await unreadable.list("")).toMatchObject({ error: /kubectl is not on the PATH/, contexts: [] });
+    } finally {
+      await new Promise<void>((resolve) => cluster.close(() => resolve()));
+    }
   });
 });
 
@@ -650,6 +829,41 @@ describe("a host's front", () => {
     await fronts.settled(record.name);
     expect(JSON.parse(calls.at(-1)!.input!).contexts).toEqual([]);
     expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off for this host's repository/) });
+  });
+
+  it("keeps serving when the VM's kubeconfig cannot be written, and says so", async () => {
+    const record = await host();
+    const base = run;
+    let failExec = true;
+    fronts = new KubeFronts(
+      {
+        paths,
+        run: async (args, options) => {
+          if (args[0] === "exec" && failExec) {
+            failExec = false;
+            return { code: 1, stdout: "", stderr: "sandbox is not running" };
+          }
+          return base(args, options);
+        },
+        readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
+        kubeChoice: async () => choice,
+        readKubeconfig: async () => doc,
+      },
+      (message) => logged.push(message),
+    );
+    closing.push(() => fronts.stopAll());
+    fronts.start(record);
+    await fronts.settled(record.name);
+    const view = fronts.view(record.name)!;
+    expect(view).toMatchObject({ state: "ready", error: expect.stringMatching(/^the VM's kubeconfig was not written: .*sandbox is not running/) });
+    expect(view.contexts.map((context) => context.name)).toEqual(["dev"]);
+    const id = view.contexts[0].url.split("/c/")[1];
+    // Up: a wrong token is told so, not that the front is down.
+    expect((await ask(record.kube!.port, `/c/${id}/x`, { host: `localhost:${record.kube!.port}`, "impersonate-user": "wrong" })).status).toBe(401);
+    expect(logged).toEqual([expect.stringMatching(/kubeconfig was not written/)]);
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ state: "ready", error: null });
   });
 
   it("tries the front's port again on each refresh while another process holds it", async () => {

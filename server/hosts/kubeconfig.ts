@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { dynamicUnsupported, type CredentialSource } from "./kube-credentials";
 
 /**
  * This host's kubeconfig, as the Kubernetes front uses it: read through this host's kubectl
@@ -35,6 +36,8 @@ export interface HostContext {
 
 /** How the front reaches a context's cluster, with the host's credential. Never leaves this process. */
 export interface Upstream {
+  /** The context it serves, for messages. */
+  context: string;
   url: URL;
   ca: Buffer | null;
   /** The name the server's certificate is checked against (`tls-server-name`), else the URL's host. */
@@ -45,6 +48,8 @@ export interface Upstream {
   key: Buffer | null;
   /** The `Authorization` value the front sets: `Bearer <token>` or `Basic <...>`. */
   authorization: string | null;
+  /** For a context that signs in with a command or an auth provider: its credential, got when needed. */
+  credential: CredentialSource | null;
 }
 
 const string = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
@@ -93,10 +98,8 @@ function unsupportedOf(found: NonNullable<ReturnType<typeof lookup>>): string | 
   if (url.protocol !== "https:" && url.protocol !== "http:") return `its server ${server} is not http or https`;
   if (string(cluster["proxy-url"])) return "it goes through a proxy (proxy-url), which the front does not";
   if (userName && !user) return `its user ${userName} is not in the kubeconfig`;
-  const exec = user?.exec as { command?: unknown } | undefined;
-  if (exec) return `it signs in with ${string(exec.command) ?? "a command"} on this host, which sandbox hosts do not support yet`;
-  const provider = user?.["auth-provider"] as { name?: unknown } | undefined;
-  if (provider) return `it signs in with the ${string(provider.name) ?? "an"} auth provider, which sandbox hosts do not support yet`;
+  const dynamic = dynamicUnsupported(user);
+  if (dynamic) return dynamic;
   if (string(user?.["client-certificate-data"]) && !string(user?.["client-key-data"])) return "its client certificate has no key";
   return null;
 }
@@ -119,9 +122,15 @@ const base64 = (value: unknown): Buffer | null => (string(value) ? Buffer.from(v
 
 /**
  * What the front needs to reach a usable context's cluster. A token file is read now, so a rotated
- * one is picked up at the next refresh; `readFile` is for tests.
+ * one is picked up at the next refresh; `readFile` is for tests. A context that signs in with a
+ * command or an auth provider needs `credentials` (`KubeCredentials.source` for the kubeconfig's file).
  */
-export function upstreamOf(doc: KubeDoc, name: string, readFile: (path: string) => string = (path) => readFileSync(path, "utf8")): Upstream {
+export function upstreamOf(
+  doc: KubeDoc,
+  name: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  credentials?: (doc: KubeDoc, name: string) => CredentialSource | null,
+): Upstream {
   const found = lookup(doc, name);
   if (!found) throw new Error(`${name} is not in the kubeconfig`);
   const unsupported = unsupportedOf(found);
@@ -132,7 +141,10 @@ export function upstreamOf(doc: KubeDoc, name: string, readFile: (path: string) 
   const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
   if (token) authorization = `Bearer ${token}`;
   else if (string(user.username)) authorization = `Basic ${Buffer.from(`${user.username}:${string(user.password) ?? ""}`).toString("base64")}`;
+  const credential = credentials?.(doc, name) ?? null;
+  if (!credential && (user.exec || user["auth-provider"])) throw new Error("it signs in with a command or an auth provider, which needs the front's credentials");
   return {
+    context: name,
     url: new URL(cluster.server as string),
     ca: base64(cluster["certificate-authority-data"]),
     servername: string(cluster["tls-server-name"]),
@@ -140,6 +152,7 @@ export function upstreamOf(doc: KubeDoc, name: string, readFile: (path: string) 
     cert: base64(user["client-certificate-data"]),
     key: base64(user["client-key-data"]),
     authorization,
+    credential,
   };
 }
 

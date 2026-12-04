@@ -6,6 +6,7 @@ import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVer
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
 import { HostAgentsSection } from "./host-agents";
+import { HostKubernetesSection } from "./host-kubernetes";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import { HostSecretsSection } from "./host-secrets";
@@ -105,7 +106,7 @@ const STATE_LABEL: Record<HostRecord["state"], string> = {
   failed: "Failed",
 };
 
-type Tab = "ports" | "agents" | "network" | "mcp" | "secrets";
+type Tab = "ports" | "agents" | "network" | "kubernetes" | "mcp" | "secrets";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
@@ -337,6 +338,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
             { value: "ports", label: "Ports" },
             { value: "agents", label: "Agents" },
             { value: "network", label: "Network" },
+            { value: "kubernetes", label: "Kubernetes" },
             { value: "mcp", label: "MCP" },
             { value: "secrets", label: "Secrets" },
           ]}
@@ -348,6 +350,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
       {tab === "ports" ? <PortsSection record={record} theme={theme} onClose={onClose} /> : null}
       {tab === "agents" ? <HostAgentsSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} theme={theme} onClose={closeTab} /> : null}
+      {tab === "kubernetes" ? <HostKubernetesSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "mcp" ? <HostMcpSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "secrets" ? <HostSecretsSection record={record} theme={theme} onClose={closeTab} /> : null}
     </>

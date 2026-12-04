@@ -182,21 +182,88 @@ export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number
   if (/\/\/|\/\.\.?(\/|$)|%|\\/.test(path)) return { status: 400, reason: "the path has .., //, a backslash or an encoded character" };
   const headers = forwardedHeaders(req.headers, config.secrets);
   if (typeof headers === "string") return { status: 403, reason: headers };
-  if (upstream.authorization) headers.authorization = upstream.authorization;
   const prefix = upstream.url.pathname.replace(/\/+$/, "");
   return { upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
 }
 
-function tlsOptions(upstream: Upstream): tls.ConnectionOptions {
+function tlsOptions(upstream: Upstream, signed?: Signed): tls.ConnectionOptions {
   const name = upstream.servername ?? upstream.url.hostname.replace(/^\[(.*)\]$/, "$1");
+  const cert = signed?.cert ?? upstream.cert;
+  const key = signed?.key ?? upstream.key;
   return {
     ...(upstream.ca ? { ca: upstream.ca } : {}),
-    ...(upstream.cert ? { cert: upstream.cert } : {}),
-    ...(upstream.key ? { key: upstream.key } : {}),
+    ...(cert ? { cert } : {}),
+    ...(key ? { key } : {}),
     // An address is no server name: the certificate is then checked against the address itself.
     ...(net.isIP(name) ? {} : { servername: name }),
     rejectUnauthorized: !upstream.insecure,
   };
+}
+
+/** How the front signs in to a cluster for one request: the kubeconfig's credential, or the one a command or an auth provider gave. */
+interface Signed {
+  authorization: string | null;
+  cert: Buffer | null;
+  key: Buffer | null;
+}
+
+async function signIn(upstream: Upstream): Promise<Signed> {
+  if (!upstream.credential) return { authorization: upstream.authorization, cert: null, key: null };
+  const credential = await upstream.credential.get();
+  return { authorization: credential.authorization, cert: credential.cert, key: credential.key };
+}
+
+const hash = (value: Buffer | null) => (value ? createHash("sha256").update(value).digest("hex") : "");
+
+/** What makes two upstreams share a connection pool: the same server, CA, name check and client certificate. */
+function poolKey(upstream: Upstream, signed?: Signed): string {
+  return JSON.stringify([upstream.url.href, hash(upstream.ca), upstream.servername, upstream.insecure, hash(signed?.cert ?? upstream.cert), hash(signed?.key ?? upstream.key)]);
+}
+
+/** A cluster's own address and credential stay here: the Status says only that signing in failed. */
+function signInFailed(upstream: Upstream, error: unknown): string {
+  return `cannot sign in to ${upstream.context} on this host: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+/**
+ * One request to a context's cluster from the plugin itself (the admin check), with the host's
+ * credential; resolves with the status and body.
+ */
+export async function askCluster(upstream: Upstream, method: string, path: string, body: unknown, timeoutMs = 8000): Promise<{ status: number; body: string }> {
+  const signed = await signIn(upstream);
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const send = upstream.url.protocol === "https:" ? https.request : http.request;
+  return new Promise((resolve, reject) => {
+    const outgoing = send(
+      {
+        ...(upstream.url.protocol === "https:" ? tlsOptions(upstream, signed) : {}),
+        protocol: upstream.url.protocol,
+        hostname: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
+        port: portOf(upstream.url),
+        method,
+        path: `${upstream.url.pathname.replace(/\/+$/, "")}${path}`,
+        headers: {
+          accept: "application/json",
+          ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+          ...(signed.authorization ? { authorization: signed.authorization } : {}),
+        },
+        agent: false,
+      },
+      (incoming) => {
+        let text = "";
+        incoming.setEncoding("utf8");
+        incoming.on("data", (chunk: string) => (text += chunk));
+        incoming.on("end", () => {
+          if (incoming.statusCode === 401) upstream.credential?.invalidate();
+          resolve({ status: incoming.statusCode ?? 0, body: text });
+        });
+        incoming.on("error", reject);
+      },
+    );
+    outgoing.setTimeout(timeoutMs, () => outgoing.destroy(new Error("the cluster did not answer")));
+    outgoing.on("error", reject);
+    outgoing.end(payload);
+  });
 }
 
 /** The cluster's response headers the VM gets: a redirect is not followed, nor handed to the VM (it would name the cluster's own address). */
@@ -223,7 +290,8 @@ export class KubeFront {
   private readonly server: http.Server;
   private config: FrontConfig | null = null;
   private notReady = "the front is starting";
-  private agents = new Map<Upstream, http.Agent>();
+  /** Connection pools by `poolKey`, kept across a refresh while a route still uses them. */
+  private agents = new Map<string, { agent: http.Agent; upstream: string }>();
   private readonly sockets = new Set<Socket>();
 
   constructor(readonly port: number) {
@@ -248,17 +316,32 @@ export class KubeFront {
 
   /** Routes and tokens, or none (the front then answers 503 with `why`). */
   configure(config: FrontConfig | null, why = "the front is starting"): void {
-    const before = this.agents;
     this.config = config;
     this.notReady = why;
-    this.agents = new Map();
-    for (const upstream of config?.routes.values() ?? []) {
-      this.agents.set(
-        upstream,
-        upstream.url.protocol === "https:" ? new https.Agent({ ...tlsOptions(upstream), keepAlive: true }) : new http.Agent({ keepAlive: true }),
-      );
+    // A refresh keeps the pools of the clusters it still serves: their requests go on.
+    const serving = new Set([...(config?.routes.values() ?? [])].map((upstream) => poolKey(upstream)));
+    for (const [key, entry] of this.agents) {
+      if (serving.has(entry.upstream)) continue;
+      entry.agent.destroy();
+      this.agents.delete(key);
     }
-    for (const agent of before.values()) agent.destroy();
+  }
+
+  /** The pool for a request; a credential command that gave a new client certificate gets a new one. */
+  private agentFor(upstream: Upstream, signed: Signed): http.Agent {
+    const key = poolKey(upstream, signed);
+    const found = this.agents.get(key);
+    if (found) return found.agent;
+    const base = poolKey(upstream);
+    // The pool of a certificate that was replaced closes once its requests have had time to end.
+    for (const [other, entry] of this.agents) {
+      if (entry.upstream !== base || !signed.cert) continue;
+      this.agents.delete(other);
+      setTimeout(() => entry.agent.destroy(), 60_000).unref();
+    }
+    const agent = upstream.url.protocol === "https:" ? new https.Agent({ ...tlsOptions(upstream, signed), keepAlive: true }) : new http.Agent({ keepAlive: true });
+    this.agents.set(key, { agent, upstream: base });
+    return agent;
   }
 
   close(): Promise<void> {
@@ -281,6 +364,16 @@ export class KubeFront {
       return;
     }
     const { upstream, path, headers } = decided;
+    signIn(upstream).then(
+      (signed) => this.forward(req, res, upstream, path, headers, signed),
+      (error: unknown) => {
+        res.writeHead(502, { "content-type": "application/json", connection: "close" }).end(status(signInFailed(upstream, error), 502));
+      },
+    );
+  }
+
+  private forward(req: IncomingMessage, res: ServerResponse, upstream: Upstream, path: string, headers: Record<string, string | string[]>, signed: Signed): void {
+    if (res.destroyed) return;
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send(
       {
@@ -289,10 +382,12 @@ export class KubeFront {
         port: portOf(upstream.url),
         method: req.method,
         path,
-        headers: { ...headers, host: upstream.url.host },
-        agent: this.agents.get(upstream),
+        headers: { ...headers, ...(signed.authorization ? { authorization: signed.authorization } : {}), host: upstream.url.host },
+        agent: this.agentFor(upstream, signed),
       },
       (incoming) => {
+        // Refused: a credential a command gave is got again for the next request.
+        if (incoming.statusCode === 401) upstream.credential?.invalidate();
         res.writeHead(incoming.statusCode ?? 502, responseHeaders(incoming));
         // At once, as the cluster sent them: a watch may wait long for its first event.
         res.flushHeaders();
@@ -319,9 +414,28 @@ export class KubeFront {
     const kind = String(req.headers.upgrade ?? "").toLowerCase();
     if (kind !== "websocket") return refuse(400, kind.startsWith("spdy") ? SPDY_REFUSED.replace(/^paseo-sbx: /, "") : `cannot upgrade to ${kind || "(none)"}`);
     const { upstream, path, headers } = decided;
+    signIn(upstream).then(
+      (signed) => {
+        if (!socket.destroyed) this.pipeUpgrade(req, socket, head, upstream, path, headers, signed, refuse);
+      },
+      (error: unknown) => refuse(502, signInFailed(upstream, error)),
+    );
+  }
+
+  private pipeUpgrade(
+    req: IncomingMessage,
+    socket: Socket,
+    head: Buffer,
+    upstream: Upstream,
+    path: string,
+    headers: Record<string, string | string[]>,
+    signed: Signed,
+    refuse: (code: number, reason: string) => void,
+  ): void {
+    if (signed.authorization) headers = { ...headers, authorization: signed.authorization };
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send({
-      ...(upstream.url.protocol === "https:" ? tlsOptions(upstream) : {}),
+      ...(upstream.url.protocol === "https:" ? tlsOptions(upstream, signed) : {}),
       protocol: upstream.url.protocol,
       hostname: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
       port: portOf(upstream.url),
@@ -355,6 +469,7 @@ export class KubeFront {
     // Refused: the cluster's status and whole body, with the same headers as any response.
     outgoing.on("response", (incoming: IncomingMessage) => {
       answered = true;
+      if (incoming.statusCode === 401) upstream.credential?.invalidate();
       const chunks: Buffer[] = [];
       let size = 0;
       incoming.on("data", (chunk: Buffer) => {

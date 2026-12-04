@@ -449,6 +449,35 @@ const hostDetailsSchema = z.object({
 export type HostDetails = z.infer<typeof hostDetailsSchema>;
 
 /** A sandbox host as sbx sees it now (status, resources, image, disk, ports); never starts its VM. */
+/** A context of this host's kubeconfig, as the Kubernetes settings show it. */
+const kubeContextSchema = z.object({
+  name: z.string(),
+  server: z.string().nullable(),
+  namespace: z.string().nullable(),
+  auth: z.enum(["client-certificate", "token", "token-file", "basic", "exec", "auth-provider", "none"]),
+  /** Why a sandbox host cannot use it; null when it can. */
+  unsupported: z.string().nullable(),
+  /** Whether its identity may do anything in the cluster; null when it could not be asked (`adminError`). */
+  admin: z.boolean().nullable(),
+  adminError: z.string().nullable(),
+});
+export type KubeContextView = z.infer<typeof kubeContextSchema>;
+
+/** This host's kubeconfig contexts, for the Kubernetes settings. */
+export const kubeContextsRpc = defineRpc({
+  name: "hosts.kube-contexts",
+  /** The `kubernetes.kubeconfig` setting, as it is being edited. */
+  input: z.object({ kubeconfig: z.string() }),
+  output: z.object({
+    /** The kubeconfig read. */
+    file: z.string(),
+    /** Why it could not be read (no kubectl, a broken file); the list is then empty. */
+    error: z.string().nullable(),
+    current: z.string().nullable(),
+    contexts: z.array(kubeContextSchema),
+  }),
+});
+
 export const hostDetailsRpc = defineRpc({
   name: "hosts.details",
   input: z.object({ name: z.string() }),
