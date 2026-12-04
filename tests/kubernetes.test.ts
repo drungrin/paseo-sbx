@@ -216,7 +216,8 @@ describe("the front's gate", () => {
 });
 
 /** A cluster stand-in that echoes what it got, and answers WebSocket upgrades. */
-function echoServer(server: http.Server, seen: IncomingMessage[]) {
+/** `received`: what the cluster got from the client after its 101, piece by piece. */
+function echoServer(server: http.Server, seen: IncomingMessage[], received: string[] = []) {
   server.on("request", (req, res) => {
     seen.push(req);
     if (req.url?.endsWith("/redirect")) {
@@ -227,7 +228,7 @@ function echoServer(server: http.Server, seen: IncomingMessage[]) {
     req.on("data", (chunk) => (body += chunk));
     req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ url: req.url, headers: req.headers, body })));
   });
-  server.on("upgrade", (req: IncomingMessage, socket: net.Socket) => {
+  server.on("upgrade", (req: IncomingMessage, socket: net.Socket, head: Buffer) => {
     seen.push(req);
     if (req.url?.endsWith("/refuse")) {
       socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\nno");
@@ -245,8 +246,20 @@ function echoServer(server: http.Server, seen: IncomingMessage[]) {
       socket.on("end", () => socket.end());
       return;
     }
+    if (req.url?.endsWith("/huge")) {
+      socket.write(`HTTP/1.1 403 Forbidden\r\ncontent-length: 70000\r\n\r\n${"x".repeat(70_000)}`);
+      socket.on("end", () => socket.end());
+      return;
+    }
     socket.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n");
-    socket.on("data", (chunk) => socket.write(`echo:${chunk}`));
+    if (head.length > 0) {
+      received.push(String(head));
+      socket.write(`echo:${head}`);
+    }
+    socket.on("data", (chunk) => {
+      received.push(String(chunk));
+      socket.write(`echo:${chunk}`);
+    });
     // An http server's sockets stay half open: end this side when the front ends its own.
     socket.on("end", () => socket.end());
   });
@@ -272,11 +285,11 @@ function ask(port: number, path: string, headers: Record<string, string> = {}, m
 }
 
 /** Sends an upgrade through the front, then `send`; resolves with everything read once `until` matches. */
-function upgrade(port: number, path: string, kind: string, send: string, until: RegExp): Promise<string> {
+function upgrade(port: number, path: string, kind: string, send: string, until: RegExp, early = ""): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, "127.0.0.1", () => {
       socket.write(
-        `GET ${path} HTTP/1.1\r\nhost: host.docker.internal:${port}\r\nimpersonate-user: ${TOKEN}\r\nconnection: Upgrade\r\nupgrade: ${kind}\r\nsec-websocket-key: abc\r\nsec-websocket-version: 13\r\n\r\n`,
+        `GET ${path} HTTP/1.1\r\nhost: host.docker.internal:${port}\r\nimpersonate-user: ${TOKEN}\r\nconnection: Upgrade\r\nupgrade: ${kind}\r\nsec-websocket-key: abc\r\nsec-websocket-version: 13\r\n\r\n${early}`,
       );
     });
     let text = "";
@@ -386,8 +399,9 @@ describe("the front", () => {
 
   it("pipes a WebSocket upgrade after the cluster's 101, and refuses SPDY", async () => {
     const seen: IncomingMessage[] = [];
+    const received: string[] = [];
     const cluster = http.createServer();
-    echoServer(cluster, seen);
+    echoServer(cluster, seen, received);
     const clusterPort = await listen(cluster);
     closing.push(() => new Promise<void>((resolve) => {
       cluster.closeAllConnections();
@@ -397,6 +411,11 @@ describe("the front", () => {
 
     const piped = await upgrade(port, `/c/${id}/api/v1/namespaces/default/pods/p/exec?command=sh`, "websocket", "hello", /echo:hello/);
     expect(piped).toMatch(/^HTTP\/1\.1 101 /);
+    // The cluster gets the client's bytes and nothing else, also those sent along with the request.
+    expect(received).toEqual(["hello"]);
+    received.length = 0;
+    expect(await upgrade(port, `/c/${id}/exec`, "websocket", "", /echo:early/, "early")).toMatch(/^HTTP\/1\.1 101 /);
+    expect(received).toEqual(["early"]);
     expect(seen[0].headers).toMatchObject({ authorization: "Bearer cluster-token", upgrade: "websocket", "sec-websocket-key": "abc" });
     expect(seen[0].headers).not.toHaveProperty("impersonate-user");
 
@@ -408,6 +427,8 @@ describe("the front", () => {
     expect(moved).not.toMatch(/location/i);
     const forbidden = await upgrade(port, `/c/${id}/forbidden`, "websocket", "", /\}$/);
     expect(forbidden).toMatch(/^HTTP\/1\.1 403 [\s\S]*content-length: 28\r\n[\s\S]*\r\n\r\n\{"kind":"Status","code":403\}$/);
+    const huge = await upgrade(port, `/c/${id}/huge`, "websocket", "", /\}$/);
+    expect(huge).toMatch(/^HTTP\/1\.1 502 [\s\S]*refused the upgrade \(403\) with a body over 65536 bytes/);
 
     const spdy = await upgrade(port, `/c/${id}/api/v1/namespaces/default/pods/p/exec`, "SPDY/3.1", "", /\}$/);
     expect(spdy).toMatch(/^HTTP\/1\.1 400 /);
@@ -421,7 +442,7 @@ describe("the front", () => {
       socket.on("close", () => resolve(text));
     });
     expect(badToken).toMatch(/^HTTP\/1\.1 401 /);
-    expect(seen).toHaveLength(4);
+    expect(seen).toHaveLength(6);
   });
 
   describe("over TLS", () => {

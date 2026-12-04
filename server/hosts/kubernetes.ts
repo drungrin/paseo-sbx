@@ -142,7 +142,7 @@ export class KubeFronts {
 
   private fail(entry: Running, error: string): void {
     entry.front.configure(null, `Kubernetes is not available in this sandbox: ${error}`);
-    entry.view = { ...entry.view, state: "failed", contexts: [], error };
+    entry.view = { ...entry.view, state: "failed", contexts: [], skipped: [], error };
   }
 
   private async refresh(name: string, entry: Running): Promise<void> {
@@ -234,7 +234,7 @@ export class KubeFronts {
     if (!record.gatewayPlaceholder) return [];
     const gateway = this.deps.readGateway();
     if (!gateway?.token) {
-      throw new Error("the host's Claude gateway has no token in the Claude settings now, so the front cannot tell it from a request: restore it, or Recreate the host");
+      throw new Error("the host's Claude gateway has no token in the Claude settings now, so the front cannot tell it from a request: restore it, then stop and start the host, or Recreate it");
     }
     // Stored for another gateway's hosts, the secret would no longer reach the one B calls.
     if (gateway.baseUrl !== record.gatewayBaseUrl) {

@@ -84,8 +84,14 @@ function endWhenQuiet(incoming: IncomingMessage, res: ServerResponse): void {
   incoming.on("data", (chunk: Buffer) => {
     // A VM that reads slowly holds the cluster back, as a pipe would.
     if (!res.write(chunk)) {
+      // Not quiet while the VM catches up: the wait starts again once it has.
       incoming.pause();
-      res.once("drain", () => incoming.resume());
+      clearTimeout(timer);
+      res.once("drain", () => {
+        incoming.resume();
+        endIn(WATCH_QUIET_MS);
+      });
+      return;
     }
     endIn(WATCH_QUIET_MS);
   });
@@ -202,7 +208,7 @@ function responseHeaders(incoming: IncomingMessage): http.OutgoingHttpHeaders {
   return response;
 }
 
-/** The most of a refused upgrade's body the front hands on (a Kubernetes Status is a few hundred bytes). */
+/** The largest refused upgrade's body the front hands on (a Kubernetes Status is a few hundred bytes); past it, a 502. */
 const REFUSAL_LIMIT = 65_536;
 
 function portOf(url: URL): number {
@@ -334,9 +340,9 @@ export class KubeFront {
     outgoing.on("upgrade", (incoming: IncomingMessage, cluster: Socket, clusterHead: Buffer) => {
       answered = true;
       outgoing.setTimeout(0);
-      let head = `HTTP/1.1 101 ${incoming.statusMessage || "Switching Protocols"}\r\n`;
-      for (let i = 0; i < incoming.rawHeaders.length; i += 2) head += `${incoming.rawHeaders[i]}: ${incoming.rawHeaders[i + 1]}\r\n`;
-      socket.write(`${head}\r\n`);
+      let response = `HTTP/1.1 101 ${incoming.statusMessage || "Switching Protocols"}\r\n`;
+      for (let i = 0; i < incoming.rawHeaders.length; i += 2) response += `${incoming.rawHeaders[i]}: ${incoming.rawHeaders[i + 1]}\r\n`;
+      socket.write(`${response}\r\n`);
       if (clusterHead.length > 0) socket.write(clusterHead);
       // What the client sent past its request (none from kubectl) goes to the cluster once it upgraded.
       if (head.length > 0) cluster.write(head);
@@ -354,16 +360,20 @@ export class KubeFront {
       incoming.on("data", (chunk: Buffer) => {
         size += chunk.length;
         if (size <= REFUSAL_LIMIT) chunks.push(chunk);
-        else incoming.destroy();
+        else if (!incoming.destroyed) {
+          incoming.destroy();
+          refuse(502, `the cluster refused the upgrade (${incoming.statusCode}) with a body over ${REFUSAL_LIMIT} bytes`);
+          outgoing.destroy();
+        }
       });
       incoming.on("end", () => {
         const body = Buffer.concat(chunks);
         const response = responseHeaders(incoming);
         delete response["transfer-encoding"];
         delete response["content-length"];
-        let head = `HTTP/1.1 ${incoming.statusCode ?? 502} ${incoming.statusMessage ?? ""}\r\n`;
-        for (const [name, value] of Object.entries(response)) for (const item of [value ?? []].flat()) head += `${name}: ${item}\r\n`;
-        socket.end(Buffer.concat([Buffer.from(`${head}content-length: ${body.length}\r\nconnection: close\r\n\r\n`), body]));
+        let lines = `HTTP/1.1 ${incoming.statusCode ?? 502} ${incoming.statusMessage ?? ""}\r\n`;
+        for (const [name, value] of Object.entries(response)) for (const item of [value ?? []].flat()) lines += `${name}: ${item}\r\n`;
+        socket.end(Buffer.concat([Buffer.from(`${lines}content-length: ${body.length}\r\nconnection: close\r\n\r\n`), body]));
         outgoing.destroy();
       });
       incoming.on("error", () => socket.destroy());
