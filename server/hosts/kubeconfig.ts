@@ -121,8 +121,8 @@ export function hostContexts(doc: KubeDoc): HostContext[] {
 const base64 = (value: unknown): Buffer | null => (string(value) ? Buffer.from(value as string, "base64") : null);
 
 /**
- * What the front needs to reach a usable context's cluster. A token file is read now, so a rotated
- * one is picked up at the next refresh; `readFile` is for tests. A context that signs in with a
+ * What the front needs to reach a usable context's cluster. A token file is read now; a changed
+ * value no longer matches the saved grant. `readFile` is for tests. A context that signs in with a
  * command needs `credentials` (`KubeCredentials.source` for the kubeconfig's file).
  */
 export function upstreamOf(
@@ -141,7 +141,9 @@ export function upstreamOf(
   if (!credential && user.exec) throw new Error("it signs in with a command, which needs the front's credentials");
   let authorization: string | null = null;
   if (!credential) {
-    const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
+    const tokenFile = string(user.tokenFile);
+    const token = string(user.token) ?? (tokenFile ? readFile(tokenFile).trim() : null);
+    if (token === "") throw new Error("its token file is empty");
     if (token) authorization = `Bearer ${token}`;
     else if (string(user.username)) authorization = `Basic ${Buffer.from(`${user.username}:${string(user.password) ?? ""}`).toString("base64")}`;
   }
@@ -163,6 +165,18 @@ export function hostKubeconfigPath(setting: string, env: NodeJS.ProcessEnv = pro
   const file = setting.trim();
   if (file === "~" || file.startsWith("~/")) return join(home, file.slice(1));
   return file || env.KUBECONFIG || join(home, ".kube", "config");
+}
+
+/**
+ * Just the selected entries and the static credential actually read (including a token file).
+ * For exec, bind its definition, never a credential it returned. Do not store or send this string.
+ */
+export function contextDefinition(doc: KubeDoc, name: string, upstream: Upstream): string {
+  const { context, cluster, user } = lookup(doc, name)!;
+  return JSON.stringify([context, cluster, user ?? null, upstream.authorization], (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
 }
 
 /**

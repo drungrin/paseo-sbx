@@ -3,14 +3,14 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
-import type { KubernetesChoice } from "../../shared/kubernetes";
+import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
 import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
-import { installKube, removeKubeToken, type KubeFronts } from "./kubernetes";
+import { installKube, removeKubeToken, type KubeFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
@@ -39,8 +39,6 @@ export interface HostDeps {
   networkRules: (repository: string) => Promise<string[]>;
   /** A repository's MCP servers (plugin settings), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
-  /** A repository's Kubernetes choices (plugin settings), by repository key. */
-  kubeChoice: (repository: string) => Promise<KubernetesChoice>;
   /** The hosts' Kubernetes fronts; `daemons` starts and stops them with B. */
   fronts: KubeFronts;
   now?: () => number;
@@ -56,6 +54,7 @@ export interface CreateHostInput {
   cpus?: number;
   /** Catalog ids of its agents; Claude when omitted. */
   agents?: string[];
+  kubeAccess?: KubeSelection;
   /** Secrets for this sandbox only, stored before its VM is created. */
   secrets?: { service: string; value: string }[];
 }
@@ -249,8 +248,8 @@ interface SandboxBuild {
   cpus: number | null;
   /** Its fixed MCP set (`fixedMcpSet`). */
   servers: readonly string[];
-  /** With Kubernetes (its repository's choice): the front's port, kept by a Recreate, else a new one (null). */
-  kube: { port: number | null } | null;
+  /** With explicit Kubernetes access: the front's port, kept by a Recreate, else a new one (null). */
+  kube: { port: number | null; access: PreparedKubeAccess } | null;
   paseoRuntime: string;
   signal: AbortSignal;
   /** Each piece made pushes how to take it away again. */
@@ -301,8 +300,8 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   if (build.kube) {
     step("Letting the VM reach this host's Kubernetes");
     undo.push(async () => removeKubeToken(deps.paths, name));
-    const kube = await installKube(deps.run, deps.paths, name, build.kube.port ?? (await unreservedPort(deps)));
-    updateRecord(deps.paths, name, { kube });
+    const kube = await installKube(deps.run, deps.paths, name, build.kube.port ?? (await unreservedPort(deps)), build.kube.access);
+    updateRecord(deps.paths, name, kube);
   }
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
@@ -399,6 +398,7 @@ export async function createHost(
   const base = input.branch ?? source.branch;
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
+  const access = input.kubeAccess ? await deps.fronts.validateAccess(input.kubeAccess) : null;
   // Each creation gets a new name (random suffix): two of the same repository, on the same branch
   // or not, are two sandboxes, by design.
   const controller = new AbortController();
@@ -416,7 +416,7 @@ export async function createHost(
     const staging = join(hostDir, basename(source.root));
     const port = await unreservedPort(deps);
     const servers = await fixedMcpSet(deps, name, repository);
-    const kube = (await deps.kubeChoice(repository)).enabled ? { port: null } : null;
+    const kube = access ? { port: null, access } : null;
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -435,6 +435,7 @@ export async function createHost(
       gatewayBaseUrl: null,
       gatewayRule: null,
       kube: null,
+      kubeAccess: access?.access ?? null,
       mcp: servers,
       ports: [],
       state: "provisioning",
@@ -559,6 +560,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
 export interface RecreateHostInput {
   /** Catalog ids of its agents from now on; at least one. */
   agents: string[];
+  kubeAccess?: (KubeSelection & { keep?: boolean }) | null;
   /** Its own secrets, given again: the old VM's go with it. */
   secrets?: { service: string; value: string }[];
 }
@@ -590,11 +592,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const gateway = mix.some((agent) => agent.provider === "claude") ? deps.readGateway() : null;
   const secrets = input.secrets ?? [];
   checkSecrets(mix, gateway !== null, secrets);
+  const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
+  const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
   await instanceReady();
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
-  const kubeChoice = await deps.kubeChoice(repository);
 
   // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
@@ -649,7 +652,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         gatewayBaseUrl: null,
         gatewayRule: null,
         // Its front's port stays held while the VM is made again: no other host takes it meanwhile.
-        kube: kubeChoice.enabled ? record.kube : null,
+        kube: access ? record.kube : null,
+        kubeAccess: access?.access ?? null,
+        kubeBinding: undefined,
         workload: WORKLOAD.ref,
         mix: mixRecord(mix),
         agents: [],
@@ -668,7 +673,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         memoryMiB,
         cpus,
         servers,
-        kube: kubeChoice.enabled ? { port: record.kube?.port ?? null } : null,
+        kube: access ? { port: record.kube?.port ?? null, access } : null,
         paseoRuntime,
         signal,
         undo,

@@ -1,264 +1,109 @@
+import { useSettings } from "@getpaseo/plugin/client";
 import { useState } from "react";
-import { Text, View } from "react-native";
-import { repositoryRoot, type KubeContextView, type ListedHost } from "../shared/hosts";
-import type { RepoKubernetes } from "../shared/settings";
-import { baseName, errorMessage } from "./format";
-import { useKubeContexts, useRepositoryKubernetes } from "./host-queries";
-import { Actions, Button, Choice, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
-import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS, NAMESPACE } from "./kube-texts";
+import { View } from "react-native";
+import type { KubeAccess, KubeSelection, ListedHost } from "../shared/hosts";
+import { sandboxSettings } from "../shared/settings";
+import { errorMessage } from "./format";
+import { useKubeContexts } from "./host-queries";
+import { Actions, Button, Choice, Note, Section, Toggle, type Theme } from "./kit";
+import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES } from "./kube-texts";
 
-type Follow = "follow" | "on" | "off";
-
-const followOf = (value: boolean | undefined): Follow => (value === undefined ? "follow" : value ? "on" : "off");
-const valueOf = (follow: Follow): boolean | undefined => (follow === "follow" ? undefined : follow === "on");
-
-/**
- * A sandbox host's repository and Kubernetes: whether its sandbox hosts get this host's contexts,
- * which ones, each one's namespace, and their default context. Each unset choice follows the plugin
- * settings. The running fronts apply a change at once; a host made without Kubernetes needs Recreate.
- */
-export function HostKubernetesSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
-  const repository = useRepositoryKubernetes(record.repository);
-  if (!repository.ready) {
-    return (
-      <Section
-        title={`Kubernetes · ${baseName(record.source)}/${record.branch}`}
-        aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-        theme={theme}
-      >
-        <Note theme={theme}>{record.repository ? "Reading the settings…" : "This sandbox host's repository is not known yet."}</Note>
-      </Section>
-    );
+/** Local form state, never used as a repository default. */
+export function useSandboxKubernetes(sandbox = "", initial: KubeAccess | null = null) {
+  const settings = useSettings(sandboxSettings);
+  const available = settings.status === "ready" && settings.values.kubernetes.enabled;
+  const [enabled, setEnabled] = useState(initial !== null);
+  const [access, setAccess] = useState<KubeAccess | KubeSelection | null>(initial);
+  const picked = access && "ticket" in access ? access : undefined;
+  const kubeconfig = available && enabled ? settings.values.kubernetes.kubeconfig : null;
+  const listing = useKubeContexts(kubeconfig, [], { sandbox });
+  function matches(data: typeof listing.data): boolean {
+    return !!access && !!data && access.file === data.file && (picked
+      ? data.contexts.some(({ name, ticket }) => name === access.context && ticket === picked.ticket)
+      : data.retained === access.context);
   }
-  return <KubernetesChoices record={record} repository={repository} theme={theme} onClose={onClose} />;
+  const asked = available && enabled && matches(listing.data) ? access?.context : undefined;
+  const permission = useKubeContexts(asked ? kubeconfig : null, asked ? [asked] : [], { sandbox, ticket: picked?.ticket });
+  const contexts = asked ? { ...permission, data: permission.data ?? listing.data } : listing;
+  const selected = matches(contexts.data) ? access?.context : undefined;
+  const ticket = permission.data?.contexts.find(({ name }) => name === selected)?.ticket;
+  const grant = available && enabled && access && ticket && matches(permission.data) && !listing.isFetching &&
+    !listing.isPlaceholderData && !contexts.data?.error && !contexts.error && !contexts.isFetching && !contexts.isPlaceholderData
+    ? (picked ?? { ...access, ticket, keep: true }) : null;
+  return {
+    available,
+    enabled,
+    // Even retaining a saved grant is conditional on the definition the form showed.
+    grant,
+    ready: settings.status === "ready" && (!available || !enabled || grant !== null),
+    selected,
+    access,
+    contexts,
+    setEnabled: (on: boolean) => {
+      setEnabled(on);
+      if (!on) setAccess(null);
+    },
+    pick: (context: string, ticket: string) => {
+      if (contexts.data) setAccess({ context, file: contexts.data.file, ticket });
+      // The permission response can have a newer definition than the initial listing.
+      if (picked?.ticket === ticket || !listing.data?.contexts.some((entry) => entry.name === context && entry.ticket === ticket)) void listing.refetch();
+    },
+    reset: () => { setEnabled(false); setAccess(null); },
+  };
 }
 
-function KubernetesChoices({
-  record,
-  repository,
-  theme,
-  onClose,
-}: {
-  record: ListedHost;
-  repository: ReturnType<typeof useRepositoryKubernetes>;
-  theme: Theme;
-  onClose(): void;
-}) {
-  const { own, choice, global, save } = repository;
-  const chosen = choice?.contexts ?? [];
-  const contexts = useKubeContexts(global ? global.kubeconfig : null, chosen);
-  const [drafts, setDrafts] = useState(() => new Map<string, { value: string; base: string }>());
-  // One save at a time: a second one would carry the revision the first replaced, and be refused.
-  const update = (patch: Partial<RepoKubernetes>) => {
-    if (!save.isPending) save.mutate({ ...own, ...patch });
-  };
-
+export function KubernetesPicker({ selection, theme }: { selection: ReturnType<typeof useSandboxKubernetes>; theme: Theme }) {
+  const { contexts, selected, enabled, access } = selection;
   const listed = contexts.data?.contexts ?? [];
-  const known = new Map(listed.map((context) => [context.name, context]));
-  // Chosen here or globally but gone from the kubeconfig: shown, so they can be turned off.
-  const names = [...new Set([...listed.map((context) => context.name), ...(global?.contexts ?? []), ...Object.keys(own.contexts ?? {})])];
-  const { admins, unknown } = adminsOf(chosen, listed);
-  // What the VM can get (`guestKubeconfig`): the chosen contexts this host can serve.
-  const usable = chosen.filter((name) => known.has(name) && !known.get(name)!.unsupported);
-  const namespaceOf = (name: string) => Object.hasOwn(own.namespaces ?? {}, name) ? own.namespaces![name] : "";
-  const edits = chosen.flatMap((name) => {
-    const draft = drafts.get(name);
-    return draft && draft.value.trim() !== namespaceOf(name) ? [{ name, draft }] : [];
-  });
-  const badNamespace = edits.find(({ draft }) => draft.value.trim() !== "" && !NAMESPACE.test(draft.value.trim()));
-  const conflict = edits.find(({ name, draft }) => draft.base !== namespaceOf(name));
-  const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData;
-
-  const setContext = (name: string, follow: Follow) => {
-    const next = { ...(own.contexts ?? {}) };
-    const value = valueOf(follow);
-    if (value === undefined) delete next[name];
-    else next[name] = value;
-    update({ contexts: next });
-  };
-  const saveNamespaces = () => {
-    if (save.isPending || badNamespace || conflict || edits.length === 0) return;
-    const next = new Map(Object.entries(own.namespaces ?? {}));
-    for (const { name, draft } of edits) {
-      const value = draft.value.trim();
-      if (value) next.set(name, value);
-      else next.delete(name);
-    }
-    save.mutate({ ...own, namespaces: Object.fromEntries(next) }, {
-      onSuccess: () => setDrafts((current) => {
-        const remaining = new Map(current);
-        for (const { name, draft } of edits) if (remaining.get(name) === draft) remaining.delete(name);
-        return remaining;
-      }),
-    });
-  };
-  const hostCurrent = contexts.data?.current ?? null;
-  // A default set here that is no longer usable: the VM gets this host's current one (`guestKubeconfig`).
-  const staleCurrent = readOk && own.current && !usable.includes(own.current) ? own.current : null;
-  const explicitDefault = own.noDefault || staleCurrent ? undefined : own.current;
-
+  const { admins, unknown } = adminsOf(selected ? [selected] : [], listed);
+  const warning = adminWarning(admins, unknown);
   return (
-    <Section
-      title={`Kubernetes · ${baseName(record.source)}/${record.branch}`}
-      aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-      theme={theme}
-    >
-      <Note theme={theme}>
-        For every sandbox host of {record.repository ? repositoryRoot(record.repository) : record.source}. A choice left on Follow
-        takes the plugin settings (Settings › Docker Sandboxes). Running sandbox hosts get a change at once.
-      </Note>
-      {!record.kube && choice?.enabled ? (
-        <Note tone="warning" theme={theme}>
-          This sandbox host was made without Kubernetes: Recreate it (Agents) to give it kubectl and its front.
-        </Note>
-      ) : null}
-
-      <Text style={text(theme, 13, "600")}>Kubernetes</Text>
-      <Toggle<Follow>
-        label="Kubernetes"
-        options={[
-          { value: "follow", label: `Follow settings (${global?.enabled ? "on" : "off"})` },
-          { value: "on", label: "On" },
-          { value: "off", label: "Off" },
-        ]}
-        value={followOf(own.enabled)}
-        onChange={(follow) => update({ enabled: valueOf(follow) })}
+    <>
+      <Toggle
+        label="Kubernetes for this sandbox"
+        options={[{ value: "off", label: "No Kubernetes access" }, { value: "on", label: "Enable Kubernetes access" }]}
+        value={enabled ? "on" : "off"}
+        onChange={(value) => selection.setEnabled(value === "on")}
         theme={theme}
       />
-
-      {choice?.enabled ? (
+      {enabled ? (
         <>
-          <Text style={text(theme, 13, "600")}>Contexts</Text>
-          {contexts.isLoading ? <Note theme={theme}>Reading this host's kubeconfig…</Note> : null}
-          {contexts.data?.error ? <Note tone="danger" theme={theme}>{contexts.data.error}</Note> : null}
-          {contexts.error ? <Note tone="danger" theme={theme}>{errorMessage(contexts.error)}</Note> : null}
-          {names.map((name, index) => (
-            <ContextRow
-              key={name}
-              first={index === 0}
-              name={name}
-              context={known.get(name) ?? null}
-              loaded={readOk}
-              follow={followOf(own.contexts?.[name])}
-              globally={global?.contexts.includes(name) ?? false}
-              onFollow={(follow) => setContext(name, follow)}
-              theme={theme}
-            />
-          ))}
-          {readOk && contexts.data && names.length === 0 ? <Note theme={theme}>{`${contexts.data.file} has no context.`}</Note> : null}
-
-          {chosen.length > 0 ? (
-            <>
-              <Text style={text(theme, 13, "600")}>Namespaces</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-                {chosen.map((name) => (
-                  <Field
-                    key={name}
-                    label={name}
-                    value={drafts.get(name)?.value ?? namespaceOf(name)}
-                    onChangeText={(value) => setDrafts((current) => {
-                      const next = new Map(current);
-                      const base = current.get(name)?.base ?? namespaceOf(name);
-                      if (value === namespaceOf(name)) next.delete(name);
-                      else next.set(name, { value, base });
-                      return next;
-                    })}
-                    onSubmit={saveNamespaces}
-                    placeholder={known.get(name)?.namespace ?? "default"}
-                    monospace
-                    width={220}
-                    theme={theme}
-                  />
-                ))}
-              </View>
-              {badNamespace ? <Note tone="danger" theme={theme}>{`${badNamespace.draft.value.trim()} is not a namespace name.`}</Note> : null}
-              {conflict ? <Note tone="warning" theme={theme}>{`The namespace for ${conflict.name} changed elsewhere. Reopen the tab to see its saved value before editing again.`}</Note> : null}
-              <Actions>
-                <Button label="Save namespaces" small busy={save.isPending} disabled={edits.length === 0 || !!badNamespace || !!conflict} onPress={saveNamespaces} theme={theme} />
-              </Actions>
-
-              <Text style={text(theme, 13, "600")}>Default context</Text>
-              <Choice
-                title={`This host's current context${hostCurrent ? ` (${hostCurrent})` : ""}`}
-                detail={[
-                  staleCurrent ? `${staleCurrent}, set as the default here, is not chosen any more.` : null,
-                  hostCurrent && !usable.includes(hostCurrent) && usable.length > 0 ? `${hostCurrent} is not chosen here: ${usable[0]} instead.` : null,
-                ]
-                  .filter(Boolean)
-                  .join(" ") || null}
-                selected={!own.noDefault && explicitDefault === undefined}
-                onPress={() => update({ current: undefined, noDefault: undefined })}
-                theme={theme}
-              />
-              {chosen.map((name) => (
-                <Choice key={name} title={name} selected={explicitDefault === name} onPress={() => update({ current: name, noDefault: undefined })} theme={theme} />
-              ))}
-              <Choice
-                title="None"
-                detail="The plugin sets no default context. A default in the VM’s own kubeconfig is unchanged."
-                selected={own.noDefault === true}
-                onPress={() => update({ current: undefined, noDefault: true })}
-                theme={theme}
-              />
-            </>
+          <Note theme={theme}>{KUBE_CROSSES}</Note>
+          {contexts.isFetching ? <Note theme={theme}>Reading the kubeconfig or checking permissions…</Note> : null}
+          {contexts.error || contexts.data?.error ? (
+            <Note tone="danger" theme={theme}>{contexts.error ? errorMessage(contexts.error) : contexts.data?.error}</Note>
           ) : null}
-          {adminWarning(admins, unknown) ? <Note tone="warning" theme={theme}>{adminWarning(admins, unknown)}</Note> : null}
+          {access && contexts.data && !contexts.data.error && !contexts.isFetching && !selected ? (
+            <Note tone="warning" theme={theme}>{contexts.data.retentionError
+              ? `Access is suspended: ${contexts.data.retentionError}. Restore the original context and credentials, then stop and start the sandbox, or choose another context in Recreate.`
+              : "The previous selection no longer matches this kubeconfig. Choose a context again or turn access off."}</Note>
+          ) : null}
+          {contexts.data && !contexts.data.error && listed.length === 0 ? <Note theme={theme}>No contexts in the host kubeconfig.</Note> : null}
+          <View role="radiogroup" accessibilityLabel="Kubernetes context" style={{ gap: 6 }}>
+            {listed.map((context) => context.ticket ? (
+              <Choice key={context.name} title={context.name} detail={contextLine(context)} selected={selected === context.name} onPress={() => selection.pick(context.name, context.ticket!)} theme={theme} />
+            ) : context.unsupported ? (
+              <Note key={context.name} theme={theme}>{`${context.name}: ${contextProblem(context)}`}</Note>
+            ) : null)}
+          </View>
+          {warning ? <Note tone="warning" theme={theme}>{warning}</Note> : null}
         </>
-      ) : null}
-      {save.error ? <Note tone="danger" theme={theme}>{errorMessage(save.error)}</Note> : null}
-
-      <Text style={text(theme, 13, "600")}>What crosses, and what works</Text>
-      <Note theme={theme}>{KUBE_CROSSES}</Note>
-      <Note theme={theme}>{KUBE_REQUIREMENTS.map((line) => `• ${line}`).join("\n")}</Note>
-    </Section>
+      ) : <Note theme={theme}>This sandbox gets no Kubernetes context. The choice does not affect any other sandbox.</Note>}
+    </>
   );
 }
 
-function ContextRow({
-  name,
-  context,
-  loaded,
-  follow,
-  globally,
-  onFollow,
-  first,
-  theme,
-}: {
-  name: string;
-  context: KubeContextView | null;
-  loaded: boolean;
-  follow: Follow;
-  globally: boolean;
-  onFollow(follow: Follow): void;
-  first: boolean;
-  theme: Theme;
-}) {
-  const problem = context ? contextProblem(context) : loaded ? "Not in this host's kubeconfig." : null;
+export function HostKubernetesSection({ record, theme, onClose, onRecreate }: { record: ListedHost; theme: Theme; onClose(): void; onRecreate(): void }) {
+  const settings = useSettings(sandboxSettings);
   return (
-    <ListRow
-      first={first}
-      title={name}
-      monospace
-      detail={
-        <>
-          {context ? <Text style={text(theme, 12, "400", true)}>{contextLine(context)}</Text> : null}
-          {problem ? <Note tone={context?.unsupported || !context ? "danger" : "warning"} theme={theme}>{problem}</Note> : null}
-        </>
-      }
-      aside={
-        <Toggle<Follow>
-          label={`${name} in this repository's sandboxes`}
-          options={[
-            { value: "follow", label: `Follow (${globally ? "on" : "off"})` },
-            { value: "on", label: "On" },
-            { value: "off", label: "Off" },
-          ]}
-          value={follow}
-          onChange={onFollow}
-          theme={theme}
-        />
-      }
-      theme={theme}
-    />
+    <Section title="Kubernetes · This sandbox" aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />} theme={theme}>
+      {record.kubeAccess && record.kubeReselectionRequired ? (
+        <Note tone="warning" theme={theme}>{`Access to ${record.kubeAccess.context} needs a new selection in Recreate.`}</Note>
+      ) : <Note theme={theme}>{record.kubeAccess ? `Selected context: ${record.kubeAccess.context}.` : "No Kubernetes context is selected for this sandbox."}</Note>}
+      {settings.status === "ready" && !settings.values.kubernetes.enabled ? <Note tone="warning" theme={theme}>Kubernetes access is off in the plugin settings.</Note> : null}
+      {record.kube && !record.kubeAccess ? <Note theme={theme}>This sandbox no longer inherits any contexts from older settings.</Note> : null}
+      <Note theme={theme}>Use Recreate to change this sandbox's Kubernetes access. Opting in adds kubectl and a context for this sandbox only.</Note>
+      <Actions><Button label="Configure Recreate" small onPress={onRecreate} theme={theme} /></Actions>
+    </Section>
   );
 }

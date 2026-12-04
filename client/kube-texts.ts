@@ -12,7 +12,7 @@ export const KUBE_REQUIREMENTS = [
 
 /** What crosses into a sandbox given a context. */
 export const KUBE_CROSSES =
-  "What a sandbox gets: the power of each chosen context's identity over its cluster's API, for as long as the sandbox exists, and a placeholder that is useless outside this sandbox's proxy. Never a key, token or certificate.";
+  "What a sandbox gets: the power of the chosen context's identity over its cluster's API, while that sandbox has access, and a placeholder that is useless outside this sandbox's proxy. Never a key, token or certificate.";
 
 export function adminWarning(names: readonly string[], unknown: readonly string[] = []): string | null {
   const lines: string[] = [];
@@ -63,8 +63,6 @@ export function contextProblem(context: KubeContextView): string | null {
   if (context.unsupported) return `Cannot be used: ${context.unsupported}`;
   return context.adminError;
 }
-
-export const NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 
 /** A path edit needs a successful preview. Turning access off must not depend on that read. */
 export function kubernetesSave(saved: KubernetesSettings, draft: KubernetesSettings, previewPath: string, readOk: boolean): KubernetesSettings | null {

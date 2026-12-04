@@ -13,6 +13,12 @@ export const CAPTURING_COMMITS = "Bringing in the VM's commits";
 /** The step a cancelled creation shows while it undoes what it did. */
 export const CANCELLING = "Cancelling: removing what was created";
 
+/** A context explicitly selected in the named kubeconfig (a path or KUBECONFIG path list). */
+const kubeAccessSchema = z.object({ context: z.string().min(1), file: z.string().min(1) });
+export type KubeAccess = z.infer<typeof kubeAccessSchema>;
+const kubeSelectionSchema = kubeAccessSchema.extend({ ticket: z.string().min(1) });
+export type KubeSelection = z.infer<typeof kubeSelectionSchema>;
+
 export const hostRecordSchema = z.object({
   /** sbx sandbox name. */
   name: z.string(),
@@ -66,6 +72,10 @@ export const hostRecordSchema = z.object({
    * keeps the port and makes a new token.
    */
   kube: z.object({ port: z.number().int(), placeholder: z.string(), rule: z.string() }).nullable().default(null),
+  /** Explicit grant for this sandbox; old unscoped records have none, even if they have a front. */
+  kubeAccess: kubeAccessSchema.nullable().default(null),
+  /** Host-only proof of the grant's definition, keyed by that front's token. Never sent by RPC. */
+  kubeBinding: z.string().optional(),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
@@ -131,6 +141,8 @@ export const createHostRpc = defineRpc({
     cpus: z.number().int().min(0).optional(),
     /** Catalog ids of the agents it gets (`shared/catalog.ts`); at least one. Omitted: Claude. */
     agents: z.array(z.string().regex(AGENT_ID)).min(1).optional(),
+    /** One context selected for this sandbox; omitted means no Kubernetes. */
+    kubeAccess: kubeSelectionSchema.optional(),
     /**
      * Secrets for this sandbox only, stored before the VM is created so its agents start with them.
      * Only the services of its agents' credentials; the values go to sbx through stdin.
@@ -163,7 +175,11 @@ export const agentCredentialsRpc = defineRpc({
  * otherwise Remove does); `repository`, its repository key, worked out when the record has none
  * (null while git cannot tell).
  */
-const listedHostSchema = hostRecordSchema.extend({ creating: z.boolean(), repository: z.string().nullable() });
+const listedHostSchema = hostRecordSchema.omit({ kubeBinding: true }).extend({
+  creating: z.boolean(),
+  repository: z.string().nullable(),
+  kubeReselectionRequired: z.boolean(),
+});
 export type ListedHost = z.infer<typeof listedHostSchema>;
 
 export const listHostsRpc = defineRpc({
@@ -208,6 +224,8 @@ export const recreateHostRpc = defineRpc({
   input: z.object({
     name: z.string(),
     agents: z.array(z.string().regex(AGENT_ID)).min(1),
+    /** Chosen context; null explicitly removes access, omission keeps the existing choice. */
+    kubeAccess: kubeSelectionSchema.extend({ keep: z.boolean().optional() }).nullable().optional(),
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
   }),
   output: operationViewSchema,
@@ -459,6 +477,8 @@ const kubeContextSchema = z.object({
   /** Whether its identity may do anything in the cluster; null when not asked, or it could not be (`adminError`). */
   admin: z.boolean().nullable(),
   adminError: z.string().nullable(),
+  /** Opaque, process-local selection ticket. It contains no configuration or credential digest. */
+  ticket: z.string().optional(),
 });
 export type KubeContextView = z.infer<typeof kubeContextSchema>;
 
@@ -473,6 +493,10 @@ export const kubeContextsRpc = defineRpc({
      * the chosen ones are; the others come back with `admin` null.
      */
     admin: z.array(z.string()).default([]),
+    /** Request selection tickets: empty for a new sandbox, its name for Recreate. Omitted in settings preview. */
+    sandbox: z.string().optional(),
+    /** The explicit selection whose permissions may be checked. Otherwise keep the saved selection only. */
+    ticket: z.string().optional(),
   }),
   output: z.object({
     /** The kubeconfig read. */
@@ -481,6 +505,10 @@ export const kubeContextsRpc = defineRpc({
     error: z.string().nullable(),
     current: z.string().nullable(),
     contexts: z.array(kubeContextSchema),
+    /** The saved context's name, if its binding still matches. */
+    retained: z.string().nullable().optional(),
+    /** Why a saved binding could not be checked, distinct from a mismatch. */
+    retentionError: z.string().optional(),
   }),
 });
 

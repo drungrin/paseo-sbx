@@ -3,11 +3,10 @@ import { sandboxSettingsSchema } from "../shared/settings";
 import { repositoryKey } from "./hosts/repository";
 
 // What version 4 kept: today's settings, the additional CLIs that version 6 turns into agents, and
-// the Kubernetes settings that version 7 moves.
-const OLD_KUBE = ["kube", "kubeconfig", "kubeContexts"];
-const OLD_REPO_KUBE = { kube: "enabled", kubeContexts: "contexts", kubeNamespaces: "namespaces", kubeCurrent: "current", kubeNoDefault: "noDefault" } as const;
+// the Kubernetes switch and kubeconfig that version 8 keeps.
+const OLD_KUBE = ["kube", "kubeconfig"];
 const KEPT = new Set([...Object.keys(sandboxSettingsSchema.shape), ...OLD_KUBE, "cliTools", "repos"]);
-const REPO_KEPT = new Set<string>([...Object.keys(OLD_REPO_KUBE), "cliTools", "cliScope"]);
+const REPO_KEPT = new Set(["cliTools", "cliScope"]);
 
 /**
  * Version 4 keeps only what sandbox hosts use, and the Kubernetes and additional-CLI settings that
@@ -88,48 +87,22 @@ function toVersion6(values: Record<string, unknown>): Record<string, unknown> {
   return next;
 }
 
-/**
- * Version 7 moves the Kubernetes settings kept from the old model into their sandbox-host shape:
- * the global switch, kubeconfig and contexts into `kubernetes`, a repository's own choices (`repos`)
- * into `hostKubernetes` under the same key. Values of the wrong type are dropped, and so is a
- * repository left with nothing.
- */
-function toVersion7(values: Record<string, unknown>): Record<string, unknown> {
-  const { kube, kubeconfig, kubeContexts, repos, ...next } = values;
-  if (kube !== undefined || kubeconfig !== undefined || kubeContexts !== undefined) {
-    next.kubernetes = {
-      enabled: kube === true,
-      kubeconfig: typeof kubeconfig === "string" ? kubeconfig : "",
-      contexts: Array.isArray(kubeContexts) ? kubeContexts.filter((name) => typeof name === "string") : [],
-    };
-  }
-  if (isObject(repos)) {
-    const byRepository: Record<string, Record<string, unknown>> = {};
-    for (const [key, repo] of Object.entries(repos)) {
-      if (!isObject(repo)) continue;
-      const choices: Record<string, unknown> = {};
-      for (const [old, field] of Object.entries(OLD_REPO_KUBE)) {
-        const value = repo[old];
-        const valid =
-          field === "enabled" || field === "noDefault"
-            ? typeof value === "boolean"
-            : field === "current"
-              ? typeof value === "string"
-              : isObject(value) && Object.values(value).every((entry) => typeof entry === (field === "contexts" ? "boolean" : "string"));
-        if (valid) choices[field] = value;
-      }
-      if (Object.keys(choices).length > 0) byRepository[key] = choices;
-    }
-    if (Object.keys(byRepository).length > 0) next.hostKubernetes = byRepository;
-  }
-  return next;
+/** Keep the master switch and path, but never turn a v7 repository/global choice into a grant. */
+function toVersion8(values: Record<string, unknown>): Record<string, unknown> {
+  const { kube, kubeconfig, kubeContexts: _contexts, repos: _repos, hostKubernetes: _repositoryAccess, kubernetes, ...next } = values;
+  if (kubernetes === undefined && kube === undefined && kubeconfig === undefined) return next;
+  const old = isObject(kubernetes) ? kubernetes : { enabled: kube, kubeconfig };
+  return {
+    ...next,
+    kubernetes: { enabled: old.enabled === true, kubeconfig: typeof old.kubeconfig === "string" ? old.kubeconfig : "" },
+  };
 }
 
 export async function migrateSettings(values: unknown, fromVersion: number): Promise<unknown> {
-  if (fromVersion >= 7 || values === null || typeof values !== "object") return values;
+  if (fromVersion >= 8 || values === null || typeof values !== "object") return values;
   const version4 = fromVersion >= 4 ? (values as Record<string, unknown>) : toVersion4(values);
   // MCP servers are kept sorted (`useRepositoryMcp`); network rules keep their order.
   const version5 = fromVersion >= 5 ? version4 : await toVersion5(version4, new Set(["hostMcp"]));
   const version6 = fromVersion >= 6 ? version5 : toVersion6(version5);
-  return toVersion7(version6);
+  return toVersion8(version6);
 }

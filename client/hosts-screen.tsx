@@ -324,7 +324,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
           Disk is what this sandbox adds on this host: its files' changes and its Docker volume. The image is shared by every
           sandbox host.
         </Note>
-        {record.kube ? <KubernetesNote record={record} view={data?.kubernetes ?? null} theme={theme} /> : null}
+        {record.kube && record.kubeAccess ? <KubernetesNote record={record} view={data?.kubernetes ?? null} theme={theme} /> : null}
         {record.error ? <Note tone="danger" theme={theme}>{record.error}</Note> : null}
         {(data?.problems ?? []).map((problem) => (
           <Note key={problem} tone="warning" theme={theme}>
@@ -348,9 +348,9 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
         />
       </Section>
       {tab === "ports" ? <PortsSection record={record} theme={theme} onClose={onClose} /> : null}
-      {tab === "agents" ? <HostAgentsSection record={record} theme={theme} onClose={closeTab} /> : null}
+      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} theme={theme} onClose={closeTab} /> : null}
-      {tab === "kubernetes" ? <HostKubernetesSection record={record} theme={theme} onClose={closeTab} /> : null}
+      {tab === "kubernetes" ? <HostKubernetesSection record={record} theme={theme} onClose={closeTab} onRecreate={() => setTab("agents")} /> : null}
       {tab === "mcp" ? <HostMcpSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "secrets" ? <HostSecretsSection record={record} theme={theme} onClose={closeTab} /> : null}
     </>

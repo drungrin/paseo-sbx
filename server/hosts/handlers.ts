@@ -52,7 +52,6 @@ import {
   stopHost,
   type HostDeps,
 } from "./provision";
-import { KubeContexts } from "./kubernetes";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
@@ -141,9 +140,10 @@ export function registerHostHandlers(
     const records = listRecords(deps.paths);
     return {
       hosts: await Promise.all(
-        records.map(async (record) => ({
+        records.map(async ({ kubeBinding, ...record }) => ({
           ...record,
           creating: isCreating(record.name),
+          kubeReselectionRequired: record.state !== "provisioning" && record.kubeAccess !== null && !kubeBinding,
           // Null while git cannot tell (a host from before the key was recorded): asked again next poll.
           repository: await repositoryOf(deps.paths, record).catch(() => null),
         })),
@@ -169,10 +169,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
@@ -184,8 +184,9 @@ export function registerHostHandlers(
     ]);
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
-  const kubeContexts = new KubeContexts(deps.fronts.credentials);
-  server.handle(kubeContextsRpc, async ({ kubeconfig, admin }) => kubeContexts.list(kubeconfig, admin));
+  server.handle(kubeContextsRpc, async ({ kubeconfig, admin, sandbox, ticket }) => deps.fronts.listContexts(
+    kubeconfig, admin, sandbox === undefined ? undefined : sandbox ? existingRecord(deps, sandbox) : null, ticket,
+  ));
   server.handle(hostDetailsRpc, async ({ name }) => ({
     ...(await hostDetails(deps.run, existingRecord(deps, name))),
     kubernetes: deps.fronts.view(name),

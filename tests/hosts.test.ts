@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CAPTURING_COMMITS, type HostRecord } from "../shared/hosts";
+import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
@@ -48,7 +48,7 @@ import {
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { KubeFronts } from "../server/hosts/kubernetes";
-import type { KubernetesChoice } from "../shared/kubernetes";
+import type { KubernetesSettings } from "../shared/settings";
 import { bindingsFile } from "../server/hosts/bindings";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm, saveSandboxCommits } from "../server/hosts/staging";
@@ -103,6 +103,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     registrationId: null,
     serverId: null,
     kube: null,
+    kubeAccess: null,
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
     gatewayRule: null,
@@ -1397,7 +1398,7 @@ describe("provisioning", () => {
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
-  let kubeChoice: KubernetesChoice;
+  let kubeSettings: KubernetesSettings;
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
@@ -1413,7 +1414,7 @@ describe("provisioning", () => {
     // sbx 0.54 sets each declared credential's mode, `none` without one.
     credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
     guestConfig = null;
-    kubeChoice = { enabled: false, contexts: [], namespaces: {}, current: null, noDefault: false, kubeconfig: "" };
+    kubeSettings = { enabled: false, kubeconfig: "/fixture" };
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
       if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
@@ -1481,8 +1482,15 @@ describe("provisioning", () => {
       waitHealthy: async () => undefined,
       networkRules: async () => [],
       mcpServers: async () => [],
-      kubeChoice: async () => kubeChoice,
-      fronts: new KubeFronts({ paths, run: (args: string[], options?: RunOptions) => deps.run(args, options), readGateway: () => deps.readGateway(), kubeChoice: async () => kubeChoice }),
+      fronts: new KubeFronts({
+        paths, run: (args: string[], options?: RunOptions) => deps.run(args, options), readGateway: () => deps.readGateway(),
+        kubeSettings: async () => kubeSettings,
+        readKubeconfig: async () => ({
+          clusters: [{ name: "cluster", cluster: { server: "https://fixture.example" } }],
+          users: [{ name: "operator", user: { token: "fixture" } }],
+          contexts: [{ name: "dev", context: { cluster: "cluster", user: "operator" } }],
+        }),
+      }),
       onlineTimeoutMs: 1500,
     };
   });
@@ -1532,21 +1540,27 @@ describe("provisioning", () => {
   });
 
   describe("Kubernetes", () => {
-    beforeEach(() => {
+    let kubeAccess: KubeSelection;
+
+    beforeEach(async () => {
       inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
-      kubeChoice = { ...kubeChoice, enabled: true };
+      kubeSettings = { ...kubeSettings, enabled: true };
       let next = 41234;
       deps.freePort = async () => next++;
+      const { contexts, file } = await deps.fronts.listContexts("/fixture", [], null);
+      kubeAccess = { context: "dev", file, ticket: contexts[0].ticket! };
     });
 
-    it("gives a host of a repository with Kubernetes the kubectl kit, its front's token, secret, rule and port", async () => {
-      const created = await createHost(deps, hostsApi, { source: repo });
+    it("gives only an opted-in sandbox the kubectl kit, its front's token, secret, rule and port", async () => {
+      const created = await createHost(deps, hostsApi, { source: repo, kubeAccess });
       const { name, port } = created.record;
       const create = calls.find((args) => args[0] === "create")!;
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref, ensureKubectlKit(paths.root)]);
       const kube = created.record.kube!;
       expect(kube).toEqual({ port: 41235, placeholder: "sbx-cs-PH1", rule: "localhost:41235" });
       expect(kube.port).not.toBe(port);
+      expect(created.record.kubeAccess).toEqual({ context: kubeAccess.context, file: kubeAccess.file });
+      expect(created.record.kubeBinding).toBeTruthy();
       expect(calls).toContainEqual(["secret", "set-custom", "--sandbox", name, "--host", "host.docker.internal", "--host", "localhost", "--env", "PASEO_SBX_KUBE_TOKEN", "--value-stdin"]);
       expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "localhost:41235"]);
       const token = join(paths.root, "kube", `${name}.token`);
@@ -1568,23 +1582,33 @@ describe("provisioning", () => {
       // While the VM is made again, no other host can take the front's port.
       expect(heldAtCreate).toBe(true);
       expect(readFileSync(token, "utf8")).not.toBe(before);
-      kubeChoice = { ...kubeChoice, enabled: false };
-      expect((await recreateHost(deps, hostsApi, name, { agents: ["claude"] })).kube).toBeNull();
+      kubeSettings = { ...kubeSettings, enabled: false };
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess })).rejects.toThrow(/disabled/);
+      expect((await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess: null })).kube).toBeNull();
       expect(existsSync(token)).toBe(false);
-      kubeChoice = { ...kubeChoice, enabled: true };
-      await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      kubeSettings = { ...kubeSettings, enabled: true };
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess });
       expect(existsSync(token)).toBe(true);
       await removeHost(deps, hostsApi, name);
       expect(existsSync(token)).toBe(false);
     });
 
-    it("leaves a host of a repository without Kubernetes as it was", async () => {
-      kubeChoice = { ...kubeChoice, enabled: false };
+    it("does not grant access to another sandbox of the same repository without opt-in", async () => {
+      await createHost(deps, hostsApi, { source: repo, kubeAccess });
+      calls.length = 0;
       const created = await createHost(deps, hostsApi, { source: repo });
       expect(created.record.kube).toBeNull();
+      expect(created.record.kubeAccess).toBeNull();
       const create = calls.find((args) => args[0] === "create")!;
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref]);
       expect(calls.flat()).not.toContain("PASEO_SBX_KUBE_TOKEN");
+    });
+    it("rejects disabled, missing or stale-file selections before creating a VM", async () => {
+      await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, context: "missing" } })).rejects.toThrow(/not in the kubeconfig/);
+      await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, file: "/previous" } })).rejects.toThrow(/kubeconfig changed/);
+      kubeSettings = { ...kubeSettings, enabled: false };
+      await expect(createHost(deps, hostsApi, { source: repo, kubeAccess })).rejects.toThrow(/disabled/);
+      expect(calls.some(([operation]) => operation === "create")).toBe(false);
     });
   });
 

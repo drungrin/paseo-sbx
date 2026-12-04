@@ -36,21 +36,19 @@ describe("settings version 4", () => {
       hostNetwork: { "dir:/p/app": ["pypi.org"] },
       hostMcp: { "dir:/p/app": ["exa"] },
       hostAgents: { "git:/p/app/.git": ["claude", "codex"] },
-      // Version 7 moves the Kubernetes settings.
-      kubernetes: { enabled: true, kubeconfig: "", contexts: ["dev"] },
-      hostKubernetes: { "git:/p/app/.git": { enabled: false } },
+      kubernetes: { enabled: true, kubeconfig: "" },
     });
     expect(sandboxSettingsSchema.parse(migrated).hostKeepAliveMinutes).toBe(10);
   });
 
-  it("leaves version 7 settings as they are", async () => {
+  it("leaves version 8 settings as they are", async () => {
     const values = { hostKeepAliveMinutes: 5 };
-    expect(await migrateSettings(values, 7)).toBe(values);
+    expect(await migrateSettings(values, 8)).toBe(values);
   });
 
   it("serves the earliest versions too, and skips a repository entry that is not an object", async () => {
     const migrated = await migrateSettings({ enabledAgents: ["claude"], kube: false, repos: { "git:/p/a/.git": "broken", "git:/p/b/.git": { kube: true } } }, 1);
-    expect(migrated).toEqual({ kubernetes: { enabled: false, kubeconfig: "", contexts: [] }, hostKubernetes: { "git:/p/b/.git": { enabled: true } } });
+    expect(migrated).toEqual({ kubernetes: { enabled: false, kubeconfig: "" } });
     expect(sandboxSettingsSchema.parse(migrated).hostAgentsDefault).toEqual(["claude"]);
     expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
   });
@@ -124,12 +122,11 @@ describe("settings version 6", () => {
       5,
     );
     expect(migrated).toEqual({
-      kubernetes: { enabled: true, kubeconfig: "", contexts: [] },
+      kubernetes: { enabled: true, kubeconfig: "" },
       hostAgentsDefault: ["claude"],
       hostKeepAliveMinutes: 30,
       hostNetwork: { "git:/p/a/.git": ["x.example"] },
       hostMcp: {},
-      hostKubernetes: { "git:/p/a/.git": { enabled: false } },
       // A repository that set nothing about Codex follows the default.
       hostAgents: { "git:/p/a/.git": ["claude", "codex"], "git:/p/b/.git": ["claude"] },
     });
@@ -145,41 +142,20 @@ describe("settings version 6", () => {
   });
 });
 
-describe("settings version 7", () => {
-  it("moves the kept Kubernetes settings into kubernetes and hostKubernetes, dropping values of the wrong type", async () => {
-    const migrated = await migrateSettings(
-      {
-        kube: true,
-        kubeconfig: "~/.kube/work",
-        kubeContexts: ["dev", 3, "prod"],
-        hostKeepAliveMinutes: 30,
-        repos: {
-          "git:/p/a/.git": {
-            kube: true,
-            kubeContexts: { dev: true, prod: false },
-            kubeNamespaces: { dev: "team-a" },
-            kubeCurrent: "dev",
-            kubeNoDefault: false,
-          },
-          "git:/p/b/.git": { kube: "yes", kubeContexts: { dev: "on" } },
-          "git:/p/c/.git": "broken",
-        },
-      },
-      6,
-    );
-    expect(migrated).toEqual({
-      hostKeepAliveMinutes: 30,
+describe("settings version 8", () => {
+  it("keeps the master switch and path without migrating global or repo grants", async () => {
+    const migrated = await migrateSettings({
       kubernetes: { enabled: true, kubeconfig: "~/.kube/work", contexts: ["dev", "prod"] },
-      hostKubernetes: {
-        "git:/p/a/.git": { enabled: true, contexts: { dev: true, prod: false }, namespaces: { dev: "team-a" }, current: "dev", noDefault: false },
-      },
-    });
+      hostKeepAliveMinutes: 30,
+      hostKubernetes: { "git:/p/a/.git": { enabled: true, contexts: { dev: true }, namespaces: { dev: "team-a" }, current: "dev" } },
+    }, 7);
+    expect(migrated).toEqual({ hostKeepAliveMinutes: 30, kubernetes: { enabled: true, kubeconfig: "~/.kube/work" } });
     expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
   });
 
   it("leaves Kubernetes off when there was nothing to move", async () => {
     const migrated = await migrateSettings({ hostKeepAliveMinutes: 30 }, 6);
     expect(migrated).toEqual({ hostKeepAliveMinutes: 30 });
-    expect(sandboxSettingsSchema.parse(migrated).kubernetes).toEqual({ enabled: false, kubeconfig: "", contexts: [] });
+    expect(sandboxSettingsSchema.parse(migrated).kubernetes).toEqual({ enabled: false, kubeconfig: "" });
   });
 });

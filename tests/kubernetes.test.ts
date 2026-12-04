@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord } from "../shared/hosts";
-import { kubernetesChoice, type KubernetesChoice } from "../shared/kubernetes";
+import type { KubernetesSettings } from "../shared/settings";
 import { askCluster, forwardedHeaders, gate, KubeFront, WATCH_IDLE_MS, WATCH_QUIET_MS, type FrontConfig } from "../server/hosts/kube-front";
 import { KubeCredentials, type Credential, type CredentialSource } from "../server/hosts/kube-credentials";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
@@ -15,7 +15,7 @@ import { guestKubeconfig, hostContexts, hostKubeconfigPath, routeId, upstreamOf,
 import { installKube, KubeContexts, KubeFronts, removeKubeToken } from "../server/hosts/kubernetes";
 import { daemonArgs, HostDaemons } from "../server/hosts/daemon";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { writeRecord } from "../server/hosts/records";
+import { readRecord, writeRecord } from "../server/hosts/records";
 import type { RunOptions, SbxResult, SbxRunner } from "../server/hosts/sbx";
 import { EventEmitter, once } from "node:events";
 
@@ -35,8 +35,8 @@ function freePort(): Promise<number> {
 }
 
 it("requires a completed preview of an edited kubeconfig to save access, but always allows turning access off", () => {
-  const saved = { enabled: true, kubeconfig: "/existing", contexts: ["existing"] };
-  const draft = { enabled: true, kubeconfig: "/candidate", contexts: ["new"] };
+  const saved = { enabled: true, kubeconfig: "/existing" };
+  const draft = { enabled: true, kubeconfig: "/candidate" };
   expect(kubernetesSave(saved, draft, "/existing", true)).toBeNull();
   expect(kubernetesSave(saved, draft, "/candidate", false)).toBeNull();
   expect(kubernetesSave(saved, draft, "/candidate", true)).toEqual(draft);
@@ -44,29 +44,7 @@ it("requires a completed preview of an edited kubeconfig to save access, but alw
   expect(kubernetesSave(saved, { ...draft, enabled: false }, "/existing", true)).toEqual({ ...saved, enabled: false });
 });
 
-describe("Kubernetes choices", () => {
-  const settings = {
-    kubernetes: { enabled: true, kubeconfig: "", contexts: ["dev", "prod"] },
-    hostKubernetes: {
-      "git:/a/.git": { contexts: { prod: false, lab: true }, namespaces: { dev: "team" }, current: "dev" },
-      "git:/b/.git": { enabled: false },
-    },
-  };
-
-  it("takes a repository's own choice over the global one, context by context", () => {
-    expect(kubernetesChoice(settings, "git:/a/.git")).toEqual({
-      enabled: true,
-      contexts: ["dev", "lab"],
-      namespaces: { dev: "team" },
-      current: "dev",
-      noDefault: false,
-      kubeconfig: "",
-    });
-    expect(kubernetesChoice(settings, "git:/other/.git").contexts).toEqual(["dev", "prod"]);
-    expect(kubernetesChoice(settings, "git:/b/.git")).toMatchObject({ enabled: false, contexts: [] });
-    expect(kubernetesChoice({ ...settings, kubernetes: { ...settings.kubernetes, enabled: false } }, "git:/other/.git").contexts).toEqual([]);
-  });
-
+describe("Host kubeconfig", () => {
   it("finds the kubeconfig: the setting, else KUBECONFIG, else ~/.kube/config", () => {
     expect(hostKubeconfigPath("~/k", {}, "/home/u")).toBe("/home/u/k");
     expect(hostKubeconfigPath("", { KUBECONFIG: "/x" }, "/home/u")).toBe("/x");
@@ -926,11 +904,13 @@ describe("a host's front", () => {
   let paths: HostPaths;
   let calls: Array<{ args: string[]; input?: string }>;
   let placeholders: Record<string, string>;
-  let choice: KubernetesChoice;
+  let choice: KubernetesSettings;
   let fronts: KubeFronts;
   let gatewayToken: string | null;
   let gatewayBase: string;
   let logged: string[];
+  let frontDoc: KubeDoc;
+  let readFailure: Error | null;
   const closing: Array<() => void> = [];
 
   const run: SbxRunner = async (args: string[], options?: RunOptions): Promise<SbxResult> => {
@@ -947,17 +927,23 @@ describe("a host's front", () => {
     paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: root }, join(root, "home"));
     calls = [];
     placeholders = { PASEO_SBX_KUBE_TOKEN: "sbx-cs-KUBE", ANTHROPIC_AUTH_TOKEN: "sbx-cs-GW" };
-    choice = { enabled: true, contexts: ["dev", "aws"], namespaces: {}, current: null, noDefault: false, kubeconfig: "" };
+    choice = { enabled: true, kubeconfig: "/fixture" };
     gatewayToken = GATEWAY_TOKEN;
     gatewayBase = "http://host.docker.internal:8317/";
     logged = [];
+    frontDoc = structuredClone(doc);
+    frontDoc.contexts = frontDoc.contexts!.filter(({ name }) => name === "dev" || name === "prod");
+    readFailure = null;
     fronts = new KubeFronts(
       {
         paths,
         run,
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
-        readKubeconfig: async () => doc,
+        kubeSettings: async () => choice,
+        readKubeconfig: async () => {
+          if (readFailure) throw readFailure;
+          return frontDoc;
+        },
       },
       (message) => logged.push(message),
     );
@@ -969,10 +955,15 @@ describe("a host's front", () => {
   });
 
   async function host(overrides: Partial<HostRecord> = {}): Promise<HostRecord> {
-    const port = await freePort();
-    const kube = await installKube(run, paths, "paseo-host-app-0123abcd", port);
+    const name = overrides.name ?? "paseo-host-app-0123abcd";
+    const kubeAccess = overrides.kubeAccess === undefined ? { context: "dev", file: "/fixture" } : overrides.kubeAccess;
+    const { contexts } = await fronts.listContexts("/fixture", [], null);
+    const access = kubeAccess ? await fronts.validateAccess({
+      ...kubeAccess, ticket: contexts.find(({ name }) => name === kubeAccess.context)!.ticket!,
+    }) : null;
+    const kube = access ? await installKube(run, paths, name, await freePort(), access) : { kube: null };
     return writeRecord(paths, {
-      name: "paseo-host-app-0123abcd",
+      name,
       source: "/src/app",
       repository: "git:/src/app/.git",
       branch: "main",
@@ -988,7 +979,8 @@ describe("a host's front", () => {
       agents: [],
       memoryMiB: null,
       cpus: null,
-      kube,
+      ...kube,
+      kubeAccess,
       mcp: [],
       ports: [],
       state: "active",
@@ -1034,7 +1026,7 @@ describe("a host's front", () => {
     expect(write.input).not.toContain(GATEWAY_TOKEN);
     expect(write.input).not.toContain(readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim());
     const view = fronts.view(record.name)!;
-    expect(view).toMatchObject({ state: "ready", port: record.kube!.port, skipped: [{ name: "aws", reason: expect.stringMatching(/aws/) }], error: null });
+    expect(view).toMatchObject({ state: "ready", port: record.kube!.port, skipped: [], error: null });
     expect(view.contexts).toEqual([{ name: "dev", namespace: "default", url: expect.stringMatching(new RegExp(`^http://host.docker.internal:${record.kube!.port}/c/[0-9a-f]{16}$`)) }]);
 
     // It answers on its port: the gateway token in a forwarded header is refused before any cluster.
@@ -1049,7 +1041,6 @@ describe("a host's front", () => {
   });
 
   it("filters both gateway credentials while the proxy rotates to the new one", async () => {
-    const record = await host();
     const cluster = http.createServer((_req, res) => res.end("{}"));
     const port = await listen(cluster);
     closing.push(() => { cluster.closeAllConnections(); cluster.close(); });
@@ -1070,10 +1061,11 @@ describe("a host's front", () => {
         return run(args, options);
       },
       readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-      kubeChoice: async () => ({ ...choice, contexts: ["dev"] }),
+      kubeSettings: async () => choice,
       readKubeconfig: async () => local,
     });
     closing.push(() => fronts.stopAll());
+    const record = await host();
     fronts.start(record);
     await fronts.settled(record.name);
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
@@ -1095,16 +1087,199 @@ describe("a host's front", () => {
     expect((await call("kubectl/fixture")).status).toBe(200);
   });
 
-  it("applies changed settings to a running front", async () => {
+  it("revokes immediately, resumes a stored grant, and never rebinds it to another kubeconfig", async () => {
     const record = await host();
     fronts.start(record);
     await fronts.settled(record.name);
-    choice = { ...choice, enabled: false, contexts: [] };
+    const port = record.kube!.port;
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    choice = { ...choice, enabled: false };
     calls = [];
-    fronts.refreshAll();
+    fronts.refreshAll(true);
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect((await ask(port, "/c/old/api")).status).toBe(503);
     await fronts.settled(record.name);
     expect(JSON.parse(calls.at(-1)!.input!).contexts).toEqual([]);
-    expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off for this host's repository/) });
+    expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off in the plugin settings/) });
+    choice = { ...choice, enabled: true };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    choice = { ...choice, kubeconfig: "/other" };
+    fronts.refreshAll(true);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/kubeconfig changed/) });
+  });
+
+  it.each(["missing", "empty"])("invalidates a changed kubeconfig path even when the front token is %s", async (problem) => {
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    const file = join(paths.root, "kube", `${record.name}.token`);
+    const token = readFileSync(file);
+    if (problem === "missing") rmSync(file);
+    else writeFileSync(file, "");
+    choice = { ...choice, kubeconfig: "/other" };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/kubeconfig changed/) });
+    expect(readRecord(paths, record.name)?.kubeBinding).toBeUndefined();
+
+    writeFileSync(file, token, { mode: 0o600 });
+    choice = { ...choice, kubeconfig: "/fixture" };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/choose the context again/) });
+  });
+
+  it.each(["cluster server", "token file"])("requires explicit reselection after changing only the selected %s", async (change) => {
+    const local = http.createServer((_req, res) => res.end("{}"));
+    const port = await listen(local);
+    closing.push(() => { local.closeAllConnections(); local.close(); });
+    const cluster = frontDoc.clusters![0].cluster;
+    cluster.server = `http://127.0.0.1:${port}`;
+    const tokenFile = join(root, "fixture-token");
+    writeFileSync(tokenFile, "initial-fixture");
+    frontDoc.users![0].user = { tokenFile };
+    const saved = await host();
+    const sibling = await host({ name: "paseo-host-sibling-0123abcd", kubeAccess: { context: "prod", file: "/fixture" } });
+    fronts.start(saved);
+    fronts.start(sibling);
+    await Promise.all([fronts.settled(saved.name), fronts.settled(sibling.name)]);
+    const old = (await fronts.listContexts("/fixture", [], saved)).contexts[0].ticket!;
+    const selection = { context: "dev", file: "/fixture", ticket: old };
+    // A keep request must match the record being recreated, not just any valid picker ticket.
+    await expect(fronts.validateAccess(selection, sibling)).rejects.toThrow(/choose the context again in Recreate/);
+    const secret = readFileSync(join(paths.root, "kube", `${saved.name}.token`), "utf8").trim();
+    const request = () => ask(saved.kube!.port, `/c/${routeId(secret, "dev")}/version`, { "impersonate-user": secret });
+    expect((await request()).status).toBe(200);
+
+    if (change === "cluster server") cluster.server = `http://127.0.0.1:${port}/new-target`;
+    else writeFileSync(tokenFile, "renewed-fixture");
+    await expect(fronts.validateAccess(selection)).rejects.toThrow(/out of date/);
+    await expect(fronts.validateAccess(saved)).rejects.toThrow(/choose the context again in Recreate/);
+    if (change === "cluster server") {
+      fronts.refreshAll();
+      await Promise.all([fronts.settled(saved.name), fronts.settled(sibling.name)]);
+    }
+    const changed = await fronts.listContexts("/fixture", [], saved);
+    expect(changed.retained).toBeNull();
+    expect((await request()).status).toBe(503); // Either a front refresh or opening the picker revokes access.
+    fronts.refreshAll();
+    await fronts.settled(saved.name);
+    expect(fronts.view(saved.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/choose the context again in Recreate/) });
+    expect(fronts.view(sibling.name)?.contexts.map(({ name }) => name)).toEqual(["prod"]);
+    expect(readRecord(paths, saved.name)?.kubeBinding).toBeUndefined();
+    await expect(fronts.validateAccess({ ...selection, ticket: changed.contexts[0].ticket! })).resolves.toMatchObject({ access: saved.kubeAccess });
+
+    cluster.server = `http://127.0.0.1:${port}`;
+    writeFileSync(tokenFile, "initial-fixture");
+    fronts.refreshAll();
+    await fronts.settled(saved.name);
+    expect(fronts.view(saved.name)?.contexts).toEqual([]); // A detected change needs an explicit choice even if reverted.
+  });
+
+  it.each(["picker", "front refresh"])("preserves a missing context's binding when detected by the %s", async (detector) => {
+    const original = frontDoc;
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    frontDoc = {}; // A missing kubeconfig can appear as a successful empty read.
+    if (detector === "picker") {
+      expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({
+        error: null, contexts: [], retained: null, retentionError: expect.stringMatching(/context is unavailable/),
+      });
+    } else {
+      fronts.refreshAll();
+      await fronts.settled(record.name);
+      expect(fronts.view(record.name)?.error).toMatch(/not in the kubeconfig/);
+    }
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+
+    frontDoc = original;
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+  });
+
+  it("leaves a live grant alone after a failed picker read but closes it on refresh", async () => {
+    const cluster = http.createServer((_req, res) => res.end("{}"));
+    const port = await listen(cluster);
+    closing.push(() => { cluster.closeAllConnections(); cluster.close(); });
+    frontDoc.clusters![0].cluster = { server: `http://127.0.0.1:${port}` };
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+
+    readFailure = new Error("fixture certificate could not be read");
+    expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({ error: readFailure.message });
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+    const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
+    const version = () => ask(record.kube!.port, `/c/${routeId(token, "dev")}/version`, { "impersonate-user": token });
+    expect((await version()).status).toBe(200);
+
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect((await version()).status).toBe(503);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+  });
+
+  it.each([
+    ["cluster", "missing"], ["cluster", "empty"], ["front", "missing"], ["front", "empty"],
+  ])("suspends access without forgetting the grant when the %s token is %s", async (which, problem) => {
+    const tokenFile = join(root, "fixture-token");
+    writeFileSync(tokenFile, "original-fixture");
+    frontDoc.users![0].user = { tokenFile };
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    const file = which === "cluster" ? tokenFile : join(paths.root, "kube", `${record.name}.token`);
+    const before = readFileSync(file);
+    if (problem === "empty") writeFileSync(file, "");
+    else rmSync(file);
+    if (which === "cluster") {
+      fronts.refreshAll();
+      await fronts.settled(record.name);
+      expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(problem === "empty" ? /token file is empty/ : /ENOENT/) });
+      expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+    }
+    const picker = await fronts.listContexts("/fixture", [], record);
+    expect(picker).toMatchObject({ retained: null, retentionError: expect.stringMatching(/could not be read/) });
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+
+    writeFileSync(file, before, { mode: 0o600 });
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+  });
+
+  it("does not serve an older explicit selection without a binding", async () => {
+    const record = await host({ kubeBinding: undefined });
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/choose the context again in Recreate/) });
+  });
+
+  it("does not start a front or advertise a VM kubeconfig for a previously inherited grant", async () => {
+    const record = await host();
+    record.kubeAccess = null;
+    delete record.kubeBinding;
+    writeRecord(paths, record);
+    calls = [];
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toBeNull();
+    expect(calls).toEqual([]);
+    expect(daemonArgs(record, "/l").at(-1)).not.toContain("KUBECONFIG");
   });
 
   it("keeps serving when the VM's kubeconfig cannot be written, and says so", async () => {
@@ -1122,8 +1297,8 @@ describe("a host's front", () => {
           return base(args, options);
         },
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
-        readKubeconfig: async () => doc,
+        kubeSettings: async () => choice,
+        readKubeconfig: async () => frontDoc,
       },
       (message) => logged.push(message),
     );
@@ -1134,16 +1309,16 @@ describe("a host's front", () => {
     expect(view).toMatchObject({ state: "ready", error: null });
     const id = view.contexts[0].url.split("/c/")[1];
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
-    choice = { ...choice, contexts: [] };
+    choice = { ...choice, enabled: false };
     failExec = true;
     fronts.refreshAll();
     await fronts.settled(record.name);
     expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/^the VM's kubeconfig was not written: .*sandbox is not running/) });
-    expect((await ask(record.kube!.port, `/c/${id}/x`, { "impersonate-user": token })).status).toBe(404);
+    expect((await ask(record.kube!.port, `/c/${id}/x`, { "impersonate-user": token })).status).toBe(503);
     expect(logged).toEqual([expect.stringMatching(/kubeconfig was not written/)]);
   });
 
-  it("serves a context that signs in with a command, and leaves out one that cannot run", async () => {
+  it("renews an unchanged exec credential, but does not run a changed exec definition for a stale selection", async () => {
     const seen: IncomingMessage[] = [];
     const cluster = http.createServer();
     echoServer(cluster, seen);
@@ -1165,37 +1340,55 @@ describe("a host's front", () => {
       ],
     };
     const runs: string[] = [];
+    let now = 0;
     const credentials = new KubeCredentials({
+      now: () => now,
       run: async (command) => {
         runs.push(command);
-        return { code: 0, stdout: JSON.stringify({ kind: "ExecCredential", status: { token: "from-plugin" } }), stderr: "" };
+        const status = { token: `from-plugin-${runs.length}`, expirationTimestamp: new Date(now + 180_000).toISOString() };
+        return { code: 0, stdout: JSON.stringify({ kind: "ExecCredential", status }), stderr: "" };
       },
     });
-    choice = { ...choice, contexts: ["eks", "sso"] };
     fronts = new KubeFronts(
       {
         paths,
         run,
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
+        kubeSettings: async () => choice,
         readKubeconfig: async () => signed,
         credentials,
       },
       (message) => logged.push(message),
     );
     closing.push(() => fronts.stopAll());
-    const record = await host();
+    await expect(fronts.validateAccess({ context: "sso", file: "/fixture", ticket: "fixture" })).rejects.toThrow(/always asks for input/);
+    const record = await host({ kubeAccess: { context: "eks", file: "/fixture" } });
     fronts.start(record);
     await fronts.settled(record.name);
     const view = fronts.view(record.name)!;
     expect(view.contexts.map((context) => context.name)).toEqual(["eks"]);
-    expect(view.skipped).toEqual([{ name: "sso", reason: expect.stringMatching(/always asks for input/) }]);
+    expect(view.skipped).toEqual([]);
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
     const id = view.contexts[0].url.split("/c/")[1];
-    const got = await ask(record.kube!.port, `/c/${id}/version`, { host: `localhost:${record.kube!.port}`, "impersonate-user": token });
-    expect(got.status).toBe(200);
-    expect(seen[0].headers.authorization).toBe("Bearer from-plugin");
-    expect(runs).toEqual(["get-token"]);
+    const request = () => ask(record.kube!.port, `/c/${id}/version`, { host: `localhost:${record.kube!.port}`, "impersonate-user": token });
+    expect((await request()).status).toBe(200);
+    expect(seen[0].headers.authorization).toBe("Bearer from-plugin-1");
+    const listing = await fronts.listContexts("/fixture", [], record);
+    expect(listing.retained).toBe("eks");
+    now += 180_000;
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect((await request()).status).toBe(200);
+    expect(seen[1].headers.authorization).toBe("Bearer from-plugin-2");
+
+    signed.users![0].user.exec = { ...exec, args: ["different-identity"] };
+    const changed = await fronts.listContexts("/fixture", ["eks"], record, listing.contexts[0].ticket);
+    expect(changed.retained).toBeNull();
+    expect(changed.contexts[0]).toMatchObject({ admin: null, adminError: null });
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect((await request()).status).toBe(503);
+    expect(runs).toEqual(["get-token", "get-token"]);
   });
 
   it("tries the front's port again on each refresh while another process holds it", async () => {

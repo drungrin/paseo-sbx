@@ -4,7 +4,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 ## How it works
 
-**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (any of Claude Code, Codex, Pi and Google Antigravity), and memory and CPUs. It then:
+**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (any of Claude Code, Codex, Pi and Google Antigravity), memory and CPUs, and an optional Kubernetes context for that sandbox. It then:
 
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
 2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
@@ -13,7 +13,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 Leaving the screen loses nothing; **Cancel** undoes a creation.
 
-**Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and six sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Agents** (change the host's agents with **Recreate**, below), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **Kubernetes** (the repository's own choice of this host's contexts, below), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
+**Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and six sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Agents** (change the host's agents with **Recreate**, below), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **Kubernetes** (this sandbox's selected context, below), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
 
 Once the app has loaded the sidebar since the plugin started, a host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone.
 
@@ -29,7 +29,7 @@ Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to requests for the service's hosts. Your gateway's token is stored this way for each sandbox.
 - MCP servers, through sbx's MCP gateway on this host, which keeps their tokens and keys. Each sandbox has a fixed set: its agents cannot add servers.
 - Ports you publish, on `127.0.0.1` only.
-- Kubernetes, when its repository has it on: the API of the chosen contexts of this host's kubeconfig, through a front on this host that signs in with this host's credentials (certificate, token, or a non-interactive exec plugin run here). The VM gets a placeholder useless outside its proxy, never a key; what crosses is the power of each context's identity while the sandbox exists, and the screens warn when a context is an admin. Set it in the plugin settings, and per repository in **Details → Kubernetes**.
+- Kubernetes is off for each new sandbox until explicitly selected. The plugin settings have a master switch and kubeconfig path; **New sandbox workspace** picks at most one context. Use **Details → Kubernetes → Configure Recreate** to add, change, or remove it. The VM gets the selected identity's API permissions, but only a proxy placeholder, not the credentials. Turning the master switch off revokes access. If the front detects a change to the selected context's definition or static credential, select it again in Recreate; credentials renewed by an unchanged exec configuration still work. Previous global or repository selections are not inherited. Older sandboxes keep running and need Recreate to opt in.
 
 The plugin's sbx instance is its own: its sandboxes, settings, network policy, secrets and Docker sign-in are apart from your own `sbx`, and it does not use your OS keyring, so your global sbx secrets do not reach sandbox hosts. Before any VM runs, the plugin turns off the instance's SSH agent forwarding and its opening of URLs in your browser.
 
@@ -41,7 +41,7 @@ With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHR
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. The upgrade neither migrates nor cleans up anything of that model: before upgrading, archive the old agents and remove the old sandboxes from the old **Docker Sandboxes** screen. What is left otherwise (the old providers and the Sandbox terminal in Paseo's config, the old VMs, the old model's folders) is cleaned by hand, as the README's [Upgrading from the old model](README.md#upgrading-from-the-old-model) describes. The old settings go, except the Kubernetes settings and Codex among the additional CLIs, which new hosts then start with; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
+Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. The upgrade neither migrates nor cleans up anything of that model: before upgrading, archive the old agents and remove the old sandboxes from the old **Docker Sandboxes** screen. What is left otherwise (the old providers and the Sandbox terminal in Paseo's config, the old VMs, the old model's folders) is cleaned by hand, as the README's [Upgrading from the old model](README.md#upgrading-from-the-old-model) describes. The old settings go, except the Kubernetes master switch and kubeconfig path, and Codex among the additional CLIs; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Limits
 
