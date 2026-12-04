@@ -1,6 +1,6 @@
 import { catalogAgent, DEFAULT_MIX, knownMix, WORKLOAD } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
-import type { Tone } from "./kit";
+import type { Tone } from "@drungrin/paseo-ui-kit";
 
 /** The last segment of a path. */
 export function baseName(path: string): string {

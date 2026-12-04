@@ -1,18 +1,34 @@
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  Disclosure,
+  Empty,
+  Field,
+  Input,
+  Section,
+  Stat,
+  Tabs,
+  useKitTokens,
+  type Tone,
+} from "@drungrin/paseo-ui-kit";
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
-import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
-import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
+import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
+import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
 import { HostKubernetesSection } from "./host-kubernetes";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
-import { HostSecretsSection } from "./host-secrets";
 import {
   useCancelHost,
   useHostDetails,
+  useHostNetwork,
   useHostRecords,
   usePublishHostPort,
   useRemoveHost,
@@ -20,97 +36,130 @@ import {
   useStopHost,
   useUnpublishHostPort,
 } from "./host-queries";
-import { Actions, Button, ConfirmButton, Field, ListRow, Note, Section, Stat, Toggle, text, type Theme } from "./kit";
+import { HostSecretsSection } from "./host-secrets";
 
 type HostRow = ListedHost;
 type Busy = { isPending: boolean; variables?: unknown };
 const busyFor = (mutation: Busy, name: string) => mutation.isPending && mutation.variables === name;
 
+const STATE_META: Record<HostRecord["state"], { label: string; tone: Tone; moving?: boolean }> = {
+  provisioning: { label: "Creating", tone: "primary", moving: true },
+  active: { label: "Running", tone: "success", moving: true },
+  stopped: { label: "Stopped", tone: "neutral" },
+  archived: { label: "Archived", tone: "neutral" },
+  failed: { label: "Failed", tone: "destructive" },
+};
+
 /**
- * Creations under way, and the ones that failed or were left half done (a crash): their step, and
- * Cancel for a live one or Remove for what is left. Shown on the New sandbox workspace screen too.
+ * Creations under way and failed/interrupted hosts, with Cancel for active ones and a clear
+ * removal confirmation dialog for leftover ones. Shared with NewSandboxScreen.
  */
 export function InProgressSection({
   hosts,
-  theme,
   onDetails,
 }: {
   hosts: readonly HostRow[];
-  theme: Theme;
-  /** Opens a host's detail, where a failed one can be recreated (the Sandbox hosts screen). */
   onDetails?(name: string): void;
 }) {
   const cancel = useCancelHost();
   const remove = useRemoveHost();
+  const [removing, setRemoving] = useState<HostRow | null>(null);
   const rows = hosts.filter((record) => record.state === "provisioning" || record.state === "failed");
   if (rows.length === 0) return null;
+
   return (
-    <Section title="In progress" theme={theme}>
-      {rows.map((record, index) => (
-        <ListRow
-          key={record.name}
-          first={index === 0}
-          title={`${baseName(record.source)}/${record.branch}`}
-          detail={
-            <Text style={text(theme, 12, "400", record.state !== "failed")}>
-              {record.state === "failed"
-                ? `Failed: ${record.error ?? "unknown error"}${record.recreating && !onDetails ? " Recreate is in Sandbox hosts, in this host's Details." : ""}`
-                : record.creating
-                  ? `${record.step ?? "Working"}…`
-                  : "Stopped before it finished: remove what is left."}
-            </Text>
-          }
-          aside={
-            record.creating ? (
-              <Button
-                label={record.step === CANCELLING ? "Cancelling" : "Cancel"}
-                small
-                busy={busyFor(cancel, record.name) || record.step === CANCELLING}
-                onPress={() => cancel.mutate(record.name)}
-                theme={theme}
-              />
-            ) : (
-              <>
-                {onDetails && record.recreating ? <Button label="Details" small onPress={() => onDetails(record.name)} theme={theme} /> : null}
-                <ConfirmButton
-                  label="Remove"
-                  confirmLabel={
-                    !record.recreating
-                      ? "Remove what is left"
-                      : record.step === CAPTURING_COMMITS
-                        ? "Remove the VM with its commits"
-                        : "Remove, with the VM's commits"
-                  }
-                  small
-                  busy={busyFor(remove, record.name)}
-                  onConfirm={() => remove.mutate(record.name)}
-                  theme={theme}
+    <Section title={`In progress (${rows.length})`}>
+      <Card>
+        <View role="list" accessibilityLabel="Sandboxes in progress" style={{ gap: 12 }}>
+          {rows.map((record, index) => (
+            <ItemRow
+              key={record.name}
+              first={index === 0}
+              title={`${baseName(record.source)}/${record.branch}`}
+              badge={
+                <StatusChip
+                  label={record.state === "failed" ? "Failed" : record.creating ? "Creating" : "Interrupted"}
+                  tone={record.state === "failed" ? "destructive" : record.creating ? "primary" : "warning"}
+                  moving={record.state === "provisioning" && record.creating}
                 />
-              </>
-            )
-          }
-          theme={theme}
-        />
-      ))}
-      {cancel.error ? <Note tone="danger" theme={theme}>{errorMessage(cancel.error)}</Note> : null}
-      {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
+              }
+              detail={
+                <HelperText tone={record.state === "failed" ? "destructive" : undefined}>
+                  {record.state === "failed"
+                    ? `${record.error ?? "Unknown error"}${record.recreating && !onDetails ? " Open Sandbox hosts → Manage to retry Recreate." : ""}`
+                    : record.creating
+                      ? `${record.step ?? "Working"}…`
+                      : "Stopped before finishing. Remove leftover files to clean up."}
+                </HelperText>
+              }
+              aside={
+                record.creating ? (
+                  <Button
+                    label={record.step === CANCELLING ? "Cancelling…" : "Cancel"}
+                    size="sm"
+                    variant="secondary"
+                    busy={busyFor(cancel, record.name) || record.step === CANCELLING}
+                    onPress={() => cancel.mutate(record.name)}
+                  />
+                ) : (
+                  <>
+                    {onDetails && record.recreating ? (
+                      <Button label="Manage" size="sm" variant="secondary" onPress={() => onDetails(record.name)} />
+                    ) : null}
+                    <Button
+                      label="Remove"
+                      size="sm"
+                      variant="danger"
+                      busy={busyFor(remove, record.name)}
+                      onPress={() => setRemoving(record)}
+                    />
+                  </>
+                )
+              }
+            />
+          ))}
+        </View>
+        {cancel.error ? <Alert tone="destructive" title="Cancel failed" description={errorMessage(cancel.error)} /> : null}
+        {remove.error ? <Alert tone="destructive" title="Remove failed" description={errorMessage(remove.error)} /> : null}
+      </Card>
+
+      <Dialog
+        visible={removing !== null}
+        title={removing ? `Remove ${baseName(removing.source)}/${removing.branch}?` : "Remove sandbox?"}
+        onClose={() => setRemoving(null)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
+            <Button
+              label="Remove"
+              variant="danger"
+              busy={removing ? busyFor(remove, removing.name) : false}
+              onPress={() => {
+                if (!removing) return;
+                const name = removing.name;
+                setRemoving(null);
+                remove.mutate(name);
+              }}
+            />
+          </>
+        }
+      >
+        <HelperText>
+          {removing?.recreating
+            ? removing.step === CAPTURING_COMMITS
+              ? "This deletes the VM and its captured commits in the staging clone."
+              : "This deletes the VM, its agents, and its commits in the staging clone."
+            : "This cleans up the incomplete VM and leftover staging files."}
+        </HelperText>
+      </Dialog>
     </Section>
   );
 }
 
-const STATE_LABEL: Record<HostRecord["state"], string> = {
-  provisioning: "Creating",
-  active: "Running",
-  stopped: "Stopped",
-  archived: "Archived",
-  failed: "Failed",
-};
-
-type Tab = "ports" | "agents" | "network" | "kubernetes" | "mcp" | "secrets";
+type DetailTab = "ports" | "agents" | "network" | "kubernetes" | "mcp" | "secrets";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
-/** A whole number from 1 to 65535, or null. */
 function parsePort(value: string): number | null {
   const trimmed = value.trim();
   if (!/^\d+$/.test(trimmed)) return null;
@@ -118,21 +167,18 @@ function parsePort(value: string): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
-/**
- * The ports of a sandbox host's VM published on this host's loopback: Paseo's own connection, and
- * the ones published here for web apps running in the VM (Open, Unpublish); a form to publish one.
- */
-function PortsSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
+function PortsSection({ record, compact }: { record: ListedHost; compact: boolean }) {
   const details = useHostDetails(record.name);
   const publish = usePublishHostPort();
   const unpublish = useUnpublishHostPort();
   const [sandboxPort, setSandboxPort] = useState("");
   const [hostPort, setHostPort] = useState("");
+  const [removing, setRemoving] = useState<{ sandboxPort: number; hostPort: number } | null>(null);
+
   const vmPort = parsePort(sandboxPort);
   const loopbackPort = parsePort(hostPort);
   const running = record.state === "active";
   const ready = running && vmPort !== null && loopbackPort !== null && !publish.isPending;
-  // A stopped VM lists no ports: the last list may still be there until the next refresh.
   const ports = running ? (details.data?.ports ?? []) : [];
 
   function submit() {
@@ -149,218 +195,364 @@ function PortsSection({ record, theme, onClose }: { record: ListedHost; theme: T
   }
 
   return (
-    <Section
-      title={`Ports · ${baseName(record.source)}/${record.branch}`}
-      aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-      theme={theme}
-    >
-      <Note theme={theme}>
-        A web app in the VM opens in your browser through a port of this host, on 127.0.0.1 only. In the VM it must listen on
-        0.0.0.0, not 127.0.0.1.
-      </Note>
+    <Card>
+      <HelperText>
+        Publish a web server running in the VM to this host on 127.0.0.1 only. Inside the VM, listen on 0.0.0.0 (not 127.0.0.1).
+      </HelperText>
+
       {!running ? (
-        <Note theme={theme}>
-          {record.ports.length === 0
-            ? "The VM is not running: it publishes nothing now."
-            : `The VM is not running. These ports stay held for it, so no other sandbox host takes them, and come back when it starts: ${record.ports
-                .map((port) => `127.0.0.1:${port.hostPort} → ${port.sandboxPort}`)
-                .join(", ")}.`}
-        </Note>
+        <Alert
+          tone="neutral"
+          title="VM is not running"
+          description={
+            record.ports.length === 0
+              ? "No ports are currently published."
+              : `Reserved ports will restore when the VM starts: ${record.ports
+                  .map((port) => `127.0.0.1:${port.hostPort} → ${port.sandboxPort}`)
+                  .join(", ")}.`
+          }
+        />
       ) : ports.length === 0 && details.data?.exists === true ? (
-        <Note theme={theme}>None.</Note>
-      ) : null}
-      {ports.map((port, index) => {
-        const address = `http://127.0.0.1:${port.hostPort}`;
-        const input = { name: record.name, sandboxPort: port.sandboxPort, hostPort: port.hostPort };
-        const busy = unpublish.isPending && unpublish.variables?.hostPort === port.hostPort && unpublish.variables.sandboxPort === port.sandboxPort;
-        return (
-          <ListRow
-            key={`${port.hostIp}:${port.hostPort}:${port.sandboxPort}`}
-            first={index === 0}
-            title={`${port.hostIp || "127.0.0.1"}:${port.hostPort} → ${port.sandboxPort}`}
-            detail={port.paseo ? "Paseo in the VM: this daemon's connection to the host" : port.protocol}
-            monospace
-            aside={
-              // The screen publishes on loopback only; another address was published outside it.
-              port.paseo || !LOOPBACK.has(port.hostIp) ? null : (
-                <>
-                  <Button label="Open" small onPress={() => void openExternalUrl(address)} theme={theme} />
-                  <ConfirmButton
-                    label="Unpublish"
-                    confirmLabel={`Unpublish ${port.hostPort}`}
-                    small
-                    busy={busy}
-                    onConfirm={() => unpublish.mutate(input)}
-                    theme={theme}
-                  />
-                </>
-              )
-            }
-            theme={theme}
-          />
-        );
-      })}
+        <Empty title="No published ports" description="Forward a port below to open a web app running in this sandbox." />
+      ) : (
+        <View role="list" accessibilityLabel="Published ports" style={{ gap: 12 }}>
+          {ports.map((port, index) => {
+            const address = `http://127.0.0.1:${port.hostPort}`;
+            const busy =
+              unpublish.isPending &&
+              unpublish.variables?.hostPort === port.hostPort &&
+              unpublish.variables.sandboxPort === port.sandboxPort;
+            return (
+              <ItemRow
+                key={`${port.hostIp}:${port.hostPort}:${port.sandboxPort}`}
+                first={index === 0}
+                title={`${port.hostIp || "127.0.0.1"}:${port.hostPort} → ${port.sandboxPort}`}
+                monospace
+                badge={port.paseo ? <Badge label="Paseo daemon" tone="primary" /> : <Badge label={port.protocol} tone="neutral" />}
+                detail={port.paseo ? "Internal connection between this daemon and the sandbox" : undefined}
+                aside={
+                  port.paseo || !LOOPBACK.has(port.hostIp) ? null : (
+                    <>
+                      <Button label="Open" size="sm" variant="primary" onPress={() => void openExternalUrl(address)} />
+                      <Button
+                        label="Unpublish"
+                        size="sm"
+                        variant="quiet"
+                        busy={busy}
+                        onPress={() => setRemoving({ sandboxPort: port.sandboxPort, hostPort: port.hostPort })}
+                      />
+                    </>
+                  )
+                }
+              />
+            );
+          })}
+        </View>
+      )}
+
       {running ? (
         <>
-          <Text style={text(theme, 13, "600")}>Publish a port</Text>
-          <Field
-            label="Port in the VM"
-            value={sandboxPort}
-            onChangeText={setSandboxPort}
-            placeholder="3000"
-            error={sandboxPort.trim() !== "" && vmPort === null ? "A port from 1 to 65535." : null}
-            width={140}
-            theme={theme}
-          />
-          <Field
-            label="Port on this host (127.0.0.1)"
-            hint="Pick one that is free here."
-            value={hostPort}
-            onChangeText={setHostPort}
-            onSubmit={submit}
-            placeholder="3000"
-            error={hostPort.trim() !== "" && loopbackPort === null ? "A port from 1 to 65535." : null}
-            width={140}
-            theme={theme}
-          />
-          <Actions>
-            <Button label="Publish" small kind="primary" busy={publish.isPending} disabled={!ready} onPress={submit} theme={theme} />
-          </Actions>
+          <Divider />
+          <View style={{ gap: 10 }}>
+            <ResponsiveRow compact={compact}>
+              <View style={{ flex: 1 }}>
+                <Field
+                  label="Port in VM"
+                  error={sandboxPort.trim() !== "" && vmPort === null ? "Enter 1–65535." : null}
+                >
+                  <Input
+                    value={sandboxPort}
+                    onChangeText={setSandboxPort}
+                    accessibilityLabel="Port in VM"
+                    placeholder="3000"
+                    monospace
+                    invalid={sandboxPort.trim() !== "" && vmPort === null}
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1 }}>
+                <Field
+                  label="Port on host (127.0.0.1)"
+                  error={hostPort.trim() !== "" && loopbackPort === null ? "Enter 1–65535." : null}
+                >
+                  <Input
+                    value={hostPort}
+                    onChangeText={setHostPort}
+                    accessibilityLabel="Port on host"
+                    placeholder="3000"
+                    monospace
+                    invalid={hostPort.trim() !== "" && loopbackPort === null}
+                    onSubmitEditing={submit}
+                  />
+                </Field>
+              </View>
+            </ResponsiveRow>
+            <Actions>
+              <Button
+                label="Publish port"
+                busyLabel="Publishing…"
+                size="sm"
+                variant="primary"
+                busy={publish.isPending}
+                disabled={!ready}
+                onPress={submit}
+              />
+            </Actions>
+          </View>
         </>
       ) : null}
-      {publish.error ? <Note tone="danger" theme={theme}>{errorMessage(publish.error)}</Note> : null}
-      {unpublish.error ? <Note tone="danger" theme={theme}>{errorMessage(unpublish.error)}</Note> : null}
-    </Section>
+
+      {publish.error ? <Alert tone="destructive" title="Publish failed" description={errorMessage(publish.error)} /> : null}
+      {unpublish.error ? <Alert tone="destructive" title="Unpublish failed" description={errorMessage(unpublish.error)} /> : null}
+
+      <Dialog
+        visible={removing !== null}
+        title={removing ? `Unpublish port ${removing.hostPort}?` : "Unpublish port?"}
+        onClose={() => setRemoving(null)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
+            <Button
+              label="Unpublish"
+              variant="danger"
+              busy={unpublish.isPending}
+              onPress={() => {
+                if (!removing) return;
+                const target = removing;
+                setRemoving(null);
+                unpublish.mutate({ name: record.name, ...target });
+              }}
+            />
+          </>
+        }
+      >
+        <HelperText>
+          This stops forwarding 127.0.0.1:{removing?.hostPort} to VM port {removing?.sandboxPort}.
+        </HelperText>
+      </Dialog>
+    </Card>
   );
 }
 
-/** A host's Kubernetes front: the contexts its VM reaches through it, the ones it cannot serve, and why. */
-function KubernetesNote({ record, view, theme }: { record: ListedHost; view: HostDetails["kubernetes"]; theme: Theme }) {
+function KubernetesSummary({ record, view }: { record: ListedHost; view: HostDetails["kubernetes"] }) {
   if (!view) {
-    return <Note theme={theme}>{`Kubernetes: its front (127.0.0.1:${record.kube!.port}) runs while the host does.`}</Note>;
+    return (
+      <Alert
+        tone="neutral"
+        title="Kubernetes front"
+        description={`Front on 127.0.0.1:${record.kube!.port} runs while the sandbox is active.`}
+      />
+    );
   }
   const lines = [
     view.state === "starting"
-      ? "Kubernetes: the front is starting."
+      ? "The Kubernetes front is starting."
       : view.contexts.length + view.skipped.length === 0
-        ? `Kubernetes: its front on 127.0.0.1:${view.port} serves no context.`
-        : `Kubernetes, through its front on 127.0.0.1:${view.port}:`,
+        ? `Front on 127.0.0.1:${view.port} serves no context.`
+        : `Front on 127.0.0.1:${view.port}:`,
     ...view.contexts.map((context) => `• ${context.name}${context.namespace ? ` (${context.namespace})` : ""}`),
-    ...view.skipped.map((context) => `• ${context.name} left out: ${context.reason}`),
+    ...view.skipped.map((context) => `• ${context.name} skipped: ${context.reason}`),
   ];
   return (
-    <>
-      <Note theme={theme}>{lines.join("\n")}</Note>
-      {view.error ? <Note tone={view.state === "failed" ? "danger" : "warning"} theme={theme}>{view.error}</Note> : null}
-    </>
+    <View style={{ gap: 8 }}>
+      <Alert tone="neutral" title="Kubernetes" description={lines.join("\n")} />
+      {view.error ? (
+        <Alert
+          tone={view.state === "failed" ? "destructive" : "warning"}
+          title="Kubernetes front issue"
+          description={view.error}
+        />
+      ) : null}
+    </View>
   );
 }
 
-/** One sandbox host as sbx sees it now (status, resources, image, disk), and its sections. */
-function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
+function HostDetailView({
+  record,
+  compact,
+  onBack,
+  onOpen,
+  onStart,
+  onStop,
+  onRequestRemove,
+  startBusy,
+  stopBusy,
+  lifecycleBusy,
+}: {
+  record: ListedHost;
+  compact: boolean;
+  onBack(): void;
+  onOpen(): void;
+  onStart(): void;
+  onStop(): void;
+  onRequestRemove(): void;
+  startBusy: boolean;
+  stopBusy: boolean;
+  lifecycleBusy: boolean;
+}) {
+  const tokens = useKitTokens();
   const details = useHostDetails(record.name);
-  const [tab, setTab] = useState<Tab>("ports");
+  const network = useHostNetwork(record.name);
+  const [tab, setTab] = useState<DetailTab>("ports");
+
   const data = details.data;
   const status = data?.exists === false ? null : (data?.status ?? null);
-  // Without sbx's list, the status is unknown: the problem below says why.
-  const chip = data && data.exists !== null ? sandboxStatus(status) : null;
+  const chip = data && data.exists !== null ? sandboxStatus(status) : STATE_META[record.state];
   const disk = data?.disk ?? null;
   const diskTotal = disk ? (disk.filesystemBytes ?? 0) + (disk.dockerBytes ?? 0) : null;
-  const closeTab = () => setTab("ports");
+  const publishedCount = record.state === "active" ? (data?.ports ?? []).filter((p) => !p.paseo).length : record.ports.length;
+  const blockedCount = network.data?.blocked.length ?? 0;
+
   return (
-    <>
-      <Section
-        overline="Sandbox host"
-        title={`${baseName(record.source)}/${record.branch}`}
-        aside={
-          <>
-            {chip ? <StatusChip theme={theme} label={chip.label} tone={chip.tone} moving={chip.moving} /> : null}
-            <Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />
-          </>
-        }
-        theme={theme}
-      >
-        <Figures>
-          <Stat theme={theme} label="State" value={STATE_LABEL[record.state]} detail={data?.exists === false ? "sbx has no such sandbox" : null} size={18} />
-          <Stat
-            theme={theme}
-            label="Resources"
-            value={data?.memoryMiB != null ? formatMiB(data.memoryMiB) : "—"}
-            detail={data?.cpus != null ? `${data.cpus} ${data.cpus === 1 ? "CPU" : "CPUs"}` : null}
-            size={18}
-          />
-          <Stat
-            theme={theme}
-            label="Disk"
-            value={diskTotal !== null ? formatSize(diskTotal) : "—"}
-            detail={
-              disk
-                ? `files ${disk.filesystemBytes !== null ? formatSize(disk.filesystemBytes) : "—"} · Docker ${disk.dockerBytes !== null ? formatSize(disk.dockerBytes) : "—"}`
-                : null
-            }
-            size={18}
-          />
-        </Figures>
-        <Text style={text(theme, 12, "600", true)}>Agents</Text>
-        <Text selectable style={text(theme, 13)}>
-          {hostAgentsLine(record)}
-        </Text>
+    <View style={{ gap: 16 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <Button label="← All sandbox hosts" size="sm" variant="quiet" onPress={onBack} />
+        <Actions>
+          {record.state === "active" && record.serverId && record.workspaceId ? (
+            <Button label="Open workspace" size="sm" variant="primary" onPress={onOpen} />
+          ) : null}
+          {record.state === "active" ? (
+            <Button
+              label="Stop"
+              busyLabel="Stopping…"
+              size="sm"
+              variant="secondary"
+              busy={stopBusy}
+              disabled={lifecycleBusy && !stopBusy}
+              onPress={onStop}
+            />
+          ) : record.state === "stopped" || record.state === "archived" ? (
+            <Button
+              label={record.state === "archived" ? "Restore" : "Start"}
+              busyLabel={record.state === "archived" ? "Restoring…" : "Starting…"}
+              size="sm"
+              variant="primary"
+              busy={startBusy}
+              disabled={lifecycleBusy && !startBusy}
+              onPress={onStart}
+            />
+          ) : null}
+          <Button label="Remove…" size="sm" variant="danger" onPress={onRequestRemove} />
+        </Actions>
+      </View>
+
+      <Card>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ gap: 2, flex: 1, minWidth: 180 }}>
+            <Text style={{ color: tokens.foreground, fontSize: 18, fontWeight: "700" }}>
+              {baseName(record.source)}/{record.branch}
+            </Text>
+            <MonoText muted>{record.name}</MonoText>
+          </View>
+          <StatusChip label={chip.label} tone={chip.tone} moving={chip.moving} />
+        </View>
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+          <View style={{ flex: 1, minWidth: 130 }}>
+            <Stat
+              label="State"
+              value={STATE_META[record.state].label}
+              tone={STATE_META[record.state].tone}
+              hint={data?.exists === false ? "Missing in sbx" : undefined}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 130 }}>
+            <Stat
+              label="Resources"
+              value={data?.memoryMiB != null ? formatMiB(data.memoryMiB) : "—"}
+              hint={data?.cpus != null ? `${data.cpus} ${data.cpus === 1 ? "CPU" : "CPUs"}` : undefined}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 150 }}>
+            <Stat
+              label="Disk"
+              value={diskTotal !== null ? formatSize(diskTotal) : "—"}
+              hint={
+                disk
+                  ? `files ${disk.filesystemBytes !== null ? formatSize(disk.filesystemBytes) : "—"} · Docker ${disk.dockerBytes !== null ? formatSize(disk.dockerBytes) : "—"}`
+                  : undefined
+              }
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: tokens.mutedForeground, fontSize: 11, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.6 }}>
+            Agents
+          </Text>
+          <Text selectable style={{ color: tokens.foreground, fontSize: 13, lineHeight: 19 }}>
+            {hostAgentsLine(record)}
+          </Text>
+        </View>
+
         {!record.workload ? (
-          <Note theme={theme}>
-            Created before the agent catalog: it runs sbx's claude workload, with Claude only. Recreate (Agents) moves it to the
-            agents you choose.
-          </Note>
+          <Alert
+            tone="neutral"
+            title="Legacy base image"
+            description="Created before the agent catalog (Claude only). Use Recreate under the Agents tab to upgrade."
+          />
         ) : record.agents.some((agent) => !agent.enabled) ? (
-          <Note theme={theme}>
-            An agent is off when sbx had no key for it as the VM was created; a key stored later does not turn it on. Recreate
-            (Agents) with the key typed on its card, or stored globally.
-          </Note>
+          <Alert
+            tone="warning"
+            title="Some agents are off"
+            description="Agents without a key at creation stay off. Use Recreate under the Agents tab to enable them with a key."
+          />
         ) : null}
-        {newerVersions(record) ? <Note theme={theme}>Newer versions available: Recreate (Agents) takes them.</Note> : null}
-        <Text selectable style={text(theme, 12, "400", true)}>
-          {`Sandbox ${record.name} · image ${data?.image ?? "—"} · Paseo on 127.0.0.1:${record.port}\nRepository ${record.source} · staging clone ${record.staging}`}
-        </Text>
-        <Note theme={theme}>
-          Disk is what this sandbox adds on this host: its files' changes and its Docker volume. The image is shared by every
-          sandbox host.
-        </Note>
-        {record.kube && record.kubeAccess ? <KubernetesNote record={record} view={data?.kubernetes ?? null} theme={theme} /> : null}
-        {record.error ? <Note tone="danger" theme={theme}>{record.error}</Note> : null}
+
+        {newerVersions(record) ? (
+          <Alert
+            tone="primary"
+            title="Newer agent versions available"
+            description="Use Recreate under the Agents tab to update this sandbox."
+            action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
+          />
+        ) : null}
+
+        {record.kube && record.kubeAccess ? <KubernetesSummary record={record} view={data?.kubernetes ?? null} /> : null}
+        {record.error ? <Alert tone="destructive" title="Host error" description={record.error} /> : null}
         {(data?.problems ?? []).map((problem) => (
-          <Note key={problem} tone="warning" theme={theme}>
-            {problem}
-          </Note>
+          <Alert key={problem} tone="warning" title="Sandbox notice" description={problem} />
         ))}
-        {details.error ? <Note tone="danger" theme={theme}>{errorMessage(details.error)}</Note> : null}
-        <Toggle<Tab>
-          label="Show"
-          options={[
-            { value: "ports", label: "Ports" },
-            { value: "agents", label: "Agents" },
-            { value: "network", label: "Network" },
-            { value: "kubernetes", label: "Kubernetes" },
-            { value: "mcp", label: "MCP" },
-            { value: "secrets", label: "Secrets" },
-          ]}
-          value={tab}
-          onChange={setTab}
-          theme={theme}
-        />
-      </Section>
-      {tab === "ports" ? <PortsSection record={record} theme={theme} onClose={onClose} /> : null}
-      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} theme={theme} onClose={closeTab} /> : null}
-      {tab === "network" ? <HostNetworkSection record={record} theme={theme} onClose={closeTab} /> : null}
-      {tab === "kubernetes" ? <HostKubernetesSection record={record} theme={theme} onClose={closeTab} onRecreate={() => setTab("agents")} /> : null}
-      {tab === "mcp" ? <HostMcpSection record={record} theme={theme} onClose={closeTab} /> : null}
-      {tab === "secrets" ? <HostSecretsSection record={record} theme={theme} onClose={closeTab} /> : null}
-    </>
+        {details.error ? <Alert tone="destructive" title="Could not load details" description={errorMessage(details.error)} /> : null}
+
+        <Disclosure title="Technical details" summary={`Paseo on 127.0.0.1:${record.port}`}>
+          <View style={{ gap: 4 }}>
+            <MonoText muted>{`Sandbox: ${record.name}`}</MonoText>
+            <MonoText muted>{`Image: ${data?.image ?? "—"}`}</MonoText>
+            <MonoText muted>{`Paseo daemon: 127.0.0.1:${record.port}`}</MonoText>
+            <MonoText muted>{`Repository: ${record.source}`}</MonoText>
+            <MonoText muted>{`Staging clone: ${record.staging}`}</MonoText>
+          </View>
+        </Disclosure>
+      </Card>
+
+      <Tabs<DetailTab>
+        value={tab}
+        onChange={setTab}
+        accessibilityLabel="Sandbox host sections"
+        tabs={[
+          { value: "ports", label: "Ports", badge: publishedCount > 0 ? String(publishedCount) : undefined },
+          { value: "agents", label: "Agents", badge: newerVersions(record) ? "Update" : undefined },
+          { value: "network", label: "Network", badge: blockedCount > 0 ? `${blockedCount} blocked` : undefined },
+          { value: "kubernetes", label: "Kubernetes", badge: record.kubeAccess ? "On" : undefined },
+          { value: "mcp", label: "MCP" },
+          { value: "secrets", label: "Secrets" },
+        ]}
+      />
+
+      {tab === "ports" ? <PortsSection record={record} compact={compact} /> : null}
+      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} /> : null}
+      {tab === "network" ? <HostNetworkSection record={record} /> : null}
+      {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}
+      {tab === "mcp" ? <HostMcpSection record={record} /> : null}
+      {tab === "secrets" ? <HostSecretsSection record={record} /> : null}
+    </View>
   );
 }
 
 /**
- * "Sandbox hosts": every sandbox host of this daemon with Open, Start or Stop, Restore and Remove,
- * and one host's detail: its status, resources, image and disk as sbx reports them, the ports it
- * publishes on this host, and its network, MCP servers and secrets.
+ * "Sandbox hosts": overview stats, scannable host list with lifecycle actions, removal confirmation
+ * dialog, and a focused tabbed management view for a selected host.
  */
 export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const records = useHostRecords();
@@ -368,15 +560,18 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   const stop = useStopHost();
   const remove = useRemoveHost();
   const [selected, setSelected] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<ListedHost | null>(null);
 
   const hosts = records.data?.hosts ?? [];
   const listed = hosts
     .filter((record) => record.state === "active" || record.state === "stopped" || record.state === "archived")
     .sort((a, b) => Number(a.state === "archived") - Number(b.state === "archived") || b.createdAt - a.createdAt);
-  // Any state: a host being recreated, or one whose Recreate failed, keeps its detail.
   const selectedRecord = hosts.find((record) => record.name === selected) ?? null;
-  // One Start or Stop at a time: the screen follows (and opens) the result of the last one only.
   const lifecycleBusy = start.isPending || stop.isPending;
+
+  const runningCount = listed.filter((h) => h.state === "active").length;
+  const stoppedCount = listed.filter((h) => h.state === "stopped").length;
+  const archivedCount = listed.filter((h) => h.state === "archived").length;
 
   function open(record: { serverId: string | null; workspaceId: string | null }) {
     if (record.serverId && record.workspaceId) {
@@ -388,87 +583,173 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   return (
     <Frame
       title="Sandbox hosts"
-      description="Each sandbox host is a Docker Sandboxes VM serving its workspace with a Paseo of its own. Create one from New sandbox workspace."
+      description="Manage isolated Docker Sandboxes VMs, their ports, agents, network rules, MCP servers and secrets."
       notes={[
-        "Stop keeps everything and frees the VM's memory; a host without agents stops by itself after the keep-alive (plugin settings). A host whose workspaces were all archived is archived too: Restore brings it back with its agents' history.",
-        "Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you want to keep first (`git fetch sandbox-<sandbox>` in the staging clone).",
-        "Ports publish a web app running in the VM on this host's 127.0.0.1, at the port you pick; sbx keeps them while the VM is stopped.",
-        "Recreate (a host's Agents) makes its VM again with other agents or newer versions, on the same branch: the VM's commits are kept in the staging clone; its uncommitted work, B's agents and the host's own secrets are not.",
+        "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
+        "Remove deletes the VM, its agents and history, and the staging clone. Fetch any commits you want to keep first (`git fetch sandbox-<sandbox>` in the staging clone).",
+        "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
+        "Recreate (under a host's Agents tab) rebuilds the VM on the same branch with updated agents while keeping commits in the staging clone.",
       ]}
       compact={layout.compact}
       theme={theme}
     >
-      <DockerSignInSection theme={theme} />
-      <InProgressSection hosts={hosts} theme={theme} onDetails={setSelected} />
-      <Section title="Hosts" theme={theme}>
-        {records.data && listed.length === 0 ? <Note theme={theme}>No sandbox host yet.</Note> : null}
-        {listed.map((record, index) => (
-          <ListRow
-            key={record.name}
-            first={index === 0}
-            title={`${baseName(record.source)}/${record.branch}`}
-            detail={`${STATE_LABEL[record.state]}${record.error ? ` · ${record.error}` : ""}`}
-            stacked={layout.compact}
-            aside={
-              <>
-                {record.state === "active" && record.serverId && record.workspaceId ? (
-                  <Button label="Open" small onPress={() => open(record)} theme={theme} />
-                ) : null}
-                {record.state === "active" ? (
-                  <Button
-                    label="Stop"
-                    small
-                    busy={busyFor(stop, record.name)}
-                    disabled={lifecycleBusy && !busyFor(stop, record.name)}
-                    onPress={() => stop.mutate(record.name)}
-                    theme={theme}
-                  />
-                ) : (
-                  <Button
-                    label={record.state === "archived" ? "Restore" : "Start"}
-                    small
-                    busy={busyFor(start, record.name)}
-                    disabled={lifecycleBusy && !busyFor(start, record.name)}
-                    onPress={() => startAndOpen(record.name)}
-                    theme={theme}
-                  />
-                )}
-                <Button
-                  label="Details"
-                  small
-                  kind={selected === record.name ? "primary" : "secondary"}
-                  onPress={() => setSelected(selected === record.name ? null : record.name)}
-                  theme={theme}
-                />
-                <ConfirmButton
-                  label="Remove"
-                  confirmLabel="Remove the VM and its work"
-                  small
-                  busy={busyFor(remove, record.name)}
-                  onConfirm={() => remove.mutate(record.name, { onSuccess: () => selected === record.name && setSelected(null) })}
-                  theme={theme}
-                />
-              </>
-            }
-            theme={theme}
-          />
-        ))}
-        {start.error ? (
-          <Note tone="danger" theme={theme}>
-            Starting {String(start.variables)}: {errorMessage(start.error)}
-          </Note>
-        ) : null}
-        {stop.error ? (
-          <Note tone="danger" theme={theme}>
-            Stopping {String(stop.variables)}: {errorMessage(stop.error)}
-          </Note>
-        ) : null}
-        {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
-        {records.error ? <Note tone="danger" theme={theme}>{errorMessage(records.error)}</Note> : null}
-      </Section>
+      <DockerSignInSection />
+
       {selectedRecord ? (
-        <HostDetail key={selectedRecord.name} record={selectedRecord} theme={theme} onClose={() => setSelected(null)} />
-      ) : null}
+        <HostDetailView
+          key={selectedRecord.name}
+          record={selectedRecord}
+          compact={layout.compact}
+          onBack={() => setSelected(null)}
+          onOpen={() => open(selectedRecord)}
+          onStart={() => startAndOpen(selectedRecord.name)}
+          onStop={() => stop.mutate(selectedRecord.name)}
+          onRequestRemove={() => setRemoving(selectedRecord)}
+          startBusy={busyFor(start, selectedRecord.name)}
+          stopBusy={busyFor(stop, selectedRecord.name)}
+          lifecycleBusy={lifecycleBusy}
+        />
+      ) : (
+        <View style={{ gap: 20 }}>
+          {listed.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+              <View style={{ flex: 1, minWidth: 120 }}>
+                <Stat label="Running" value={String(runningCount)} tone={runningCount > 0 ? "success" : "neutral"} />
+              </View>
+              <View style={{ flex: 1, minWidth: 120 }}>
+                <Stat label="Stopped" value={String(stoppedCount)} tone="neutral" />
+              </View>
+              <View style={{ flex: 1, minWidth: 120 }}>
+                <Stat label="Archived" value={String(archivedCount)} tone="neutral" />
+              </View>
+            </View>
+          ) : null}
+
+          <InProgressSection hosts={hosts} onDetails={setSelected} />
+
+          <Section title={`Hosts${listed.length > 0 ? ` (${listed.length})` : ""}`}>
+            <Card>
+              {records.data && listed.length === 0 ? (
+                <Empty
+                  title="No sandbox hosts yet"
+                  description="Open New sandbox workspace in the sidebar to spin up your first isolated microVM."
+                />
+              ) : (
+                <View role="list" accessibilityLabel="Sandbox hosts" style={{ gap: 12 }}>
+                  {listed.map((record, index) => {
+                    const meta = STATE_META[record.state];
+                    return (
+                      <ItemRow
+                        key={record.name}
+                        first={index === 0}
+                        title={`${baseName(record.source)}/${record.branch}`}
+                        stacked={layout.compact}
+                        badge={
+                          <>
+                            <StatusChip label={meta.label} tone={meta.tone} moving={meta.moving} />
+                            {newerVersions(record) ? <Badge label="Update" tone="primary" /> : null}
+                            {record.kubeAccess ? <Badge label="K8s" tone="neutral" /> : null}
+                          </>
+                        }
+                        detail={
+                          record.error ? (
+                            <HelperText tone="destructive">{record.error}</HelperText>
+                          ) : (
+                            `${record.mix.length || 1} ${(record.mix.length || 1) === 1 ? "agent" : "agents"} · port ${record.port}`
+                          )
+                        }
+                        aside={
+                          <>
+                            {record.state === "active" && record.serverId && record.workspaceId ? (
+                              <Button label="Open" size="sm" variant="primary" onPress={() => open(record)} />
+                            ) : null}
+                            {record.state === "active" ? (
+                              <Button
+                                label="Stop"
+                                busyLabel="Stopping…"
+                                size="sm"
+                                variant="secondary"
+                                busy={busyFor(stop, record.name)}
+                                disabled={lifecycleBusy && !busyFor(stop, record.name)}
+                                onPress={() => stop.mutate(record.name)}
+                              />
+                            ) : (
+                              <Button
+                                label={record.state === "archived" ? "Restore" : "Start"}
+                                busyLabel={record.state === "archived" ? "Restoring…" : "Starting…"}
+                                size="sm"
+                                variant="primary"
+                                busy={busyFor(start, record.name)}
+                                disabled={lifecycleBusy && !busyFor(start, record.name)}
+                                onPress={() => startAndOpen(record.name)}
+                              />
+                            )}
+                            <Button label="Manage" size="sm" variant="secondary" onPress={() => setSelected(record.name)} />
+                            <Button
+                              label="Remove"
+                              size="sm"
+                              variant="quiet"
+                              busy={busyFor(remove, record.name)}
+                              onPress={() => setRemoving(record)}
+                            />
+                          </>
+                        }
+                      />
+                    );
+                  })}
+                </View>
+              )}
+
+              {start.error ? (
+                <Alert
+                  tone="destructive"
+                  title={`Could not start ${String(start.variables)}`}
+                  description={errorMessage(start.error)}
+                />
+              ) : null}
+              {stop.error ? (
+                <Alert
+                  tone="destructive"
+                  title={`Could not stop ${String(stop.variables)}`}
+                  description={errorMessage(stop.error)}
+                />
+              ) : null}
+              {remove.error ? (
+                <Alert tone="destructive" title="Remove failed" description={errorMessage(remove.error)} />
+              ) : null}
+              {records.error ? (
+                <Alert tone="destructive" title="Could not load hosts" description={errorMessage(records.error)} />
+              ) : null}
+            </Card>
+          </Section>
+        </View>
+      )}
+
+      <Dialog
+        visible={removing !== null}
+        title={removing ? `Remove ${baseName(removing.source)}/${removing.branch}?` : "Remove sandbox host?"}
+        onClose={() => setRemoving(null)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
+            <Button
+              label="Remove VM"
+              variant="danger"
+              busy={removing ? busyFor(remove, removing.name) : false}
+              onPress={() => {
+                if (!removing) return;
+                const name = removing.name;
+                setRemoving(null);
+                remove.mutate(name, { onSuccess: () => selected === name && setSelected(null) });
+              }}
+            />
+          </>
+        }
+      >
+        <HelperText>
+          This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first.
+        </HelperText>
+      </Dialog>
     </Frame>
   );
 }

@@ -16,6 +16,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
+  "dependencies": {
+    "@drungrin/paseo-ui-kit": "file:../../workspaces/paseo-sdd/workbench/paseo-ui-kit"
+  },
   "devDependencies": {
     "@getpaseo/plugin": "^0.18.2",
     "@tanstack/react-query": "^5.90.11",

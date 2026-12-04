@@ -1,129 +1,228 @@
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CodeBlock,
+  Dialog,
+  Empty,
+  Field,
+  Input,
+  Section,
+  Switch,
+  ToggleGroup,
+  type Tone,
+} from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
 import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/mcp";
-import { baseName, errorMessage } from "./format";
-import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
+import { errorMessage } from "./format";
+import { HelperText, ItemRow } from "./frame";
 import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp } from "./host-queries";
 
 /**
- * A sandbox host's MCP servers: the ones registered for sandbox hosts, each turned on or off for
- * the repository it was created from (which reaches every sandbox host of that repository), a
- * server to register, and the sign-in a server still needs.
+ * A sandbox host's MCP servers: toggle registered servers per repository, copy auth commands when
+ * needed, and register new HTTP MCP servers in a clean dialog.
  */
-export function HostMcpSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
+export function HostMcpSection({ record }: { record: ListedHost }) {
   const mcp = useHostMcp(record.name);
   const repository = useRepositoryMcp(record.repository);
   const remove = useRemoveHostMcp();
+  const [addOpen, setAddOpen] = useState(false);
+  const [removing, setRemoving] = useState<{ name: string; apiKey: boolean } | null>(null);
+
   const on = repository.servers;
   const pending = repository.save.isPending;
   const loaded = new Set(mcp.data?.loaded ?? []);
   const applyError = mcp.data?.applyError ?? null;
-  const registered = new Set((mcp.data?.servers ?? []).map((server) => server.name));
+  const servers = mcp.data?.servers ?? [];
+  const registered = new Set(servers.map((server) => server.name));
+  const missing = on.filter((name) => mcp.data?.listed && !registered.has(name));
+
   const turn = (name: string, wanted: boolean) => {
-    // A refused Remove's reason is about the choice being changed now.
     remove.reset();
     repository.save.mutate((current) => (wanted ? [...current, name] : current.filter((entry) => entry !== name)));
   };
 
-  function state(name: string): string {
-    if (on.includes(name)) return loaded.has(name) ? "On" : applyError ? `On · not applied: ${applyError}` : "On · loading…";
-    return loaded.has(name) ? (applyError ? "Off · still loaded" : "Off · unloading…") : "Off";
+  function statusBadge(name: string, status: string): { label: string; tone: Tone } {
+    if (status === "needs-auth") return { label: "Needs sign-in", tone: "warning" };
+    if (status !== "ready") return { label: status, tone: "warning" };
+    if (on.includes(name)) {
+      if (loaded.has(name)) return { label: "Active", tone: "success" };
+      return applyError ? { label: "Not applied", tone: "destructive" } : { label: "Loading…", tone: "primary" };
+    }
+    if (loaded.has(name)) return { label: applyError ? "Still loaded" : "Unloading…", tone: "warning" };
+    return { label: "Off", tone: "neutral" };
   }
 
   return (
-    <Section
-      title={`MCP · ${baseName(record.source)}/${record.branch}`}
-      aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-      theme={theme}
-    >
-      <Note theme={theme}>
-        Agents in the sandbox reach these servers through sbx's MCP gateway, which runs on this host: sign-ins and API keys
-        never enter the VM, and the agents cannot add servers of their own. A server turned on here applies to every sandbox
-        host of {record.repository ? repositoryRoot(record.repository) : record.source}, from any of its worktrees.
-      </Note>
+    <View style={{ gap: 16 }}>
       {applyError ? (
-        <Note tone="danger" theme={theme}>
-          The repository's servers could not be applied to this sandbox: {applyError}. They are tried again with the next change.
-        </Note>
+        <Alert
+          tone="destructive"
+          title="Repository MCP servers could not be applied"
+          description={`${applyError}. They will be retried on the next change.`}
+        />
       ) : null}
-      {mcp.data?.unrecognized ? <Note tone="danger" theme={theme}>{mcp.data.unrecognized}</Note> : null}
+      {mcp.data?.unrecognized ? <Alert tone="destructive" title="MCP gateway warning" description={mcp.data.unrecognized} /> : null}
+      {repository.save.error ? (
+        <Alert tone="destructive" title="Could not update MCP selection" description={errorMessage(repository.save.error)} />
+      ) : null}
+      {remove.error ? (
+        <Alert tone="destructive" title="Could not remove server" description={errorMessage(remove.error)} />
+      ) : null}
+      {mcp.error ? (
+        <Alert tone="destructive" title="Could not load MCP servers" description={errorMessage(mcp.error)} />
+      ) : null}
 
-      {mcp.data?.listed && mcp.data.servers.length === 0 ? <Note theme={theme}>No server is registered for sandbox hosts yet.</Note> : null}
-      {(mcp.data?.servers ?? []).map((server, index) => (
-        <View key={server.name} style={{ gap: 6 }}>
-          <ListRow
-            first={index === 0}
-            title={server.name}
-            detail={`${state(server.name)} · ${server.url ?? "?"}${server.status === "ready" ? "" : ` · ${server.status}`}`}
-            monospace
-            aside={
-              <>
-                <Button
-                  label={on.includes(server.name) ? "Turn off" : "Turn on"}
-                  small
-                  kind={on.includes(server.name) ? "secondary" : "primary"}
-                  busy={pending}
-                  onPress={() => turn(server.name, !on.includes(server.name))}
-                  theme={theme}
-                />
-                <ConfirmButton
-                  label="Remove"
-                  confirmLabel={`Remove ${server.name}${server.auth === "api-key" ? " and its key" : ""} for every repository`}
-                  small
-                  busy={remove.isPending && remove.variables === server.name}
-                  onConfirm={() => remove.mutate(server.name)}
-                  theme={theme}
-                />
-              </>
-            }
-            theme={theme}
-          />
-          {server.nextStep ? (
-            <>
-              <Note theme={theme}>
-                {server.status === "needs-auth"
-                  ? "It needs a sign-in, in a browser: run this in a terminal on this host (the variables point sbx at the sandbox hosts' instance)."
-                  : "To fix it, run this in a terminal on this host:"}
-              </Note>
-              <Code value={`${mcp.data?.instanceEnv ?? ""} ${server.nextStep}`} theme={theme} />
-            </>
-          ) : null}
-        </View>
-      ))}
-      {on
-        .filter((name) => mcp.data?.listed && !registered.has(name))
-        .map((name) => (
-          <ListRow
-            key={`missing:${name}`}
-            title={name}
-            detail="On, but not registered for sandbox hosts"
-            monospace
-            aside={<Button label="Turn off" small busy={pending} onPress={() => turn(name, false)} theme={theme} />}
-            theme={theme}
-          />
-        ))}
-      {repository.save.error ? <Note tone="danger" theme={theme}>{errorMessage(repository.save.error)}</Note> : null}
-      {remove.error ? <Note tone="danger" theme={theme}>{errorMessage(remove.error)}</Note> : null}
-      {mcp.error ? <Note tone="danger" theme={theme}>{errorMessage(mcp.error)}</Note> : null}
+      <Section
+        title="MCP servers"
+        action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+      >
+        <Card>
+          <HelperText>
+            Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. Toggling a server applies to every sandbox of{" "}
+            {record.repository ? repositoryRoot(record.repository) : record.source}.
+          </HelperText>
 
-      <AddServer theme={theme} saving={pending} onAdded={(name) => turn(name, true)} />
-    </Section>
+          {mcp.data?.listed && servers.length === 0 && missing.length === 0 ? (
+            <Empty
+              title="No MCP servers registered"
+              description="Register an HTTP MCP server to make it available to sandboxes."
+              action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+            />
+          ) : (
+            <View role="list" accessibilityLabel="MCP servers" style={{ gap: 12 }}>
+              {servers.map((server, index) => {
+                const enabled = on.includes(server.name);
+                const badge = statusBadge(server.name, server.status);
+                return (
+                  <View key={server.name} style={{ gap: 8 }}>
+                    <ItemRow
+                      first={index === 0}
+                      title={server.name}
+                      monospace
+                      detail={server.url ?? undefined}
+                      badge={<Badge label={badge.label} tone={badge.tone} />}
+                      aside={
+                        <>
+                          <Switch
+                            value={enabled}
+                            disabled={pending}
+                            accessibilityLabel={`Enable ${server.name} for this repository`}
+                            onValueChange={(next) => turn(server.name, next)}
+                          />
+                          <Button
+                            label="Remove"
+                            size="sm"
+                            variant="quiet"
+                            busy={remove.isPending && remove.variables === server.name}
+                            onPress={() => setRemoving({ name: server.name, apiKey: server.auth === "api-key" })}
+                          />
+                        </>
+                      }
+                    />
+                    {server.nextStep ? (
+                      <View style={{ gap: 6 }}>
+                        <HelperText tone="warning">
+                          {server.status === "needs-auth"
+                            ? "Run this on your host terminal to complete browser sign-in:"
+                            : "Run this on your host terminal to fix this server:"}
+                        </HelperText>
+                        <CodeBlock
+                          value={`${mcp.data?.instanceEnv ?? ""} ${server.nextStep}`.trim()}
+                          accessibilityLabel={`Command for ${server.name}`}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+
+              {missing.map((name, index) => (
+                <ItemRow
+                  key={`missing:${name}`}
+                  first={servers.length === 0 && index === 0}
+                  title={name}
+                  monospace
+                  detail="Enabled for this repository, but no longer registered for sandbox hosts."
+                  badge={<Badge label="Missing" tone="warning" />}
+                  aside={<Button label="Turn off" size="sm" variant="secondary" busy={pending} onPress={() => turn(name, false)} />}
+                />
+              ))}
+            </View>
+          )}
+        </Card>
+      </Section>
+
+      <RegisterServerDialog
+        visible={addOpen}
+        saving={pending}
+        onClose={() => setAddOpen(false)}
+        onAdded={(name) => {
+          setAddOpen(false);
+          turn(name, true);
+        }}
+      />
+
+      <Dialog
+        visible={removing !== null}
+        title={removing ? `Remove ${removing.name}?` : "Remove MCP server?"}
+        onClose={() => setRemoving(null)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
+            <Button
+              label="Remove for all repos"
+              variant="danger"
+              busy={remove.isPending}
+              onPress={() => {
+                if (!removing) return;
+                const target = removing.name;
+                setRemoving(null);
+                remove.mutate(target);
+              }}
+            />
+          </>
+        }
+      >
+        <HelperText>
+          {removing?.apiKey
+            ? `This removes ${removing.name} and its stored API key from the sandbox hosts' sbx instance for every repository.`
+            : `This removes ${removing?.name ?? "this server"} from the sandbox hosts' sbx instance for every repository.`}
+        </HelperText>
+      </Dialog>
+    </View>
   );
 }
 
-function AddServer({ theme, saving, onAdded }: { theme: Theme; saving: boolean; onAdded(name: string): void }) {
+function RegisterServerDialog({
+  visible,
+  saving,
+  onClose,
+  onAdded,
+}: {
+  visible: boolean;
+  saving: boolean;
+  onClose(): void;
+  onAdded(name: string): void;
+}) {
   const add = useAddHostMcp();
   const [url, setUrl] = useState("");
   const [name, setName] = useState<string | null>(null);
   const [auth, setAuth] = useState<"oauth" | "api-key">("oauth");
   const [header, setHeader] = useState("Authorization");
   const [key, setKey] = useState("");
-  // Named after the address until a name of its own is typed.
+
   const shownName = name ?? mcpNameFromUrl(url);
-  const nameError = shownName && !MCP_NAME_PATTERN.test(shownName) ? "Letters, digits, dots, dashes and underscores" : null;
-  const headerError = header && !MCP_HEADER_PATTERN.test(header) ? "Letters, digits and dashes" : null;
-  const complete = url.trim() !== "" && shownName !== "" && !nameError && (auth === "oauth" || (key.trim() !== "" && header !== "" && !headerError));
+  const nameError = shownName && !MCP_NAME_PATTERN.test(shownName) ? "Use letters, digits, dots, dashes, or underscores." : null;
+  const headerError = header && !MCP_HEADER_PATTERN.test(header) ? "Use letters, digits, and dashes." : null;
+  const complete =
+    url.trim() !== "" &&
+    shownName !== "" &&
+    !nameError &&
+    (auth === "oauth" || (key.trim() !== "" && header !== "" && !headerError));
 
   function submit() {
     if (!complete || add.isPending || saving) return;
@@ -141,36 +240,81 @@ function AddServer({ theme, saving, onAdded }: { theme: Theme; saving: boolean; 
   }
 
   return (
-    <View style={{ gap: 10 }}>
-      <Text style={text(theme, 13, "600")}>Register a server</Text>
-      <Field label="Address" monospace value={url} onChangeText={setUrl} placeholder="https://mcp.example.com/mcp" hint="Its HTTP endpoint, https only" theme={theme} />
-      <Field label="Name" monospace value={shownName} onChangeText={setName} placeholder="example" error={nameError} hint="How sbx and the agents call it" theme={theme} />
-      <Toggle<"oauth" | "api-key">
-        label="Signs in with"
-        options={[
-          { value: "oauth", label: "Sign-in, if it asks" },
-          { value: "api-key", label: "API key" },
-        ]}
-        value={auth}
-        onChange={setAuth}
-        theme={theme}
-      />
-      {auth === "api-key" ? (
+    <Dialog
+      visible={visible}
+      title="Register MCP server"
+      onClose={onClose}
+      actions={
         <>
-          <Field label="Header" monospace value={header} onChangeText={setHeader} error={headerError} theme={theme} />
-          <Field label="API key" secure value={key} onChangeText={setKey} theme={theme} />
-          <Note theme={theme}>
-            sbx keeps the key in the sandbox hosts' secrets on this host and adds it to every request: it never enters a
-            sandbox.
-          </Note>
+          <Button label="Cancel" variant="secondary" onPress={onClose} />
+          <Button
+            label="Register & turn on"
+            busyLabel="Registering…"
+            variant="primary"
+            busy={add.isPending}
+            disabled={!complete || saving}
+            onPress={submit}
+          />
         </>
-      ) : (
-        <Note theme={theme}>A server that asks for a sign-in shows the command for it once it is registered.</Note>
-      )}
-      <Actions>
-        <Button label="Register and turn on" small kind="primary" busy={add.isPending} disabled={!complete || saving} onPress={submit} theme={theme} />
-      </Actions>
-      {add.error ? <Note tone="danger" theme={theme}>{errorMessage(add.error)}</Note> : null}
-    </View>
+      }
+    >
+      <View style={{ gap: 12 }}>
+        <Field label="Server URL" hint="HTTPS endpoint for the MCP server.">
+          <Input
+            value={url}
+            onChangeText={setUrl}
+            accessibilityLabel="MCP server URL"
+            placeholder="https://mcp.example.com/mcp"
+            monospace
+          />
+        </Field>
+        <Field label="Name" hint="Identifier used by sbx and agents." error={nameError}>
+          <Input
+            value={shownName}
+            onChangeText={setName}
+            accessibilityLabel="MCP server name"
+            placeholder="example"
+            monospace
+            invalid={Boolean(nameError)}
+          />
+        </Field>
+        <Field label="Authentication">
+          <ToggleGroup<"oauth" | "api-key">
+            value={auth}
+            options={[
+              { value: "oauth", label: "OAuth / Sign-in" },
+              { value: "api-key", label: "API key" },
+            ]}
+            onChange={setAuth}
+            accessibilityLabel="Authentication method"
+          />
+        </Field>
+        {auth === "api-key" ? (
+          <View style={{ gap: 10 }}>
+            <Field label="Header" error={headerError}>
+              <Input
+                value={header}
+                onChangeText={setHeader}
+                accessibilityLabel="API key header"
+                monospace
+                invalid={Boolean(headerError)}
+              />
+            </Field>
+            <Field label="API key" hint="Stored on this host by sbx and injected on requests; never enters the VM.">
+              <Input
+                value={key}
+                onChangeText={setKey}
+                accessibilityLabel="API key"
+                secureTextEntry
+                onSubmitEditing={submit}
+              />
+            </Field>
+          </View>
+        ) : (
+          <HelperText>If this server requires browser sign-in, the sign-in command will appear once registered.</HelperText>
+        )}
+        {add.error ? <Alert tone="destructive" title="Registration failed" description={errorMessage(add.error)} /> : null}
+      </View>
+    </Dialog>
   );
 }

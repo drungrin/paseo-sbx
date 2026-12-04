@@ -1,93 +1,104 @@
+import { Alert, Button, Card, CodeBlock, Section, useKitTokens } from "@drungrin/paseo-ui-kit";
 import { openExternalUrl } from "@getpaseo/plugin/client";
-import { copyText } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
 import { errorMessage } from "./format";
-import { StatusChip } from "./frame";
+import { Actions, HelperText, StatusChip, Step } from "./frame";
 import { useDockerSignIn, useDockerStatus } from "./host-queries";
-import { Actions, Button, mono, Note, Section, Step, text, type Theme } from "./kit";
 
 /**
- * The sandbox instance's own Docker sign-in, shown while it is missing or under way. Docker's device
- * flow: its page opens on any device (this one, a phone), where the code is confirmed; the screen
- * follows it, and the hosts held back start once it ends. Nothing once signed in.
+ * The sandbox instance's own Docker sign-in, shown while it is missing or under way.
+ * Nothing is rendered once signed in cleanly.
  */
-export function DockerSignInSection({ theme }: { theme: Theme }) {
+export function DockerSignInSection() {
+  const tokens = useKitTokens();
   const status = useDockerStatus();
   const { start, cancel } = useDockerSignIn();
-  // What was copied, for which sign-in: a new code never shows as copied already.
-  const [copiedFor, setCopied] = useState<{ id: string; what: "link" | "code" } | null>(null);
   const flow = status.data?.signIn ?? null;
-  // The server waits from the click on; the status may not have said so yet.
   const waiting = flow?.state === "waiting" || start.isPending;
-  const copied = copiedFor && copiedFor.id === flow?.id ? copiedFor.what : null;
+
   if (!waiting && status.data?.signedIn !== false) {
     return status.data?.problem ? (
-      <Note theme={theme} tone="warning">{`Cannot tell whether the sandbox instance is signed in to Docker: ${status.data.problem}`}</Note>
+      <Alert
+        tone="warning"
+        title="Docker sign-in status unavailable"
+        description={status.data.problem}
+      />
     ) : null;
   }
-  const copy = (value: string, what: "link" | "code") =>
-    void copyText(value)
-      .then(() => setCopied(flow ? { id: flow.id, what } : null))
-      .catch(() => setCopied(null));
+
   return (
     <Section
-      theme={theme}
-      tone={!waiting && flow?.state === "failed" ? "danger" : "accent"}
-      overline="Docker"
-      title="Sign the sandbox instance in to Docker"
-      aside={waiting ? <StatusChip theme={theme} label="Waiting for you" tone="accent" moving /> : undefined}
+      title="Docker sign-in"
+      action={waiting ? <StatusChip label="Waiting for confirmation" tone="primary" moving /> : undefined}
     >
-      <Text style={text(theme, 13, "400", true)}>
-        Sandbox VMs run in an sbx instance of their own, apart from your sbx and your keyring, so your global sbx secrets
-        never reach them. It needs its own Docker sign-in, once; the token stays in that instance's files.
-      </Text>
-      {flow?.state === "waiting" && flow.url && flow.code ? (
-        <>
-          <Step number={1} title="Open Docker's sign-in page, here or on another device" theme={theme}>
-            <Text selectable numberOfLines={2} style={mono(theme, 12, true)}>
-              {flow.url}
-            </Text>
+      <Card>
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: tokens.foreground, fontSize: 15, fontWeight: "600" }}>
+            Sign the sandbox instance in to Docker
+          </Text>
+          <HelperText>
+            Sandbox VMs run in an isolated sbx instance so your host keyring stays private. Sign in once to enable creating and starting sandboxes.
+          </HelperText>
+        </View>
+
+        {flow?.state === "waiting" && flow.url && flow.code ? (
+          <View style={{ gap: 14 }}>
+            <Step number={1} title="Open Docker's sign-in page (here or on another device)">
+              <CodeBlock value={flow.url} copyLabel="Copy link" accessibilityLabel="Docker sign-in URL" />
+              <Actions>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  label="Open sign-in page"
+                  onPress={() => void openExternalUrl(flow.url ?? "")}
+                />
+              </Actions>
+            </Step>
+            <Step number={2} title="Confirm this one-time code on the page">
+              <CodeBlock value={flow.code} copyLabel="Copy code" accessibilityLabel="Docker verification code" />
+            </Step>
+            <HelperText>This screen updates automatically once Docker confirms.</HelperText>
+          </View>
+        ) : waiting ? (
+          <HelperText>Waiting for Docker's sign-in link…</HelperText>
+        ) : (
+          <View style={{ gap: 10 }}>
+            {flow?.state === "failed" ? (
+              <Alert tone="destructive" title="Sign-in failed" description={flow.error ?? "Docker sign-in did not complete."} />
+            ) : null}
+            {start.error ? (
+              <Alert tone="destructive" title="Could not start sign-in" description={errorMessage(start.error)} />
+            ) : null}
             <Actions>
-              <Button theme={theme} small kind="primary" label="Open link" onPress={() => void openExternalUrl(flow.url ?? "")} />
-              <Button theme={theme} small label={copied === "link" ? "Copied" : "Copy link"} onPress={() => copy(flow.url ?? "", "link")} />
+              <Button
+                variant="primary"
+                label={flow?.state === "failed" || flow?.state === "cancelled" ? "Sign in again" : "Sign in to Docker"}
+                busy={start.isPending}
+                busyLabel="Starting…"
+                onPress={() => start.mutate()}
+              />
             </Actions>
-          </Step>
-          <Step number={2} title="Check that the page shows this code, and confirm" theme={theme}>
-            <Text selectable style={mono(theme, 20)}>
-              {flow.code}
-            </Text>
+          </View>
+        )}
+
+        {waiting ? (
+          <View style={{ gap: 8 }}>
+            {cancel.error ? (
+              <Alert tone="destructive" title="Could not cancel" description={errorMessage(cancel.error)} />
+            ) : null}
             <Actions>
-              <Button theme={theme} small label={copied === "code" ? "Copied" : "Copy code"} onPress={() => copy(flow.code ?? "", "code")} />
+              <Button
+                size="sm"
+                variant="quiet"
+                label="Cancel sign-in"
+                busy={cancel.isPending}
+                busyLabel="Cancelling…"
+                onPress={() => cancel.mutate()}
+              />
             </Actions>
-          </Step>
-          <Text style={text(theme, 12, "400", true)}>This screen goes on by itself once Docker confirms.</Text>
-        </>
-      ) : waiting ? (
-        <Text style={text(theme, 13, "400", true)}>Waiting for Docker's sign-in page…</Text>
-      ) : (
-        <>
-          {flow?.state === "failed" ? <Note theme={theme} tone="danger">{flow.error ?? "The sign-in failed."}</Note> : null}
-          {start.error ? <Note theme={theme} tone="danger">{errorMessage(start.error)}</Note> : null}
-          <Actions>
-            <Button
-              theme={theme}
-              kind="primary"
-              label={flow?.state === "failed" || flow?.state === "cancelled" ? "Sign in again" : "Sign in to Docker"}
-              busy={start.isPending}
-              onPress={() => start.mutate()}
-            />
-          </Actions>
-        </>
-      )}
-      {waiting ? (
-        <>
-          {cancel.error ? <Note theme={theme} tone="danger">{errorMessage(cancel.error)}</Note> : null}
-          <Actions>
-            <Button theme={theme} small kind="quiet" label="Cancel" busy={cancel.isPending} onPress={() => cancel.mutate()} />
-          </Actions>
-        </>
-      ) : null}
+          </View>
+        ) : null}
+      </Card>
     </Section>
   );
 }
