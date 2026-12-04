@@ -78,7 +78,7 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
       ))}
       <Note theme={theme}>Global secrets of the sandbox hosts' sbx apply to every sandbox host.</Note>
       {secrets.data ? (
-        <Code value={`${secrets.data.instanceEnv} sbx secret set -g openai`} theme={theme} />
+        <Code value={`${secrets.data.instanceEnv} sbx secret set openai`} theme={theme} />
       ) : null}
       <Note theme={theme}>
         Run it in a terminal on this host to store a global key (the variables point sbx at the sandbox hosts' instance).

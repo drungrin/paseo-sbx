@@ -80,8 +80,28 @@ export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, 
   });
 }
 
+/**
+ * The providers Paseo 0.19 offers out of the box: its own, and those of its built-in provider
+ * plugins, which load even with plugins off. A provider a later Paseo adds stays on in B, and finds
+ * no CLI in the VM unless something there installs one.
+ */
+const BUILT_IN_PROVIDERS = [
+  "claude",
+  "codex",
+  "copilot",
+  "cursor",
+  "opencode",
+  "pi",
+  "omp",
+  "antigravity",
+  "fx",
+  "goose",
+  "hermes",
+  "hoplite",
+  "muse",
+];
+
 /** B's providers, as its config takes them: the mix's on or off as decided, every other built-in one off. */
-const BUILT_IN_PROVIDERS = ["claude", "codex", "copilot", "cursor", "opencode", "pi", "omp"];
 
 export function guestProviders(mix: readonly CatalogAgent[], states: HostRecord["agents"]): Record<string, { enabled: boolean }> {
   const providers: Record<string, { enabled: boolean }> = {};

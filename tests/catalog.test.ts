@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
 import { agentStates, credentialModes, guestProviders, mixOf } from "../server/hosts/agents";
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
+import { hostAgentsLine } from "../client/format";
 import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
+import { hostRecordSchema } from "../shared/hosts";
 
 const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
 
@@ -104,8 +106,52 @@ describe("agents of a host", () => {
       opencode: { enabled: false },
       pi: { enabled: false },
       omp: { enabled: false },
+      antigravity: { enabled: false },
+      fx: { enabled: false },
+      goose: { enabled: false },
+      hermes: { enabled: false },
+      hoplite: { enabled: false },
+      muse: { enabled: false },
     });
     expect(agentStates(mixOf(["claude"]), { anthropic: "oauth" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
+  });
+});
+
+describe("a host's agents as Details shows them", () => {
+  it("reads a record from before the catalog as the old Claude workload", () => {
+    const old = hostRecordSchema.parse({
+      name: "paseo-host-app-0123abcd",
+      source: "/src/app",
+      branch: "main",
+      staging: "/s",
+      port: 1,
+      registrationId: null,
+      serverId: null,
+      gatewayPlaceholder: null,
+      gatewayBaseUrl: null,
+      state: "active",
+      error: null,
+      createdAt: 1,
+    });
+    expect(old).toMatchObject({ workload: null, mix: [], agents: [] });
+    expect(hostAgentsLine(old)).toBe("Claude (old base)");
+  });
+
+  it("lists each agent with its version, and why one is off", () => {
+    const codex = catalogAgent("codex")!;
+    expect(
+      hostAgentsLine({
+        workload: WORKLOAD.ref,
+        mix: [
+          { id: "claude", ref: "r", version: "2.1.335" },
+          { id: "codex", ref: codex.ref, version: codex.version },
+        ],
+        agents: [
+          { id: "claude", enabled: true, reason: null },
+          { id: "codex", enabled: false, reason: "no OpenAI API key when it was created" },
+        ],
+      }),
+    ).toBe(`Claude Code 2.1.335 · on\nCodex ${codex.version} · off: no OpenAI API key when it was created`);
   });
 });
 

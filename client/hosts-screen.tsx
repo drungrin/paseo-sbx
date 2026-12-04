@@ -2,10 +2,9 @@ import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client
 import { useState } from "react";
 import { Text } from "react-native";
 import { CANCELLING, type HostRecord, type ListedHost } from "../shared/hosts";
-import { baseName, errorMessage, formatMiB, formatSize, sandboxStatus } from "./format";
+import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
-import { hostAgentsLine } from "./agent-picker";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import { HostSecretsSection } from "./host-secrets";

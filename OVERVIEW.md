@@ -4,11 +4,11 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 ## How it works
 
-**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, and memory and CPUs. It then:
+**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (Claude Code, Codex, or both), and memory and CPUs. It then:
 
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
-2. creates a VM from that clone with sbx's Claude kit, in an sbx instance of the plugin's own;
-3. lets the VM reach your Claude gateway, when your host Claude settings name one, and the repository's network destinations;
+2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
+3. lets the VM reach your Claude gateway, when the host has Claude and your host Claude settings name one, and the repository's network destinations;
 4. starts Paseo in the VM from a read-only copy of this daemon's install, registers it here as a connected host, `sbx · <repository>/<branch>`, and opens its workspace.
 
 Leaving the screen loses nothing; **Cancel** undoes a creation.
@@ -23,7 +23,7 @@ Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>
 
 - The port of the VM's Paseo, published on this host's `127.0.0.1` only, protected by a password generated in the VM (it stays there, in a file B reads) and kept on this host only in your daemon's registration.
 - The Paseo copy and the staging clone, both read-only. No other folder of this host is mounted.
-- Network destinations: everything is denied except the agent kit's own destinations, your Claude gateway and the repository's rules.
+- Network destinations: everything is denied except the agents' kits' own destinations, your Claude gateway (with Claude) and the repository's rules.
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to requests for the service's hosts. Your gateway's token is stored this way for each sandbox.
 - MCP servers, through sbx's MCP gateway on this host, which keeps their tokens and keys. Each sandbox has a fixed set: its agents cannot add servers.
 - Ports you publish, on `127.0.0.1` only.
@@ -32,21 +32,21 @@ The plugin's sbx instance is its own: its sandboxes, settings, network policy, s
 
 ## Setup
 
-Requires a Linux host with `sbx` (developed with 0.54) and Paseo 0.18 or later (0.19 needs Node 22.16 or later), with the daemon running from an npm install of `@getpaseo/cli`: each VM runs a copy of that install. The first time, open **New sandbox workspace** and press **Sign in to Docker**: open Docker's page here or on another device, check the code and confirm. That sign-in is the plugin instance's own; your own `sbx login` does not count. The first creation downloads sbx's Claude kit image (about 1.6 GB with sbx 0.54).
+Requires a Linux host with `sbx` (developed with 0.54) and Paseo 0.18 or later (0.19 needs Node 22.16 or later), with the daemon running from an npm install of `@getpaseo/cli`: each VM runs a copy of that install. The first time, open **New sandbox workspace** and press **Sign in to Docker**: open Docker's page here or on another device, check the code and confirm. That sign-in is the plugin instance's own; your own `sbx login` does not count. Each new set of agents downloads its kits and has sbx assemble an image for it, reused afterwards.
 
-With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Otherwise store an `anthropic` secret for the sandbox in its **Secrets**.
+With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Otherwise, and for Codex, store the key (`anthropic`, `openai`) globally in the plugin's instance or type it on the agent's card for that sandbox: an agent without a key when its VM is created stays off there. Choosing an agent approves its kit's domains for that key (provisional, until approvals get their own screen).
 
 ## Upgrading from the old model
 
-Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. The upgrade neither migrates nor cleans up anything of that model: before upgrading, archive the old agents and remove the old sandboxes from the old **Docker Sandboxes** screen. What is left otherwise (the old providers and the Sandbox terminal in Paseo's config, the old VMs, the old model's folders) is cleaned by hand, as the README's [Upgrading from the old model](README.md#upgrading-from-the-old-model) describes. The old settings go, except the Kubernetes and additional-CLI settings; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
+Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** and **Codex (sandbox)** providers on your daemon. The upgrade neither migrates nor cleans up anything of that model: before upgrading, archive the old agents and remove the old sandboxes from the old **Docker Sandboxes** screen. What is left otherwise (the old providers and the Sandbox terminal in Paseo's config, the old VMs, the old model's folders) is cleaned by hand, as the README's [Upgrading from the old model](README.md#upgrading-from-the-old-model) describes. The old settings go, except the Kubernetes settings and Codex among the additional CLIs, which new hosts then start with; **Keep idle agents' VMs running** (hours) is not converted, and the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Limits
 
-- Sandbox hosts run Claude Code, from sbx's Claude kit; no templates yet. Codex threads of old sandboxes are not imported.
-- Kubernetes contexts and additional agent CLIs are not available in sandbox hosts yet.
+- Sandbox hosts run Claude Code and Codex; a host keeps the agents it was created with. No templates yet. Codex threads of old sandboxes are not imported.
+- Kubernetes contexts are not available in sandbox hosts yet.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.
 
 ## Data and downloads
 
-Agents send their prompts to their provider or to your Claude gateway, through sbx's proxy on this host. The plugin sends nothing anywhere else. It downloads nothing itself; sbx downloads its kit image on the first creation. The instance's Docker sign-in, secrets and MCP tokens stay in its files under `~/.local/state/paseo-sbx/hosts/sbx/config`, private to your user.
+Agents send their prompts to their provider or to your Claude gateway, through sbx's proxy on this host. The plugin sends nothing anywhere else. It downloads nothing itself; sbx downloads the kits of each new set of agents. Agent logos are their owners' trademarks. The instance's Docker sign-in, secrets and MCP tokens stay in its files under `~/.local/state/paseo-sbx/hosts/sbx/config`, private to your user.

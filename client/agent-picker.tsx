@@ -1,6 +1,5 @@
 import { Image, Pressable, Text, View } from "react-native";
-import { CATALOG, catalogAgent, logoUri, type CatalogAgent } from "../shared/catalog";
-import type { HostRecord } from "../shared/hosts";
+import { CATALOG, logoUri, type CatalogAgent } from "../shared/catalog";
 import { Disclosure, Field, surface, text, tint, toneColor, type Theme, type Tone } from "./kit";
 
 /** What New sandbox workspace knows about the credentials: Claude's gateway, and the global secrets by service. */
@@ -98,14 +97,17 @@ function AgentCard({
         {line.text}
       </Text>
       {asksKey ? (
-        <Field
-          label={`${agent.credential!.label} for this sandbox only (optional)`}
-          hint="Stored with sbx before the VM is created, removed with the sandbox; never shown again."
-          secure
-          value={keyValue}
-          onChangeText={onKey}
-          theme={theme}
-        />
+        // In a row: a Field grows along its parent's main axis.
+        <View style={{ flexDirection: "row" }}>
+          <Field
+            label={`${agent.credential!.label} for this sandbox only (optional)`}
+            hint="Stored with sbx before the VM is created, removed with the sandbox; never shown again."
+            secure
+            value={keyValue}
+            onChangeText={onKey}
+            theme={theme}
+          />
+        </View>
       ) : null}
       <Disclosure title="Reaches" notes={[agent.hosts.join(", ")]} theme={theme} />
     </View>
@@ -151,17 +153,4 @@ export function AgentPicker({
       })}
     </View>
   );
-}
-
-/** A host's agents in one line: each with its version, on or off with why; an old host's Claude workload. */
-export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "agents">): string {
-  if (!record.workload) return "Claude (old base)";
-  return record.mix
-    .map((entry) => {
-      const name = catalogAgent(entry.id)?.displayName ?? entry.id;
-      const state = record.agents.find((agent) => agent.id === entry.id);
-      const status = !state ? "" : state.enabled ? " · on" : ` · off: ${state.reason ?? "no credential"}`;
-      return `${name} ${entry.version}${status}`;
-    })
-    .join("\n");
 }
