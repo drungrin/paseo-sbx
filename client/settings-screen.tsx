@@ -22,7 +22,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
       </View>
     );
   }
-  return <SettingsForm key={settings.revision} settings={settings} theme={theme} />;
+  return <SettingsForm key={JSON.stringify([settings.values.hostKeepAliveMinutes, settings.values.kubernetes])} settings={settings} theme={theme} />;
 }
 
 type ReadySettings = Extract<ReturnType<typeof useSettings<typeof sandboxSettings.schema>>, { status: "ready" }>;
@@ -41,7 +41,12 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
   const contexts = useKubeContexts(readFrom, kubeEnabled ? kubeContexts : []);
   const [error, setError] = useState<string | null>(null);
 
+  const pathChanged = kubeconfig.trim() !== settings.values.kubernetes.kubeconfig;
+  const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData;
+  const needsRead = kubeconfig.trim() !== readFrom || (pathChanged && !readOk);
+
   async function save() {
+    if (needsRead) return;
     const minutes = Number(keepAlive);
     if (!(keepAlive.trim() !== "" && Number.isInteger(minutes) && minutes >= 0)) {
       setError("Minutes must be a whole number, 0 or more (0 = keep running).");
@@ -82,7 +87,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
           />
           <SettingsInput
             label="Kubeconfig"
-            hint="Empty: the KUBECONFIG of Paseo's daemon, else ~/.kube/config."
+            hint="Empty: the KUBECONFIG of Paseo's daemon, else ~/.kube/config. Use a trusted file: a selected context can run a sign-in command on this host."
             initialValue={kubeconfig}
             placeholder="~/.kube/config"
             onChangeText={setKubeconfig}
@@ -98,7 +103,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
           />
           {names.map((name) => {
             const context = listed.find((item) => item.name === name);
-            const problem = context ? contextProblem(context) : contexts.data ? "Not in this host's kubeconfig." : null;
+            const problem = context ? contextProblem(context) : readOk ? "Not in this host's kubeconfig." : null;
             const on = kubeContexts.includes(name);
             return (
               <SettingsSwitch
@@ -122,9 +127,9 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
       </SettingsSection>
       <SettingsCard>
         <SettingsAction
-          label={error ?? settings.saveError ?? "Save settings"}
+          label={needsRead ? "Read the new kubeconfig before saving" : (error ?? settings.saveError ?? "Save settings")}
           actionLabel={settings.saving ? "Saving…" : "Save"}
-          disabled={settings.saving}
+          disabled={settings.saving || needsRead}
           onPress={() => void save()}
         />
       </SettingsCard>

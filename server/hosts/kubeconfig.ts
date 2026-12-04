@@ -100,7 +100,7 @@ function unsupportedOf(found: NonNullable<ReturnType<typeof lookup>>): string | 
   if (userName && !user) return `its user ${userName} is not in the kubeconfig`;
   const dynamic = dynamicUnsupported(user);
   if (dynamic) return dynamic;
-  if (string(user?.["client-certificate-data"]) && !string(user?.["client-key-data"])) return "its client certificate has no key";
+  if (!user?.exec && !user?.["auth-provider"] && string(user?.["client-certificate-data"]) && !string(user?.["client-key-data"])) return "its client certificate has no key";
   return null;
 }
 
@@ -137,20 +137,22 @@ export function upstreamOf(
   if (unsupported) throw new Error(unsupported);
   const cluster = found.cluster!;
   const user = found.user ?? {};
-  let authorization: string | null = null;
-  const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
-  if (token) authorization = `Bearer ${token}`;
-  else if (string(user.username)) authorization = `Basic ${Buffer.from(`${user.username}:${string(user.password) ?? ""}`).toString("base64")}`;
   const credential = credentials?.(doc, name) ?? null;
   if (!credential && (user.exec || user["auth-provider"])) throw new Error("it signs in with a command or an auth provider, which needs the front's credentials");
+  let authorization: string | null = null;
+  if (!credential) {
+    const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
+    if (token) authorization = `Bearer ${token}`;
+    else if (string(user.username)) authorization = `Basic ${Buffer.from(`${user.username}:${string(user.password) ?? ""}`).toString("base64")}`;
+  }
   return {
     context: name,
     url: new URL(cluster.server as string),
     ca: base64(cluster["certificate-authority-data"]),
     servername: string(cluster["tls-server-name"]),
     insecure: cluster["insecure-skip-tls-verify"] === true,
-    cert: base64(user["client-certificate-data"]),
-    key: base64(user["client-key-data"]),
+    cert: credential ? null : base64(user["client-certificate-data"]),
+    key: credential ? null : base64(user["client-key-data"]),
     authorization,
     credential,
   };

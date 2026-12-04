@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import type { KubeDoc } from "./kubeconfig";
 
@@ -24,7 +25,7 @@ export interface Credential {
 export interface CredentialSource {
   get(): Promise<Credential>;
   /** The cluster refused it: the next `get` gets a new one. */
-  invalidate(): void;
+  invalidate(refused: Credential): void;
 }
 
 export interface RunResult {
@@ -54,12 +55,12 @@ const EXEC_API = new Set(["client.authentication.k8s.io/v1", "client.authenticat
 
 const string = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 
-function lookup(doc: KubeDoc, name: string): { user: Fields; cluster: Fields } | null {
+function lookup(doc: KubeDoc, name: string) {
   const context = doc.contexts?.find((entry) => entry.name === name)?.context;
   if (!context) return null;
   const user = doc.users?.find((entry) => entry.name === context.user)?.user ?? {};
   const cluster = doc.clusters?.find((entry) => entry.name === context.cluster)?.cluster ?? {};
-  return { user, cluster };
+  return { user, cluster, userName: context.user, clusterName: context.cluster };
 }
 
 /** Why a context's exec plugin or auth provider cannot be used here; null when it can. */
@@ -70,7 +71,7 @@ export function dynamicUnsupported(user: Fields | undefined): string | null {
     if (!command) return "its exec plugin names no command";
     if (!string(exec.apiVersion)) return `its exec plugin (${command}) names no apiVersion`;
     if (!EXEC_API.has(String(exec.apiVersion))) return `its exec plugin (${command}) speaks ${String(exec.apiVersion)}, which kubectl no longer runs`;
-    if (exec.interactiveMode === "Always") return `its exec plugin (${command}) always asks for input, and the front runs it without a terminal`;
+    if (exec.interactiveMode === "Always") return `its exec plugin (${command}) always asks for input, and the front closes standard input`;
     return null;
   }
   const provider = user?.["auth-provider"] as { name?: unknown; config?: Fields } | undefined;
@@ -83,21 +84,40 @@ export function dynamicUnsupported(user: Fields | undefined): string | null {
   return null;
 }
 
-/** A JWT's `exp`, in milliseconds; null when it is not a JWT or has none. */
-export function jwtExpiry(token: string): number | null {
+function jwtClaims(token: string): Fields | null {
   const payload = token.split(".")[1];
   if (!payload) return null;
   try {
-    const exp = (JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { exp?: unknown }).exp;
-    return typeof exp === "number" ? exp * 1000 : null;
+    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Fields | null;
   } catch {
     return null;
   }
 }
 
-function fresh(credential: Credential, now: number): boolean {
-  return credential.expires === null || credential.expires - MARGIN_MS > now;
+/** A JWT's `exp`, in milliseconds; null when it is not a JWT or has none. */
+export function jwtExpiry(token: string): number | null {
+  const exp = jwtClaims(token)?.exp;
+  return typeof exp === "number" && Number.isFinite(exp * 1000) ? exp * 1000 : null;
 }
+
+function oidcSubject(token: string): string | null {
+  const claims = jwtClaims(token);
+  return string(claims?.iss) && string(claims?.sub) ? JSON.stringify([claims?.iss, claims?.sub]) : null;
+}
+
+function fingerprint(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function oidcBinding(found: NonNullable<ReturnType<typeof lookup>>) {
+  const provider = found.user["auth-provider"] as { name?: unknown; config?: Fields } | undefined;
+  if (found.user.exec || provider?.name !== "oidc") return null;
+  const { "id-token": id, "refresh-token": refresh, ...providerSettings } = provider.config ?? {};
+  const route = fingerprint([found.clusterName, found.userName, found.cluster, providerSettings]);
+  return { route, id: string(id), refresh: string(refresh) };
+}
+
+type OidcBinding = NonNullable<ReturnType<typeof oidcBinding>>;
 
 /** What an exec plugin printed, as a credential. */
 export function parseExecCredential(stdout: string): Credential {
@@ -115,6 +135,7 @@ export function parseExecCredential(stdout: string): Credential {
   if (token && !/^[\x21-\x7e]+$/.test(token)) throw new Error("it printed a token with spaces or control characters");
   const stamp = string(status.expirationTimestamp);
   const expires = stamp ? Date.parse(stamp) : NaN;
+  if (status.expirationTimestamp !== undefined && !Number.isFinite(expires)) throw new Error("it printed an invalid expirationTimestamp");
   return {
     authorization: token ? `Bearer ${token}` : null,
     cert: !token && cert ? Buffer.from(cert) : null,
@@ -129,7 +150,7 @@ export interface CredentialDeps {
    * Has this host's kubectl sign the context in again (it refreshes an OIDC token in the
    * kubeconfig), then reads the kubeconfig anew.
    */
-  refresh: (context: string, file: string) => Promise<KubeDoc>;
+  refresh: (context: string, file: string, matches: (doc: KubeDoc) => boolean) => Promise<KubeDoc>;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
 }
@@ -137,18 +158,21 @@ export interface CredentialDeps {
 class Source implements CredentialSource {
   private kept: Credential | null = null;
   private running: Promise<Credential> | null = null;
+  private refused: Credential | null = null;
 
   constructor(
-    private readonly obtain: () => Promise<Credential>,
+    private readonly obtain: (refused: Credential | null) => Promise<Credential>,
     private readonly now: () => number,
+    private readonly margin: number,
   ) {}
 
   get(): Promise<Credential> {
-    if (this.kept && fresh(this.kept, this.now())) return Promise.resolve(this.kept);
+    if (this.kept && (this.kept.expires === null || this.kept.expires - this.margin > this.now())) return Promise.resolve(this.kept);
     // One run at a time: every request that comes meanwhile waits for it.
-    this.running ??= this.obtain().then(
+    this.running ??= this.obtain(this.refused).then(
       (credential) => {
         this.kept = credential;
+        this.refused = null;
         this.running = null;
         return credential;
       },
@@ -160,14 +184,16 @@ class Source implements CredentialSource {
     return this.running;
   }
 
-  invalidate(): void {
+  invalidate(refused: Credential): void {
+    if (this.kept !== refused) return;
+    this.refused = refused;
     this.kept = null;
   }
 }
 
 /** The credentials of every context of this host that needs one got, shared by the fronts. */
 export class KubeCredentials {
-  private readonly sources = new Map<string, { source: Source; config: Fields }>();
+  private readonly sources = new Map<string, Source>();
   private readonly run: CommandRunner;
   private readonly now: () => number;
 
@@ -184,23 +210,34 @@ export class KubeCredentials {
     const found = lookup(doc, context);
     if (!found) return null;
     const exec = found.user.exec as Fields | undefined;
-    const provider = found.user["auth-provider"] as { name?: unknown; config?: Fields } | undefined;
-    if (!exec && !provider) return null;
+    const oidc = oidcBinding(found);
+    if (!exec && !oidc && !found.user["auth-provider"]) return null;
     const unsupported = dynamicUnsupported(found.user);
     if (unsupported) throw new Error(unsupported);
-    const key = JSON.stringify(exec ? { context, exec, server: found.cluster.server } : { context, file, provider: provider!.name, issuer: provider!.config?.["idp-issuer-url"] });
-    let entry = this.sources.get(key);
-    if (!entry) {
-      const created: { source: Source; config: Fields } = {
-        source: new Source(exec ? () => this.execute(exec, found.cluster) : () => this.oidc(context, file, created.config), this.now),
-        config: {},
-      };
-      entry = created;
-      this.sources.set(key, entry);
+    const key = fingerprint([file, context, exec ? [exec, found.cluster] : oidc]);
+    let source = this.sources.get(key);
+    if (!source) {
+      if (exec) {
+        source = new Source(() => this.execute(exec, found.cluster), this.now, MARGIN_MS);
+      } else {
+        let bound = oidc!;
+        let boundKey = key;
+        const oidcSource = new Source(async (refused) => {
+          bound = await this.oidc(context, file, bound, refused);
+          const currentKey = fingerprint([file, context, bound]);
+          if (currentKey !== boundKey) {
+            // kubectl wrote a new binding. Never return its cached token for a reread of the old one.
+            if (this.sources.get(boundKey) === oidcSource) this.sources.delete(boundKey);
+            if (!this.sources.has(currentKey)) this.sources.set(currentKey, oidcSource);
+            boundKey = currentKey;
+          }
+          return { authorization: `Bearer ${bound.id}`, cert: null, key: null, expires: jwtExpiry(bound.id!) };
+        }, this.now, 0);
+        source = oidcSource;
+      }
+      this.sources.set(key, source);
     }
-    // An OIDC provider signs in with the kubeconfig as last read: a token got on this host meanwhile is used.
-    entry.config = provider?.config ?? {};
-    return entry.source;
+    return source;
   }
 
   private async execute(exec: Fields, cluster: Fields): Promise<Credential> {
@@ -225,10 +262,7 @@ export class KubeCredentials {
     if (result.error?.code === "ENOENT") throw new Error(`${command} is not on the PATH of Paseo's daemon`);
     // Not Node's message: it holds the whole command line, and a plugin's arguments may hold a secret.
     if (result.error) throw new Error(`${command} did not finish${result.error.code ? ` (${result.error.code})` : " in time"}`);
-    if (result.code !== 0) {
-      const said = result.stderr.trim().split("\n").slice(-3).join(" ").slice(0, 400);
-      throw new Error(`${command} failed${said ? `: ${said}` : ` (exit ${result.code})`}`);
-    }
+    if (result.code !== 0) throw new Error(`${command} failed (exit ${result.code}): check its sign-in on this host`);
     try {
       return parseExecCredential(result.stdout);
     } catch (error) {
@@ -236,18 +270,28 @@ export class KubeCredentials {
     }
   }
 
-  private async oidc(context: string, file: string, config: Fields): Promise<Credential> {
-    const now = this.now();
-    const held = string(config["id-token"]);
-    const expires = held ? jwtExpiry(held) : null;
-    if (held && (expires === null || expires - MARGIN_MS > now)) return { authorization: `Bearer ${held}`, cert: null, key: null, expires };
-    if (!string(config["refresh-token"])) throw new Error(`its OIDC token expired and it has no refresh token: sign in again on this host`);
-    // kubectl refreshes the token and writes it back to the kubeconfig, without asking.
-    const doc = await this.deps.refresh(context, file);
-    const provider = lookup(doc, context)?.user["auth-provider"] as { config?: Fields } | undefined;
-    const token = string(provider?.config?.["id-token"]);
-    const renewed = token ? jwtExpiry(token) : null;
-    if (!token || (renewed !== null && renewed - MARGIN_MS <= now)) throw new Error(`kubectl could not refresh its OIDC token: sign in again on this host`);
-    return { authorization: `Bearer ${token}`, cert: null, key: null, expires: renewed };
+  private async oidc(context: string, file: string, bound: OidcBinding, refused: Credential | null): Promise<OidcBinding> {
+    const usable = (token: string | null) => {
+      if (!token || `Bearer ${token}` === refused?.authorization || !/^[\x21-\x7e]+$/.test(token)) return false;
+      const expiry = jwtExpiry(token);
+      return expiry === null || expiry > this.now();
+    };
+    if (usable(bound.id)) return bound;
+    if (!bound.refresh) throw new Error("its OIDC token expired or was refused and it has no refresh token: sign in again on this host");
+    const bindingOf = (doc: KubeDoc) => {
+      const found = lookup(doc, context);
+      return found ? oidcBinding(found) : null;
+    };
+    const doc = await this.deps.refresh(context, file, (before) => fingerprint(bindingOf(before)) === fingerprint(bound));
+    const next = bindingOf(doc);
+    if (!next || next.route !== bound.route) throw new Error("its OIDC context changed on this host: reload the front");
+    if (!usable(next.id)) throw new Error("kubectl could not refresh its OIDC token: sign in again on this host");
+    // A reread by name is not proof of identity: accept the same issuer/subject, or an unchanged
+    // refresh token when there was no usable subject to compare (for example on first sign-in).
+    const subject = bound.id && oidcSubject(bound.id);
+    if (subject ? subject !== oidcSubject(next.id!) : next.refresh !== bound.refresh) {
+      throw new Error("its OIDC identity changed on this host: reload the front");
+    }
+    return next;
   }
 }

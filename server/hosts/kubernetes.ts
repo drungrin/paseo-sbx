@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HostRecord, KubeContextView, KubernetesView } from "../../shared/hosts";
@@ -81,19 +81,21 @@ export interface KubeDeps {
  * it back to the kubeconfig), with its stdin closed, then reads the kubeconfig again.
  */
 export function kubectlRefresh(read: (file: string) => Promise<KubeDoc> = (file) => readHostKubeconfig(file)) {
-  return (context: string, file: string): Promise<KubeDoc> =>
-    new Promise((resolve, reject) => {
+  return async (context: string, file: string, matches: (doc: KubeDoc) => boolean): Promise<KubeDoc> => {
+    if (!matches(await read(file))) throw new Error("its OIDC identity or context changed on this host: reload the front");
+    return new Promise((resolve, reject) => {
       const child = execFile(
         "kubectl",
         ["--context", context, "get", "--raw", "/version", "--request-timeout=20s"],
         { env: { ...process.env, KUBECONFIG: file }, timeout: 30_000 },
-        (error, _stdout, stderr) => {
-          if (error) reject(new Error(`kubectl could not sign ${context} in: ${(stderr || error.message).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`));
+        (error) => {
+          if (error) reject(new Error("kubectl could not renew its OIDC token: sign in again on this host"));
           else read(file).then(resolve, reject);
         },
       );
       child.stdin?.end();
     });
+  };
 }
 
 interface Running {
@@ -231,7 +233,7 @@ export class KubeFronts {
       if (!current()) return;
       // Serving first: a kubectl that reads the new file finds its routes.
       entry.front.configure({ token, secrets, routes });
-      // A VM that did not get its kubeconfig keeps the one it had (none, on a new or recreated host): the front still serves it.
+      // Keep the new routes active even if the VM file could not be updated. An old file may point to a removed route.
       let unwritten: string | null = null;
       await sbxOk(
         this.deps.run,
@@ -307,7 +309,11 @@ async function isAdmin(upstream: Upstream): Promise<boolean> {
     }
     throw new Error(`the cluster answered ${answer.status}${message ? `: ${message.slice(0, 200)}` : ""}`);
   }
-  return (JSON.parse(answer.body) as { status?: { allowed?: unknown } }).status?.allowed === true;
+  const decision = (JSON.parse(answer.body) as { status?: { allowed?: unknown; evaluationError?: unknown } } | null)?.status;
+  if (typeof decision?.allowed !== "boolean" || (!decision.allowed && decision.evaluationError)) {
+    throw new Error("the cluster returned no conclusive permissions decision");
+  }
+  return decision.allowed;
 }
 
 /**
@@ -350,16 +356,17 @@ export class KubeContexts {
       return { admin: null, adminError: error instanceof Error ? error.message : String(error) };
     }
     // Same cluster, same identity: the answer kept is still good.
-    const user = doc.contexts?.find((entry) => entry.name === name)?.context.user;
-    const key = JSON.stringify([file, name, upstream.url.href, doc.users?.find((entry) => entry.name === user)?.user ?? null]);
-    const kept = this.admins.get(key);
+    const key = upstream.credential ? null : createHash("sha256").update(JSON.stringify([
+      file, name, upstream.url.href, upstream.authorization, upstream.cert, upstream.ca, upstream.servername, upstream.insecure,
+    ])).digest("hex");
+    const kept = key ? this.admins.get(key) : undefined;
     if (kept && this.now() - kept.at < ADMIN_TTL_MS) return { admin: kept.admin, adminError: kept.error };
     const answer = await this.admin(upstream).then(
       (admin) => ({ admin, error: null }),
       (error: unknown) => ({ admin: null, error: `could not ask the cluster: ${error instanceof Error ? error.message : String(error)}` }),
     );
     // A failure is asked again next time: it may have been the network, or a credential since renewed.
-    if (answer.error === null) this.admins.set(key, { at: this.now(), ...answer });
+    if (key && answer.error === null) this.admins.set(key, { at: this.now(), ...answer });
     return { admin: answer.admin, adminError: answer.error };
   }
 }

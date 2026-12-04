@@ -46,7 +46,7 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 ## Limits
 
 - Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each through an API key, never a sign-in (Claude Code can use a Claude gateway instead); a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
-- Kubernetes: exec plugins run only without a terminal (sign in on this host first), clients that ignore kubectl's `as:` cannot sign in, `port-forward` needs kubectl and the cluster at 1.31 or newer, and `kubectl get -w` and `logs -f` stall behind sbx's proxy.
+- Kubernetes: exec plugins run with standard input closed (sign in on this host first), clients that ignore kubectl's `as:` cannot sign in, `port-forward` needs kubectl and the cluster at 1.31 or newer, and `kubectl get -w` and `logs -f` stall behind sbx's proxy.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.
 

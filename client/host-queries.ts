@@ -1,5 +1,5 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   addHostMcpRpc,
   agentCredentialsRpc,
@@ -228,7 +228,7 @@ export function useKubeContexts(kubeconfig: string | null, admin: readonly strin
     staleTime: 60_000,
     retry: false,
     // Choosing a context asks again: the list stays on screen meanwhile.
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, query) => query?.queryKey[1] === kubeconfig ? previous : undefined,
   });
 }
 

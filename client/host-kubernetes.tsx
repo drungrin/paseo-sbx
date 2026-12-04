@@ -47,7 +47,7 @@ function KubernetesChoices({
   const { own, choice, global, save } = repository;
   const chosen = choice?.contexts ?? [];
   const contexts = useKubeContexts(global ? global.kubeconfig : null, chosen);
-  const [namespaces, setNamespaces] = useState<Record<string, string>>(() => ({ ...(own.namespaces ?? {}) }));
+  const [drafts, setDrafts] = useState(() => new Map<string, { value: string; base: string }>());
   // One save at a time: a second one would carry the revision the first replaced, and be refused.
   const update = (patch: Partial<RepoKubernetes>) => {
     if (!save.isPending) save.mutate({ ...own, ...patch });
@@ -60,8 +60,14 @@ function KubernetesChoices({
   const { admins, unknown } = adminsOf(chosen, listed);
   // What the VM can get (`guestKubeconfig`): the chosen contexts this host can serve.
   const usable = chosen.filter((name) => known.has(name) && !known.get(name)!.unsupported);
-  const badNamespace = Object.entries(namespaces).find(([, value]) => value.trim() !== "" && !NAMESPACE.test(value.trim()));
-  const namespacesChanged = chosen.some((name) => (namespaces[name] ?? "").trim() !== (own.namespaces?.[name] ?? ""));
+  const namespaceOf = (name: string) => Object.hasOwn(own.namespaces ?? {}, name) ? own.namespaces![name] : "";
+  const edits = chosen.flatMap((name) => {
+    const draft = drafts.get(name);
+    return draft && draft.value.trim() !== namespaceOf(name) ? [{ name, draft }] : [];
+  });
+  const badNamespace = edits.find(({ draft }) => draft.value.trim() !== "" && !NAMESPACE.test(draft.value.trim()));
+  const conflict = edits.find(({ name, draft }) => draft.base !== namespaceOf(name));
+  const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData;
 
   const setContext = (name: string, follow: Follow) => {
     const next = { ...(own.contexts ?? {}) };
@@ -71,15 +77,25 @@ function KubernetesChoices({
     update({ contexts: next });
   };
   const saveNamespaces = () => {
-    if (badNamespace !== undefined || !namespacesChanged) return;
-    const next: Record<string, string> = {};
-    for (const [name, value] of Object.entries(namespaces)) if (value.trim() !== "") next[name] = value.trim();
-    update({ namespaces: next });
+    if (save.isPending || badNamespace || conflict || edits.length === 0) return;
+    const next = new Map(Object.entries(own.namespaces ?? {}));
+    for (const { name, draft } of edits) {
+      const value = draft.value.trim();
+      if (value) next.set(name, value);
+      else next.delete(name);
+    }
+    save.mutate({ ...own, namespaces: Object.fromEntries(next) }, {
+      onSuccess: () => setDrafts((current) => {
+        const remaining = new Map(current);
+        for (const { name, draft } of edits) if (remaining.get(name) === draft) remaining.delete(name);
+        return remaining;
+      }),
+    });
   };
   const hostCurrent = contexts.data?.current ?? null;
-  // A default set here that is no longer chosen: the VM gets this host's current one (`guestKubeconfig`).
-  const staleCurrent = own.current && !usable.includes(own.current) ? own.current : null;
-  const defaultValue = own.noDefault ? "none" : own.current && !staleCurrent ? own.current : "host";
+  // A default set here that is no longer usable: the VM gets this host's current one (`guestKubeconfig`).
+  const staleCurrent = readOk && own.current && !usable.includes(own.current) ? own.current : null;
+  const explicitDefault = own.noDefault || staleCurrent ? undefined : own.current;
 
   return (
     <Section
@@ -122,14 +138,14 @@ function KubernetesChoices({
               first={index === 0}
               name={name}
               context={known.get(name) ?? null}
-              loaded={contexts.data !== undefined}
+              loaded={readOk}
               follow={followOf(own.contexts?.[name])}
               globally={global?.contexts.includes(name) ?? false}
               onFollow={(follow) => setContext(name, follow)}
               theme={theme}
             />
           ))}
-          {contexts.data && names.length === 0 ? <Note theme={theme}>{`${contexts.data.file} has no context.`}</Note> : null}
+          {readOk && contexts.data && names.length === 0 ? <Note theme={theme}>{`${contexts.data.file} has no context.`}</Note> : null}
 
           {chosen.length > 0 ? (
             <>
@@ -139,8 +155,14 @@ function KubernetesChoices({
                   <Field
                     key={name}
                     label={name}
-                    value={namespaces[name] ?? ""}
-                    onChangeText={(value) => setNamespaces((current) => ({ ...current, [name]: value }))}
+                    value={drafts.get(name)?.value ?? namespaceOf(name)}
+                    onChangeText={(value) => setDrafts((current) => {
+                      const next = new Map(current);
+                      const base = current.get(name)?.base ?? namespaceOf(name);
+                      if (value === namespaceOf(name)) next.delete(name);
+                      else next.set(name, { value, base });
+                      return next;
+                    })}
                     onSubmit={saveNamespaces}
                     placeholder={known.get(name)?.namespace ?? "default"}
                     monospace
@@ -149,9 +171,10 @@ function KubernetesChoices({
                   />
                 ))}
               </View>
-              {badNamespace ? <Note tone="danger" theme={theme}>{`${badNamespace[1].trim()} is not a namespace name.`}</Note> : null}
+              {badNamespace ? <Note tone="danger" theme={theme}>{`${badNamespace.draft.value.trim()} is not a namespace name.`}</Note> : null}
+              {conflict ? <Note tone="warning" theme={theme}>{`The namespace for ${conflict.name} changed elsewhere. Reopen the tab to see its saved value before editing again.`}</Note> : null}
               <Actions>
-                <Button label="Save namespaces" small busy={save.isPending} disabled={!namespacesChanged || badNamespace !== undefined} onPress={saveNamespaces} theme={theme} />
+                <Button label="Save namespaces" small busy={save.isPending} disabled={edits.length === 0 || !!badNamespace || !!conflict} onPress={saveNamespaces} theme={theme} />
               </Actions>
 
               <Text style={text(theme, 13, "600")}>Default context</Text>
@@ -163,17 +186,17 @@ function KubernetesChoices({
                 ]
                   .filter(Boolean)
                   .join(" ") || null}
-                selected={defaultValue === "host"}
+                selected={!own.noDefault && explicitDefault === undefined}
                 onPress={() => update({ current: undefined, noDefault: undefined })}
                 theme={theme}
               />
               {chosen.map((name) => (
-                <Choice key={name} title={name} selected={defaultValue === name} onPress={() => update({ current: name, noDefault: undefined })} theme={theme} />
+                <Choice key={name} title={name} selected={explicitDefault === name} onPress={() => update({ current: name, noDefault: undefined })} theme={theme} />
               ))}
               <Choice
                 title="None"
-                detail="kubectl without --context fails rather than reach a cluster of this host."
-                selected={defaultValue === "none"}
+                detail="The plugin sets no default context. A default in the VM’s own kubeconfig is unchanged."
+                selected={own.noDefault === true}
                 onPress={() => update({ current: undefined, noDefault: true })}
                 theme={theme}
               />
