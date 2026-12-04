@@ -1,6 +1,7 @@
 import { Alert, Button, Card, Dialog, Disclosure, useKitTokens } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { Text, View } from "react-native";
+import { mixCredentialConflict } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { badKey, claudeBlocked, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
@@ -34,6 +35,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
 
   const ready =
     mix.length > 0 &&
+    !mixCredentialConflict(mix) &&
     !claudeBlocked(mix, known) &&
     !badKey(mix, known, keys) &&
     recreatable(record) &&
@@ -109,7 +111,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
         actions={
           <>
             <Button label="Cancel" variant="secondary" onPress={() => setConfirmOpen(false)} />
-            <Button label="Recreate VM" variant="danger" onPress={submit} />
+            <Button label="Recreate VM" variant="danger" disabled={!ready} onPress={submit} />
           </>
         }
       >

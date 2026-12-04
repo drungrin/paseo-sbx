@@ -20,6 +20,8 @@ export interface CatalogAgent {
   hosts: readonly string[];
   /** Its credential: the sbx secret service, the domains its API key is injected into, what to call it. */
   credential: { service: string; apiKeyDomains: readonly string[]; label: string } | null;
+  /** Every credential service declared by the kit, even if it is not offered on the card. */
+  credentialServices: readonly string[];
   capabilitiesDigest: string;
   logoSvg: string;
 }
@@ -49,6 +51,20 @@ export function serviceDomains(service: string): string[] {
 /** The catalog's agents among `ids`, in catalog order, each once. */
 export function knownMix(ids: readonly string[]): string[] {
   return CATALOG.filter((agent) => ids.includes(agent.id)).map((agent) => agent.id);
+}
+
+/** sbx permits one kit to declare each credential service in a composition. */
+export function mixCredentialConflict(ids: readonly string[]): string | null {
+  const owner = new Map<string, CatalogAgent>();
+  for (const agent of CATALOG) {
+    if (!ids.includes(agent.id)) continue;
+    for (const service of agent.credentialServices) {
+      const other = owner.get(service);
+      if (other) return `${other.displayName} and ${agent.displayName} cannot run in the same sandbox: both kits declare the ${service} credential. Choose one of them.`;
+      owner.set(service, agent);
+    }
+  }
+  return null;
 }
 
 /** A logo as an image source: shown with `<Image>`, never inline, so an SVG cannot run anything. */

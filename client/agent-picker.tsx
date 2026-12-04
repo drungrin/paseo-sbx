@@ -1,6 +1,6 @@
-import { Badge, ChoiceCard, Disclosure, Field, Input, useKitTokens, type Tone } from "@drungrin/paseo-ui-kit";
+import { Alert, Badge, ChoiceCard, Disclosure, Field, Input, useKitTokens, type Tone } from "@drungrin/paseo-ui-kit";
 import { Image, Platform, Text, View } from "react-native";
-import { CATALOG, logoUri, serviceDomains, type CatalogAgent } from "../shared/catalog";
+import { CATALOG, logoUri, mixCredentialConflict, serviceDomains, type CatalogAgent } from "../shared/catalog";
 import { claudeBlocked, hasGateway, type AgentCredentials } from "./agent-credentials";
 import { HelperText, MonoText } from "./frame";
 
@@ -74,7 +74,7 @@ function AgentCard({
   credentials,
   keyValue,
   onKey,
-  sharedWith,
+  conflict,
 }: {
   agent: CatalogAgent;
   selected: boolean;
@@ -82,7 +82,7 @@ function AgentCard({
   credentials: AgentCredentials | undefined;
   keyValue: string;
   onKey(value: string): void;
-  sharedWith: string[];
+  conflict: string | null;
 }) {
   const status = credentialStatus(agent, credentials, keyValue.trim() !== "");
   const asksKey =
@@ -98,7 +98,9 @@ function AgentCard({
       mode="checkbox"
       title={agent.displayName}
       subtitle={agent.version}
-      description={agent.shortDescription}
+      description={conflict ?? agent.shortDescription}
+      accessibilityLabel={conflict ? `${agent.displayName}. ${conflict}` : agent.displayName}
+      disabled={Boolean(conflict)}
       leading={<Logo agent={agent} />}
       badge={<Badge label={status.badge} tone={status.tone} />}
       selected={selected}
@@ -109,7 +111,7 @@ function AgentCard({
           <HelperText tone={status.tone === "neutral" ? undefined : status.tone}>{status.detail}</HelperText>
           {asksKey ? (
             <Field
-              label={`${agent.credential!.label} for this sandbox${sharedWith.length > 0 ? ` (shared with ${sharedWith.join(" and ")})` : ""} — optional`}
+              label={`${agent.credential!.label} for this sandbox — optional`}
               hint="Stored with sbx before the VM is created and removed with the sandbox. Never shown again."
               error={keyError}
             >
@@ -151,20 +153,15 @@ export function AgentPicker({
   onKeys(keys: Record<string, string>): void;
   credentials: AgentCredentials | undefined;
 }) {
+  const conflict = mixCredentialConflict(mix);
   return (
     <View role="group" accessibilityLabel="Agents" style={{ gap: 8 }}>
+      {conflict ? <Alert tone="warning" title="Incompatible agents" description={conflict} /> : null}
       {CATALOG.map((agent) => {
         const selected = mix.includes(agent.id);
         const service = agent.credential?.service;
-        const sharedWith = CATALOG.filter(
-          (other) =>
-            other !== agent &&
-            service &&
-            other.credential?.service === service &&
-            mix.includes(other.id) &&
-            !hasGateway(other, credentials) &&
-            !claudeBlocked([other.id], credentials),
-        ).map((other) => other.displayName);
+        // Selected cards stay editable so an incompatible saved mix can be repaired.
+        const blocked = selected ? null : mixCredentialConflict([...mix, agent.id]);
 
         return (
           <AgentCard
@@ -179,7 +176,7 @@ export function AgentPicker({
             credentials={credentials}
             keyValue={service ? (keys[service] ?? "") : ""}
             onKey={(value) => service && onKeys({ ...keys, [service]: value })}
-            sharedWith={sharedWith}
+            conflict={blocked}
           />
         );
       })}

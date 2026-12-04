@@ -17,10 +17,7 @@ export function claudeBlocked(mix: readonly string[], credentials: AgentCredenti
   return typeof credentials === "object" && credentials.gatewayError !== null && CATALOG.some((agent) => agent.provider === "claude" && mix.includes(agent.id));
 }
 
-/**
- * The services whose key a sandbox with these agents may be given, each once (Claude and Pi share
- * `anthropic`, and one key serves both), Claude's only without a gateway.
- */
+/** The key fields for the selected agents, one per service; Claude's only without a gateway. */
 export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
   const services = CATALOG.filter((agent) => mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials)).map(
     (agent) => agent.credential!.service,

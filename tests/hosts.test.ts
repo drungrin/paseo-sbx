@@ -2208,6 +2208,16 @@ exec "${realGit}" "$@"
       return created.record;
     }
 
+    it("refuses conflicting kits before stopping or changing an active host", async () => {
+      const before = await hostWithWork();
+      daemons.stop.mockClear();
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "pi"] })).rejects.toThrow(/Claude Code and Pi.*anthropic/);
+      expect(calls).toEqual([]);
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(hostsApi.removed).toEqual([]);
+      expect(readRecord(paths, before.name)).toEqual(before);
+    });
+
     it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
       const before = await hostWithWork();
       credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\n";

@@ -15,7 +15,7 @@ import {
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { catalogAgent, DEFAULT_MIX, knownMix } from "../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
@@ -97,6 +97,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     !sameAsBase &&
     mix !== null &&
     mix.length > 0 &&
+    !mixCredentialConflict(mix) &&
     !claudeBlocked(mix, known) &&
     !badKey(mix, known, keys) &&
     kubernetes.ready &&
