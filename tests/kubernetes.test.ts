@@ -1153,6 +1153,35 @@ describe("a host's front", () => {
     expect(fronts.view(saved.name)?.contexts).toEqual([]); // A detected change needs an explicit choice even if reverted.
   });
 
+  it.each(["cluster token", "front token"])("suspends access without forgetting the grant when the %s is unreadable", async (unreadable) => {
+    const tokenFile = join(root, "fixture-token");
+    writeFileSync(tokenFile, "original-fixture");
+    frontDoc.users![0].user = { tokenFile };
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    const file = unreadable === "cluster token" ? tokenFile : join(paths.root, "kube", `${record.name}.token`);
+    const before = readFileSync(file);
+    rmSync(file);
+    if (unreadable === "cluster token") {
+      fronts.refreshAll();
+      await fronts.settled(record.name);
+      expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/ENOENT/) });
+      expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+    }
+    const picker = await fronts.listContexts("/fixture", [], record);
+    expect(picker).toMatchObject({ retained: null, retentionError: expect.stringMatching(/could not be read/) });
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+
+    writeFileSync(file, before, { mode: 0o600 });
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+  });
+
   it("does not serve an older explicit selection without a binding", async () => {
     const record = await host({ kubeBinding: undefined });
     fronts.start(record);

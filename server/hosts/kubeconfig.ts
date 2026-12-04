@@ -121,8 +121,8 @@ export function hostContexts(doc: KubeDoc): HostContext[] {
 const base64 = (value: unknown): Buffer | null => (string(value) ? Buffer.from(value as string, "base64") : null);
 
 /**
- * What the front needs to reach a usable context's cluster. A token file is read now, so a rotated
- * one is picked up at the next refresh; `readFile` is for tests. A context that signs in with a
+ * What the front needs to reach a usable context's cluster. A token file is read now; a changed
+ * value no longer matches the saved grant. `readFile` is for tests. A context that signs in with a
  * command needs `credentials` (`KubeCredentials.source` for the kubeconfig's file).
  */
 export function upstreamOf(

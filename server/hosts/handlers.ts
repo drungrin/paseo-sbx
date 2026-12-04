@@ -140,9 +140,10 @@ export function registerHostHandlers(
     const records = listRecords(deps.paths);
     return {
       hosts: await Promise.all(
-        records.map(async ({ kubeBinding: _privateBinding, ...record }) => ({
+        records.map(async ({ kubeBinding, ...record }) => ({
           ...record,
           creating: isCreating(record.name),
+          kubeReselectionRequired: record.state !== "provisioning" && record.kubeAccess !== null && !kubeBinding,
           // Null while git cannot tell (a host from before the key was recorded): asked again next poll.
           repository: await repositoryOf(deps.paths, record).catch(() => null),
         })),

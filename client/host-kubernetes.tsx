@@ -73,8 +73,10 @@ export function KubernetesPicker({ selection, theme }: { selection: ReturnType<t
           {contexts.error || contexts.data?.error ? (
             <Note tone="danger" theme={theme}>{contexts.error ? errorMessage(contexts.error) : contexts.data?.error}</Note>
           ) : null}
-          {access && contexts.data && !contexts.isFetching && !selected ? (
-            <Note tone="warning" theme={theme}>The previous selection no longer matches this kubeconfig. Choose a context again or turn access off.</Note>
+          {access && contexts.data && !contexts.data.error && !contexts.isFetching && !selected ? (
+            <Note tone="warning" theme={theme}>{contexts.data.retentionError
+              ? "The saved Kubernetes credential could not be read. Restore it or choose another context."
+              : "The previous selection no longer matches this kubeconfig. Choose a context again or turn access off."}</Note>
           ) : null}
           {contexts.data && !contexts.data.error && listed.length === 0 ? <Note theme={theme}>No contexts in the host kubeconfig.</Note> : null}
           <View role="radiogroup" accessibilityLabel="Kubernetes context" style={{ gap: 6 }}>
@@ -95,7 +97,9 @@ export function HostKubernetesSection({ record, theme, onClose, onRecreate }: { 
   const settings = useSettings(sandboxSettings);
   return (
     <Section title="Kubernetes · This sandbox" aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />} theme={theme}>
-      <Note theme={theme}>{record.kubeAccess ? `Selected context: ${record.kubeAccess.context}.` : "No Kubernetes context is selected for this sandbox."}</Note>
+      {record.kubeAccess && record.kubeReselectionRequired ? (
+        <Note tone="warning" theme={theme}>{`Access to ${record.kubeAccess.context} needs a new selection in Recreate.`}</Note>
+      ) : <Note theme={theme}>{record.kubeAccess ? `Selected context: ${record.kubeAccess.context}.` : "No Kubernetes context is selected for this sandbox."}</Note>}
       {settings.status === "ready" && !settings.values.kubernetes.enabled ? <Note tone="warning" theme={theme}>Kubernetes access is off in the plugin settings.</Note> : null}
       {record.kube && !record.kubeAccess ? <Note theme={theme}>This sandbox no longer inherits any contexts from older settings.</Note> : null}
       <Note theme={theme}>Use Recreate to change this sandbox's Kubernetes access. Opting in adds kubectl and a context for this sandbox only.</Note>

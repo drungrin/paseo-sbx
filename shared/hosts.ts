@@ -175,7 +175,11 @@ export const agentCredentialsRpc = defineRpc({
  * otherwise Remove does); `repository`, its repository key, worked out when the record has none
  * (null while git cannot tell).
  */
-const listedHostSchema = hostRecordSchema.omit({ kubeBinding: true }).extend({ creating: z.boolean(), repository: z.string().nullable() });
+const listedHostSchema = hostRecordSchema.omit({ kubeBinding: true }).extend({
+  creating: z.boolean(),
+  repository: z.string().nullable(),
+  kubeReselectionRequired: z.boolean(),
+});
 export type ListedHost = z.infer<typeof listedHostSchema>;
 
 export const listHostsRpc = defineRpc({
@@ -501,8 +505,10 @@ export const kubeContextsRpc = defineRpc({
     error: z.string().nullable(),
     current: z.string().nullable(),
     contexts: z.array(kubeContextSchema),
-    /** Whether the sandbox's saved selection still matches this definition. */
+    /** The saved context's name, if its binding still matches. */
     retained: z.string().nullable().optional(),
+    /** Why a saved binding could not be checked, distinct from a mismatch. */
+    retentionError: z.string().optional(),
   }),
 });
 

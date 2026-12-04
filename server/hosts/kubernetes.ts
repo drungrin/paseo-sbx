@@ -30,6 +30,7 @@ const ENV = "PASEO_SBX_KUBE_TOKEN";
 const HOSTS = ["host.docker.internal", "localhost"];
 const RESELECT = "the Kubernetes context or its credentials changed; choose the context again in Recreate";
 const STALE_TICKET = "the Kubernetes context selection is out of date; refresh the list and choose the context again";
+const CREDENTIAL_UNREADABLE = "the saved Kubernetes credential could not be read on this host";
 
 export interface PreparedKubeAccess {
   access: KubeAccess;
@@ -116,16 +117,18 @@ export class KubeFronts {
 
   async listContexts(setting: string, ask: readonly string[], record?: HostRecord | null, ticket?: string) {
     const result = await this.contexts.list(setting, ask, record === undefined ? undefined : { fronts: this, record, ticket });
-    if (record?.kubeBinding && record.kubeAccess?.file === result.file && !result.error && !result.retained) {
+    if (record?.kubeBinding && record.kubeAccess?.file === result.file && !result.retained) {
       // Recreate's picker also sees edits. Don't revoke a newer grant installed while it read.
       const saved = readRecord(this.deps.paths, record.name);
       if (saved?.kubeBinding === record.kubeBinding) {
+        const unreadable = result.error ?? result.retentionError;
         const entry = this.running.get(record.name);
         if (entry) {
           entry.generation += 1;
-          this.fail(entry, RESELECT);
+          this.fail(entry, unreadable ?? RESELECT);
         }
-        updateRecord(this.deps.paths, record.name, { kubeBinding: undefined });
+        // Unreadable is not a changed definition: stay closed, but compare again next refresh.
+        if (unreadable === undefined) updateRecord(this.deps.paths, record.name, { kubeBinding: undefined });
       }
     }
     return result;
@@ -145,12 +148,13 @@ export class KubeFronts {
     return ticket;
   }
 
-  retainsAccess(record: HostRecord, access: KubeAccess, definition: string): boolean {
+  /** Null means the host could not check the binding, not that it differs. */
+  retainsAccess(record: HostRecord, access: KubeAccess, definition: string): boolean | null {
     if (!record.kubeBinding || record.kubeAccess?.file !== access.file || record.kubeAccess.context !== access.context) return false;
     try {
       return record.kubeBinding === bindingKey(readToken(this.deps.paths, record.name), access, definition);
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -171,7 +175,10 @@ export class KubeFronts {
     if (explicit && (!selection.ticket || selection.ticket !== this.tickets.get(bindingKey(this.selectionKey, access, definition)))) {
       throw new Error(STALE_TICKET);
     }
-    if (saved && !this.retainsAccess(saved, access, definition)) throw new Error(RESELECT);
+    if (saved) {
+      const retained = this.retainsAccess(saved, access, definition);
+      if (!retained) throw new Error(retained === null ? CREDENTIAL_UNREADABLE : RESELECT);
+    }
     return { access, bind: (token) => bindingKey(token, access, definition) };
   }
 
@@ -264,11 +271,8 @@ export class KubeFronts {
         if (!current()) return;
         const info = hostContexts(doc).find(({ name }) => name === access.context);
         if (info && !info.unsupported) {
-          try {
-            upstream = upstreamOf(doc, access.context, undefined, (from, context) => this.credentials.source(from, context, file));
-          } catch {
-            // A static credential could not be read. Don't silently adopt a replacement later.
-          }
+          // An unreadable credential throws to fail the front without deleting its binding.
+          upstream = upstreamOf(doc, access.context, undefined, (from, context) => this.credentials.source(from, context, file));
         }
         // Check and serve the same snapshot, including the value read from any static token file.
         if (!upstream || record.kubeBinding !== bindingKey(token, access, contextDefinition(doc, access.context, upstream))) {
@@ -398,7 +402,7 @@ export class KubeContexts {
     setting: string,
     ask: readonly string[] = [],
     picker?: { fronts: KubeFronts; record: HostRecord | null; ticket?: string },
-  ): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[]; retained?: string | null }> {
+  ): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[]; retained?: string | null; retentionError?: string }> {
     const file = hostKubeconfigPath(setting);
     let doc: KubeDoc;
     try {
@@ -407,6 +411,8 @@ export class KubeContexts {
       return { file, error: error instanceof Error ? error.message : String(error), current: null, contexts: [] };
     }
     let retained: string | null = null;
+    let retentionError: string | undefined;
+    const saved = picker?.record?.kubeAccess;
     const contexts = await Promise.all(
       hostContexts(doc).map(async (context): Promise<KubeContextView> => {
         const asked = ask.includes(context.name);
@@ -416,6 +422,7 @@ export class KubeContexts {
         try {
           upstream = upstreamOf(doc, context.name, undefined, (from, name) => this.credentials.source(from, name, file));
         } catch (error) {
+          if (saved?.file === file && saved.context === context.name) retentionError = CREDENTIAL_UNREADABLE;
           return picker
             ? { ...view, unsupported: "its credential could not be read on this host" }
             : { ...view, adminError: error instanceof Error ? error.message : String(error) };
@@ -424,7 +431,8 @@ export class KubeContexts {
           const access = { context: context.name, file };
           const definition = contextDefinition(doc, context.name, upstream);
           const keep = picker.record !== null && picker.fronts.retainsAccess(picker.record, access, definition);
-          if (keep) retained = context.name;
+          if (keep === null) retentionError = CREDENTIAL_UNREADABLE;
+          else if (keep) retained = context.name;
           view.ticket = picker.fronts.selectionTicket(access, definition);
           // Do not sign in to a definition the operator hasn't selected, even when the alias matches.
           if (picker.ticket ? picker.ticket !== view.ticket : !keep) return view;
@@ -432,7 +440,7 @@ export class KubeContexts {
         return asked ? { ...view, ...(await this.adminOf(upstream, file)) } : view;
       }),
     );
-    return { file, error: null, current: doc["current-context"] || null, contexts, ...(picker ? { retained } : {}) };
+    return { file, error: null, current: doc["current-context"] || null, contexts, ...(picker ? { retained, retentionError } : {}) };
   }
 
   private async adminOf(upstream: Upstream, file: string): Promise<{ admin: boolean | null; adminError: string | null }> {
