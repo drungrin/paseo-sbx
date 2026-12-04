@@ -11,38 +11,41 @@ import { MCP_NAME_PATTERN } from "./mcp";
 export const NETWORK_RULE = /^[^\s,-][^\s,]*$/;
 
 /**
- * Per-repository settings kept from the old model, keyed by its repository key: Kubernetes
- * contexts, until sandbox hosts get them in their own change.
+ * A repository's own Kubernetes choices for its sandbox hosts, over the global ones (`kubernetes`);
+ * each unset field follows them.
  */
-const repoConfigSchema = z.object({
-  /** Kubernetes contexts for this repo's sandboxes, over the global `kube`; unset follows it. */
-  kube: z.boolean().optional(),
-  /** Host contexts this repo's sandboxes get (true) or skip (false), over `kubeContexts`. */
-  kubeContexts: z.record(z.string(), z.boolean()).optional(),
-  /** The namespace a context defaults to in this repo's sandboxes, over the host kubeconfig's. */
-  kubeNamespaces: z.record(z.string(), z.string()).optional(),
-  /** The context this repo's sandboxes use by default; unset uses the host's current one. */
-  kubeCurrent: z.string().optional(),
+export const repoKubernetesSchema = z.object({
+  /** Kubernetes for this repository's sandbox hosts; unset follows `kubernetes.enabled`. */
+  enabled: z.boolean().optional(),
+  /** Host contexts its sandboxes get (true) or skip (false), over `kubernetes.contexts`. */
+  contexts: z.record(z.string(), z.boolean()).optional(),
+  /** The namespace a context defaults to in its sandboxes, over the host kubeconfig's. */
+  namespaces: z.record(z.string(), z.string()).optional(),
+  /** The context its sandboxes use by default; unset uses the host's current one. */
+  current: z.string().optional(),
   /** No default context: kubectl without --context fails instead of reaching a host cluster. */
-  kubeNoDefault: z.boolean().optional(),
+  noDefault: z.boolean().optional(),
 });
-export type RepoConfig = z.infer<typeof repoConfigSchema>;
+export type RepoKubernetes = z.infer<typeof repoKubernetesSchema>;
 
-/** The keys of a repository's settings that are kept. */
-export const REPO_KEYS = Object.keys(repoConfigSchema.shape) as (keyof RepoConfig)[];
-
-export const sandboxSettingsSchema = z.object({
+export const kubernetesSettingsSchema = z.object({
   /**
-   * Contexts from this host's kubeconfig in sandboxes, with their credentials. Off by default:
-   * the credentials enter the VM, unlike sbx's secrets. A repo's own `kube` wins. Kept for sandbox
-   * hosts' own change; nothing reads it now.
+   * Contexts of this host's kubeconfig in new sandbox hosts, through a front on this host's
+   * loopback: the credentials stay here. Off by default. A repository's own choice wins.
    */
-  kube: z.boolean().default(false),
+  enabled: z.boolean().default(false),
   /** The kubeconfig the contexts come from; empty uses the daemon's `KUBECONFIG`, else `~/.kube/config`. */
   kubeconfig: z.string().default(""),
   /** Host contexts every repository's sandboxes get, unless the repository turns them off. */
-  kubeContexts: z.array(z.string()).default([]),
-  repos: z.record(z.string(), repoConfigSchema).default({}),
+  contexts: z.array(z.string()).default([]),
+});
+export type KubernetesSettings = z.infer<typeof kubernetesSettingsSchema>;
+
+export const sandboxSettingsSchema = z.object({
+  /** Kubernetes in sandbox hosts (`server/hosts/kubernetes.ts`). */
+  kubernetes: kubernetesSettingsSchema.default({ enabled: false, kubeconfig: "", contexts: [] }),
+  /** Each repository's own Kubernetes choices, keyed like `hostNetwork`. */
+  hostKubernetes: z.record(z.string(), repoKubernetesSchema).default({}),
   /**
    * Sandbox hosts: minutes a VM keeps running once its B has no agent left (archived agents do not
    * count); then it stops and Start brings it back. 0 keeps it running.
@@ -74,9 +77,10 @@ export type SandboxSettings = z.infer<typeof sandboxSettingsSchema>;
 /**
  * Version 4 drops the old model's settings; version 5 keys `hostNetwork` and `hostMcp` by
  * repository instead of by path; version 6 turns the additional CLIs into the agents a new host
- * gets (`server/settings-migration.ts`).
+ * gets; version 7 moves the kept Kubernetes settings into `kubernetes` and `hostKubernetes`
+ * (`server/settings-migration.ts`).
  */
-export const SETTINGS_VERSION = 6;
+export const SETTINGS_VERSION = 7;
 
 /** Shared by both runtimes. The server registers it with its migration (`server/settings-migration.ts`). */
 export const sandboxSettings = defineSettings({

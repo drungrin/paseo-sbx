@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
+import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 
@@ -48,8 +49,8 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 
 /**
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
- * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, and the gateway URL and placeholder. Nothing
- * from this daemon's environment.
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the gateway URL and
+ * placeholder, and, with Kubernetes, the kubeconfigs. Nothing from this daemon's environment.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const env: string[] = [];
@@ -57,6 +58,8 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
   const script = [
     `export PATH="${paseoRuntime}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
+    // The VM's own kubeconfig first: what the VM writes goes there, and its current context wins.
+    ...(record.kube ? [`export KUBECONFIG="${GUEST_OWN_KUBECONFIG}:${GUEST_KUBECONFIG}"`] : []),
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",
@@ -125,6 +128,8 @@ export class HostDaemons {
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
     /** No B is launched while this is false: its VM would run on an instance not yet secured. */
     private readonly canLaunch: () => boolean = () => true,
+    /** Runs while B is wanted: started with it, stopped with it (the Kubernetes front, `KubeFronts`). */
+    private readonly companion: { start(record: HostRecord): void; stop(name: string): void } | null = null,
   ) {}
 
   start(record: HostRecord): void {
@@ -132,6 +137,7 @@ export class HostDaemons {
       this.log(`${record.name}: B not started: the sandbox instance is not secured yet`);
       return;
     }
+    this.companion?.start(record);
     const current = this.wanted.get(record.name);
     if (current?.child) return;
     const entry = current ?? { record, child: null, failures: 0, timer: null };
@@ -150,6 +156,7 @@ export class HostDaemons {
   }
 
   stop(name: string): void {
+    this.companion?.stop(name);
     const entry = this.wanted.get(name);
     if (!entry) return;
     this.wanted.delete(name);

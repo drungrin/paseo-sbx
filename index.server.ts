@@ -9,6 +9,8 @@ import { instanceReady, instanceSecured } from "./server/hosts/instance";
 import { changedKeys } from "./server/hosts/network";
 import { reconcileMcp } from "./server/hosts/mcp";
 import { HostObserver } from "./server/hosts/observer";
+import { KubeFronts } from "./server/hosts/kubernetes";
+import { kubernetesChoice } from "./shared/kubernetes";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
@@ -37,13 +39,19 @@ export default function contribute(server: PluginServerContext) {
 
   // Sandbox hosts: each VM runs its own Paseo daemon, registered here as a connected host.
   const hosts = hostPaths();
+  const run = sbxRunner(hosts);
+  const kubeChoice = async (repository: string) => kubernetesChoice(await readSettings(), repository);
+  // Each host's Kubernetes front runs while its B does.
+  const fronts = new KubeFronts({ paths: hosts, run, readGateway: () => readGateway(), kubeChoice });
   const hostDeps: HostDeps = {
     paths: hosts,
-    run: sbxRunner(hosts),
+    run,
     // Every launch of B goes through the instance check, whoever asks for it.
-    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime, undefined, instanceSecured),
+    daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime, undefined, instanceSecured, fronts),
     paseoInstall: () => findPaseoInstall(),
     readGateway: () => readGateway(),
+    kubeChoice,
+    fronts,
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
     networkRules: async (repository) => (await readSettings()).hostNetwork[repository] ?? [],
@@ -86,20 +94,31 @@ export default function contribute(server: PluginServerContext) {
     mcpLoading = mcpLoading.then(() => reconcileMcp(hostDeps, (repository) => next[repository] ?? [], changed));
   }
 
+  // Changed Kubernetes settings reach the running fronts (and their VMs' kubeconfigs) at once.
+  let kubernetes: string | null = null;
+  function applyKubernetes(values: SandboxSettings) {
+    const next = JSON.stringify([values.kubernetes, values.hostKubernetes]);
+    if (kubernetes !== null && kubernetes !== next) fronts.refreshAll();
+    kubernetes = next;
+  }
+
   void settings.read().then((state) => {
     if (state.status !== "ready") return;
     if (hostNetwork === null) applyHostNetwork(state.values.hostNetwork);
     if (hostMcp === null) applyHostMcp(state.values.hostMcp);
+    if (kubernetes === null) applyKubernetes(state.values);
   });
   const unsubscribe = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     applyHostNetwork(state.values.hostNetwork);
     applyHostMcp(state.values.hostMcp);
+    applyKubernetes(state.values);
   });
   return () => {
     unsubscribe();
     cancelDockerSignIn(false);
     hostObserver.stop();
     hostDeps.daemons.stopAll();
+    fronts.stopAll();
   };
 }
