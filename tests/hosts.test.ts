@@ -33,6 +33,8 @@ import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } f
 import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
+import { bindingsFile } from "../server/hosts/bindings";
+import { catalogAgent, WORKLOAD } from "../shared/catalog";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
 
 let root: string;
@@ -76,6 +78,9 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     branch: "main",
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
     port: 40123,
+    workload: null,
+    mix: [],
+    agents: [],
     registrationId: null,
     serverId: null,
     gatewayPlaceholder: null,
@@ -1121,13 +1126,17 @@ describe("B", () => {
 
   it("starts B's home from scratch with its config on stdin", async () => {
     let seen: { args: string[]; input?: string } | null = null;
-    await prepareGuest(async (args, options) => {
-      seen = { args, input: options?.input };
-      return ok();
-    }, "s");
+    await prepareGuest(
+      async (args, options) => {
+        seen = { args, input: options?.input };
+        return ok();
+      },
+      "s",
+      { codex: { enabled: true }, claude: { enabled: false } },
+    );
     expect(seen!.args.slice(0, 3)).toEqual(["exec", "-i", "s"]);
     expect(seen!.args.at(-1)).toContain('rm -rf "$HOME/.paseo"');
-    expect(JSON.parse(seen!.input!)).toEqual(GUEST_CONFIG);
+    expect(JSON.parse(seen!.input!)).toEqual({ ...GUEST_CONFIG, agents: { providers: { codex: { enabled: true }, claude: { enabled: false } } } });
     expect(GUEST_CONFIG.pluginsEnabled).toBe(false);
   });
 
@@ -1294,6 +1303,10 @@ describe("provisioning", () => {
   let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
   let createHangs: boolean;
+  /** What `env` prints in the VM: how sbx gave each credential at create. */
+  let credentialEnv: string;
+  /** B's config, as the last `prepareGuest` wrote it. */
+  let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
 
@@ -1308,8 +1321,13 @@ describe("provisioning", () => {
     inspectMounts = [];
     rmResult = ok();
     createHangs = false;
+    // sbx 0.54 sets each declared credential's mode, `none` without one.
+    credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
+    guestConfig = null;
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
+      if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
+      if (args[0] === "exec" && args[1] === "-i") guestConfig = JSON.parse(options!.input!);
       if (args[0] === "create" && createHangs) {
         // Like a real sbx create: it ends only when the signal kills it.
         return new Promise((resolve) =>
@@ -1389,7 +1407,10 @@ describe("provisioning", () => {
     expect(create).toEqual(
       expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
     );
-    expect(create.slice(-3)).toEqual(["claude", join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
+    expect(create.slice(-3)).toEqual([WORKLOAD.ref, join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
+    // Claude when no agent was chosen, with the gateway as its credential: no Anthropic binding.
+    expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref]);
+    expect(existsSync(bindingsFile(paths))).toBe(false);
     expect(calls.flat()).not.toContain("sk-real");
     expect(hostsApi.added).toEqual([
       {
@@ -1407,12 +1428,101 @@ describe("provisioning", () => {
       gatewayPlaceholder: "sbx-cs-PH1",
       workspaceId: "ws_1",
       step: null,
+      workload: WORKLOAD.ref,
+      mix: [{ id: "claude", ref: catalogAgent("claude")!.ref, version: catalogAgent("claude")!.version }],
+      agents: [{ id: "claude", enabled: true, reason: null }],
     });
     expect(hostsApi.workspaceCreates).toEqual([
       { source: { kind: "directory", path: join(paths.stagingDir, name, "app") }, title: "app/main" },
     ]);
     expect(readRecord(paths, name)?.state).toBe("active");
     expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  describe("agents", () => {
+    const codex = () => catalogAgent("codex")!;
+    const kits = () => {
+      const create = calls.find((args) => args[0] === "create")!;
+      return create.filter((_, index) => create[index - 1] === "--kit");
+    };
+    const bindings = () => JSON.parse(readFileSync(bindingsFile(paths), "utf8"));
+
+    beforeEach(() => {
+      inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    });
+
+    it("gives a Codex-only host no gateway, binds the OpenAI key, and leaves Codex off without one", async () => {
+      const created = await createHost(deps, hostsApi, { source: repo, agents: ["codex"] });
+      expect(kits()).toEqual([codex().ref]);
+      // No gateway secret, rule or environment: the host has no Claude.
+      expect(calls.some((args) => args[0] === "secret")).toBe(false);
+      expect(calls.some((args) => args[0] === "policy" && args[1] === "allow")).toBe(false);
+      expect(created.record).toMatchObject({ gatewayPlaceholder: null, gatewayBaseUrl: null, gatewayRule: null });
+      expect(bindings()).toEqual({ bindings: { openai: { apiKey: { domains: ["api.openai.com", "openai.com"] } } } });
+      expect(created.record.agents).toEqual([{ id: "codex", enabled: false, reason: "no OpenAI API key when it was created" }]);
+      expect(guestConfig?.agents?.providers).toMatchObject({ codex: { enabled: false }, claude: { enabled: false }, copilot: { enabled: false } });
+    });
+
+    it("stores the sandbox's secrets before its VM, and turns on an agent sbx gave its credential to", async () => {
+      credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_ANTHROPIC_MODE=none\n";
+      const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets: [{ service: "openai", value: "sk-test-1" }] });
+      const name = nameOf();
+      const stored = calls.findIndex((args) => args.join(" ") === `secret set --sandbox ${name} -f openai`);
+      expect(stored).toBeGreaterThan(-1);
+      expect(stored).toBeLessThan(calls.findIndex((args) => args[0] === "create"));
+      expect(calls.flat()).not.toContain("sk-test-1");
+      expect(kits()).toEqual([catalogAgent("claude")!.ref, codex().ref]);
+      // Claude has the gateway: only OpenAI is bound.
+      expect(Object.keys(bindings().bindings)).toEqual(["openai"]);
+      expect(created.record.agents).toEqual([
+        { id: "claude", enabled: true, reason: null },
+        { id: "codex", enabled: true, reason: null },
+      ]);
+      expect(guestConfig?.agents?.providers).toMatchObject({ claude: { enabled: true }, codex: { enabled: true }, opencode: { enabled: false } });
+    });
+
+    it("binds the Anthropic key for Claude without a gateway, and keeps Claude off without one", async () => {
+      deps.readGateway = () => null;
+      const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude"] });
+      expect(bindings().bindings).toEqual({ anthropic: { apiKey: { domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] } } });
+      expect(created.record.gatewayPlaceholder).toBeNull();
+      expect(created.record.agents).toEqual([{ id: "claude", enabled: false, reason: "no Anthropic API key when it was created" }]);
+    });
+
+    it("refuses no agent, an unknown one, and a secret none of its agents uses, before creating anything", async () => {
+      await expect(createHost(deps, hostsApi, { source: repo, agents: [] })).rejects.toThrow(/at least one agent/);
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["muse"] })).rejects.toThrow(/not an agent/);
+      // With the gateway, Claude takes no Anthropic key.
+      await expect(
+        createHost(deps, hostsApi, { source: repo, agents: ["claude"], secrets: [{ service: "anthropic", value: "k" }] }),
+      ).rejects.toThrow(/No agent of this sandbox uses a anthropic secret/);
+      await expect(
+        createHost(deps, hostsApi, { source: repo, agents: ["codex"], secrets: [{ service: "openai", value: "a\nb" }] }),
+      ).rejects.toThrow(/one line/);
+      expect(calls).toEqual([]);
+      expect(listRecords(paths)).toEqual([]);
+    });
+
+    it("creates a host without Claude when the Claude settings cannot be read, and refuses one with Claude", async () => {
+      deps.readGateway = () => {
+        throw new Error("settings.json is not valid JSON");
+      };
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"] })).rejects.toThrow(/not valid JSON/);
+      expect(calls).toEqual([]);
+      const created = await createHost(deps, hostsApi, { source: repo, agents: ["codex"] });
+      expect(created.record.state).toBe("active");
+    });
+
+    it("removes the sandbox's secrets when its creation fails", async () => {
+      inspectMounts = [];
+      await expect(
+        createHost(deps, hostsApi, { source: repo, agents: ["codex"], secrets: [{ service: "openai", value: "sk-test-2" }] }),
+      ).rejects.toThrow(/differently than asked/);
+      const name = nameOf();
+      const removed = calls.findIndex((args) => args.join(" ") === `secret rm openai --sandbox ${name} -f`);
+      expect(removed).toBeGreaterThan(calls.findIndex((args) => args[0] === "rm"));
+      expect(listRecords(paths)).toEqual([]);
+    });
   });
 
   it("undoes everything when sbx mounts differently than asked", async () => {
@@ -1470,6 +1580,16 @@ describe("provisioning", () => {
     hostsApi.registered = false;
     await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
     expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("removes the keys stored for a host whose VM never came to exist", async () => {
+    // Left provisioning by a plugin that stopped between storing its key and creating its VM.
+    const codex = catalogAgent("codex")!;
+    writeRecord(paths, record({ state: "failed", mix: [{ id: "codex", ref: codex.ref, version: codex.version }] }));
+    rmResult = { code: 1, stdout: "", stderr: "sandbox 'paseo-host-app-0123abcd' not found" };
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["secret", "rm", "openai", "--sandbox", "paseo-host-app-0123abcd", "-f"]);
     expect(listRecords(paths)).toEqual([]);
   });
 
@@ -1755,7 +1875,7 @@ exec "${realGit}" "$@"
       return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
     };
     const key = repoKey();
-    expect((await prepareHost({ source: worktree })).repository).toBe(key);
+    expect((await prepareHost({ source: worktree }, deps.readGateway)).repository).toBe(key);
     await reconcileNetwork(deps, (repository) => (repository === key ? ["shared.example"] : ["other.example"]), new Set([key]));
     const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
     expect(allows).toEqual([
@@ -2060,7 +2180,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
     let started = false;
     const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
-    const prepared = await prepareHost({ source: repo });
+    const prepared = await prepareHost({ source: repo }, deps.readGateway);
     const creation = createHost(deps, hostsApi, { source: repo }, prepared);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(started).toBe(false);
@@ -2325,6 +2445,38 @@ exec "${realGit}" "$@"
     expect(daemons.start).not.toHaveBeenCalled();
   });
 
+  it("keeps the gateway in the agents' credentials when the global secrets cannot be listed", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 1, stdout: "", stderr: "sandboxd is not running" } : base(args, options));
+    deps.readGateway = () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" });
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("not in this test");
+      },
+      async () => ({}),
+    );
+    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+      gateway: true,
+      gatewayError: null,
+      global: null,
+      globalError: expect.stringMatching(/sandboxd is not running/),
+    });
+    deps.readGateway = () => {
+      throw new Error("settings.json is not valid JSON");
+    };
+    deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 0, stdout: '{"secrets":[{"type":"service","name":"openai"}]}', stderr: "" } : base(args, options));
+    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+      gateway: false,
+      gatewayError: "settings.json is not valid JSON",
+      global: ["openai"],
+      globalError: null,
+    });
+  });
+
   it("refuses to publish on another host's connection port, through the RPC", async () => {
     const publishes: string[][] = [];
     const base = deps.run;
@@ -2383,6 +2535,7 @@ exec "${realGit}" "$@"
       "hosts.create",
       "hosts.cancel",
       "hosts.branches",
+      "hosts.agent-credentials",
       "hosts.list",
       "hosts.reconcile",
       "hosts.start",

@@ -1,3 +1,5 @@
+import { catalogAgent } from "../shared/catalog";
+import type { HostRecord } from "../shared/hosts";
 import type { Tone } from "./kit";
 
 /** The last segment of a path. */
@@ -26,4 +28,17 @@ export function formatSize(bytes: number): string {
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** A host's agents: each with its version, on or off with why; an old host's Claude workload. */
+export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "agents">): string {
+  if (!record.workload) return "Claude (old base)";
+  return record.mix
+    .map((entry) => {
+      const name = catalogAgent(entry.id)?.displayName ?? entry.id;
+      const state = record.agents.find((agent) => agent.id === entry.id);
+      const status = !state ? "" : state.enabled ? " · on" : ` · off: ${state.reason ?? "no credential"}`;
+      return `${name} ${entry.version}${status}`;
+    })
+    .join("\n");
 }

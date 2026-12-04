@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Text } from "react-native";
+import { catalogAgent } from "../shared/catalog";
 import { SECRET_SERVICES, type HostRecord } from "../shared/hosts";
 import { baseName, errorMessage } from "./format";
 import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
@@ -7,6 +8,12 @@ import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-qu
 
 type Service = (typeof SECRET_SERVICES)[number];
 const COMMON = ["github", "openai", "anthropic"] as const;
+
+/** The services whose global key this host's agents use (`openai` for a host from before the catalog). */
+function globalServices(record: HostRecord): string[] {
+  const services = record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []);
+  return services.length > 0 ? services : ["openai"];
+}
 
 /**
  * A sandbox host's service secrets: the ones stored for it (with Remove), the global ones that apply
@@ -36,7 +43,9 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
     >
       <Note theme={theme}>
         Agents sign in through sbx's secrets: its proxy adds them to their requests, and the VM sees only a placeholder. A
-        secret works only for a service this sandbox's network rules let it reach (Anthropic's are among the kit's rules).
+        secret works only for a service this sandbox's network rules let it reach (each agent's kit brings its own). An agent
+        gets its key when the VM is created: one created without it stays off, and a key stored here later does not turn it
+        on.
       </Note>
 
       <Text style={text(theme, 13, "600")}>For this sandbox</Text>
@@ -74,11 +83,15 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
           theme={theme}
         />
       ))}
+      <Note theme={theme}>Global secrets of the sandbox hosts' sbx apply to every sandbox host.</Note>
+      {secrets.data
+        ? globalServices(record).map((service) => (
+            <Code key={service} value={`${secrets.data!.instanceEnv} sbx secret set ${service}`} theme={theme} />
+          ))
+        : null}
       <Note theme={theme}>
-        Global secrets of the sandbox hosts' sbx apply to every sandbox host. A ChatGPT sign-in for Codex can only be global in
-        sbx 0.54: run this in a terminal on this host (the variables point sbx at the sandbox hosts' instance).
+        Run it in a terminal on this host to store a global key (the variables point sbx at the sandbox hosts' instance).
       </Note>
-      {secrets.data ? <Code value={`${secrets.data.instanceEnv} sbx secret set openai --oauth`} theme={theme} /> : null}
 
       <Text style={text(theme, 13, "600")}>Store a secret for this sandbox</Text>
       <Toggle<(typeof COMMON)[number] | "other">

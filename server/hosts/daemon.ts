@@ -22,9 +22,10 @@ const PASSWORD_FILE = "$HOME/.paseo-sbx-password";
 /**
  * Starts B's home from scratch (a template may carry one, and a copied server id would clash on A)
  * and generates its password inside the VM. The host never stores it: it is read once for A's
- * registration, which keeps it in `hosts.json`.
+ * registration, which keeps it in `hosts.json`. `providers` turns B's agent providers on or off
+ * (`guestProviders`).
  */
-export async function prepareGuest(run: SbxRunner, sandbox: string): Promise<void> {
+export async function prepareGuest(run: SbxRunner, sandbox: string, providers: Record<string, { enabled: boolean }> = {}): Promise<void> {
   const script = [
     "set -e",
     "umask 077",
@@ -34,7 +35,7 @@ export async function prepareGuest(run: SbxRunner, sandbox: string): Promise<voi
     `head -c 24 /dev/urandom | base64 | tr -d '/+=' > "${PASSWORD_FILE}"`,
   ].join("; ");
   await sbxOk(run, ["exec", "-i", sandbox, "sh", "-c", script], "prepare the sandbox's Paseo", {
-    input: `${JSON.stringify(GUEST_CONFIG)}\n`,
+    input: `${JSON.stringify({ ...GUEST_CONFIG, agents: { providers } })}\n`,
     timeoutMs: 120_000,
   });
 }

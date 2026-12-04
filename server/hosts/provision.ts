@@ -2,7 +2,10 @@ import { createServer } from "node:net";
 import { rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import { CANCELLING, type HostRecord } from "../../shared/hosts";
+import { agentStates, approvalsOf, checkSecrets, credentialModes, credentialsOf, guestProviders, mixOf } from "./agents";
+import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
@@ -15,6 +18,7 @@ import type { HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { repositoryKey } from "./repository";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+import { removeHostSecret, setHostSecret } from "./secrets";
 import { checkBranchName, cloneStaging, inspectSource, startBranch, type SourceInfo } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
@@ -43,6 +47,10 @@ export interface CreateHostInput {
   newBranch?: string;
   memoryMiB?: number;
   cpus?: number;
+  /** Catalog ids of its agents; Claude when omitted. */
+  agents?: string[];
+  /** Secrets for this sandbox only, stored before its VM is created. */
+  secrets?: { service: string; value: string }[];
 }
 
 /** Creations running in this process, by sandbox name; Cancel aborts one. */
@@ -89,10 +97,21 @@ export interface PreparedHost {
   /** The settings key of the source's repository, shared by all its worktrees. */
   repository: string;
   name: string;
+  /** Its agents, from the catalog. */
+  mix: CatalogAgent[];
+  /** The Claude gateway it gets: only with Claude, read once. */
+  gateway: Gateway | null;
 }
 
-/** Reads the source and names the sandbox, so the caller knows the name before creation starts. */
-export async function prepareHost(input: CreateHostInput): Promise<PreparedHost> {
+/**
+ * Reads the source, checks the agents and secrets asked for, reads the Claude gateway for a host
+ * with Claude (its credential then; settings it cannot read stop only a host with Claude) and names
+ * the sandbox, so the caller knows the name before creation starts.
+ */
+export async function prepareHost(input: CreateHostInput, readGateway: () => Gateway | null): Promise<PreparedHost> {
+  const mix = mixOf(input.agents);
+  const gateway = mix.some((agent) => agent.provider === "claude") ? readGateway() : null;
+  checkSecrets(mix, gateway !== null, input.secrets ?? []);
   const source = await inspectSource(input.source);
   if (input.newBranch) {
     await checkBranchName(input.newBranch);
@@ -101,7 +120,7 @@ export async function prepareHost(input: CreateHostInput): Promise<PreparedHost>
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, repository: await repositoryKey(source.root), name: hostName(source.root) };
+  return { source, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -165,6 +184,18 @@ export async function removeSandbox(run: SbxRunner, name: string): Promise<void>
   }
 }
 
+/**
+ * Removes a sandbox's own secrets of these services; each is tried, and the ones that failed are
+ * reported together. `sbx rm` removes them with the VM, but not those of a VM that never existed.
+ */
+async function removeSandboxSecrets(run: SbxRunner, name: string, services: readonly string[]): Promise<void> {
+  const failed: string[] = [];
+  for (const service of new Set(services)) {
+    await removeHostSecret(run, name, service).catch((error: unknown) => failed.push(message(error)));
+  }
+  if (failed.length > 0) throw new Error(`removing its secrets: ${failed.join("; ")}`);
+}
+
 /** Removes A's registration of a sandbox host if it is still there (the user may have removed it). */
 async function removeRegistration(hosts: HostsApi, registrationId: string): Promise<void> {
   const directory = await hosts.list();
@@ -187,7 +218,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, repository, name } = prepared ?? (await prepareHost(input));
+  const { source, repository, name, mix, gateway } = prepared ?? (await prepareHost(input, deps.readGateway));
   const base = input.branch ?? source.branch;
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
@@ -227,6 +258,9 @@ export async function createHost(
       branch,
       staging,
       port,
+      workload: WORKLOAD.ref,
+      mix: mix.map((agent) => ({ id: agent.id, ref: agent.ref, version: agent.version })),
+      agents: [],
       registrationId: null,
       serverId: null,
       gatewayPlaceholder: null,
@@ -255,12 +289,24 @@ export async function createHost(
       await abortable(signal, clone);
       if (input.newBranch) await startBranch(staging, input.newBranch);
 
+      // Before the VM: the mixins' install hooks read how each credential is given once, at create.
+      const secrets = input.secrets ?? [];
+      if (secrets.length > 0) {
+        step("Storing the sandbox's secrets");
+        // sbx keeps a secret for a sandbox that does not exist yet; `sbx rm` drops it with the VM.
+        undo.push(() => removeSandboxSecrets(deps.run, name, secrets.map((secret) => secret.service)));
+        for (const { service, value } of secrets) await setHostSecret(deps.run, name, service, value);
+      }
+
       step("Creating the VM");
+      // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
+      approveApiKeys(deps.paths, approvalsOf(mix, gateway !== null));
       undo.push(() => removeSandbox(deps.run, name));
       const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(servers), "--no-progress"];
       if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
       if (input.cpus) create.push("--cpus", String(input.cpus));
-      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, "claude", staging, `${paseoRuntime}:ro`);
+      for (const agent of mix) create.push("--kit", agent.ref);
+      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, staging, `${paseoRuntime}:ro`);
       await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
 
       step("Checking the VM's mounts");
@@ -270,7 +316,6 @@ export async function createHost(
       );
       if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
-      const gateway = deps.readGateway();
       if (gateway) {
         step("Letting the VM reach the Claude gateway");
         const placeholder = await installGateway(deps.run, name, gateway);
@@ -287,7 +332,11 @@ export async function createHost(
       }
 
       step("Starting Paseo in the VM");
-      await prepareGuest(deps.run, name);
+      // An agent whose credential sbx did not give at create stays off: it would offer a sign-in in the VM.
+      const services = credentialsOf(mix, gateway !== null).map((credential) => credential.service);
+      const agents = agentStates(mix, await credentialModes(deps.run, name, services), gateway !== null);
+      record = updateRecord(deps.paths, name, { agents });
+      await prepareGuest(deps.run, name, guestProviders(mix, agents));
       undo.push(async () => deps.daemons.stop(name));
       deps.daemons.start(record);
       await abortable(signal, deps.waitHealthy(port));
@@ -399,6 +448,9 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
       updateRecord(deps.paths, name, { registrationId: null });
     }
     await removeSandbox(deps.run, name);
+    // Keys typed for it on New sandbox workspace, if its VM never came to exist.
+    const services = record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []);
+    if (!record.serverId) await removeSandboxSecrets(deps.run, name, services);
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });

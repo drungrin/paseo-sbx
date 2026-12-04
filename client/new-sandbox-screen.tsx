@@ -1,13 +1,16 @@
-import { useProject, useProjects, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
+import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
+import { DEFAULT_MIX, knownMix } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
+import { sandboxSettings } from "../shared/settings";
+import { AgentPicker, claudeBlocked, keyServices } from "./agent-picker";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
 import { DockerSignInSection } from "./docker-signin";
 import { InProgressSection } from "./hosts-screen";
-import { useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
+import { saveSettings, useAgentCredentials, useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
 
 /** A whole number of at least `min`, or null for an empty field (sbx's default). */
 function parseCount(value: string, min: number): number | null | "invalid" {
@@ -47,6 +50,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [newBranch, setNewBranch] = useState("");
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
+  /** The agents chosen; null until the repository's last choice is known. */
+  const [mix, setMix] = useState<string[] | null>(null);
+  /** Keys typed for this sandbox only, by service; cleared once the creation succeeds. */
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [remembered, setRemembered] = useState<string | null>(null);
+  const settings = useSettings(sandboxSettings);
+  const credentials = useAgentCredentials();
+  const known = credentials.isError ? "failed" : credentials.data;
   const create = useCreateHost();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
@@ -55,6 +66,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   // A newly chosen repository starts from its current branch; a refetch never undoes the user's pick.
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
+  // ... and from the agents last chosen for it (else for any repository); a settings change never
+  // undoes the user's pick either.
+  const repository = branches.data?.repository ?? null;
+  const settingsReady = settings.status === "ready";
+  useEffect(() => {
+    if (!repository || settings.status !== "ready") return;
+    const own = knownMix(settings.values.hostAgents[repository] ?? []);
+    const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
+    setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
+  }, [repository, settingsReady]);
 
   const memoryGiB = parseCount(memory, 1);
   const cpuCount = parseCount(cpus, 1);
@@ -68,6 +89,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     branches.data &&
     base !== null &&
     !sameAsBase &&
+    mix !== null &&
+    mix.length > 0 &&
+    !claudeBlocked(mix, known) &&
+    !keyServices(mix, known).some((service) => /[\r\n]/.test((keys[service] ?? "").trim())) &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
 
@@ -77,18 +102,42 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     }
   }
 
+  /** The agents chosen become the repository's (and any new repository's) starting choice. */
+  async function remember(agents: string[]) {
+    if (!repository || settings.status !== "ready") return;
+    const values = settings.values;
+    if (values.hostAgents[repository]?.join() === agents.join() && values.hostAgentsDefault.join() === agents.join()) return;
+    try {
+      await saveSettings(settings, { ...values, hostAgents: { ...values.hostAgents, [repository]: agents }, hostAgentsDefault: agents });
+      setRemembered(null);
+    } catch (error) {
+      setRemembered(`The agents were not kept as this repository's choice: ${errorMessage(error)}`);
+    }
+  }
+
   function submit() {
-    if (!ready || source === null || base === null) return;
+    if (!ready || source === null || base === null || mix === null) return;
+    const services = keyServices(mix, known);
+    const secrets = services.flatMap((service) => (keys[service]?.trim() ? [{ service, value: keys[service].trim() }] : []));
     create.mutate(
       {
         source,
         branch: base,
+        agents: mix,
+        ...(secrets.length > 0 ? { secrets } : {}),
         ...(newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
         ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
         ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
       },
-      { onSuccess: (created) => open(created) },
+      {
+        // Kept on a failure, so they need not be typed again.
+        onSuccess: (created) => {
+          setKeys({});
+          open(created);
+        },
+      },
     );
+    void remember(mix);
   }
 
   const hosts = records.data?.hosts ?? [];
@@ -100,7 +149,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       notes={[
         "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
         "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone (shown in the host's Details on the Sandbox hosts screen), then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
-        "Network is closed except for the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
+        "Network is closed except for the hosts each chosen agent's kit reaches (Reaches, on its card) and, with Claude, the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
+        "An agent's credential is decided when the VM is created: one without a key then stays off in that sandbox. Agent logos are their owners' trademarks.",
       ]}
       compact={layout.compact}
       theme={theme}
@@ -173,6 +223,32 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         </Section>
       ) : null}
 
+      {branches.data ? (
+        <Section title="Agents" overline={baseName(branches.data.root)} theme={theme}>
+          {mix === null ? (
+            settings.status === "loading" || settings.status === "ready" ? null : (
+              <Note tone="danger" theme={theme}>{`The plugin settings cannot be read: ${settings.error}`}</Note>
+            )
+          ) : (
+            <AgentPicker
+              mix={mix}
+              onMix={setMix}
+              keys={keys}
+              onKeys={setKeys}
+              credentials={known}
+              theme={theme}
+            />
+          )}
+          {mix !== null && mix.length === 0 ? <Note tone="warning" theme={theme}>Choose at least one agent.</Note> : null}
+          {credentials.error || credentials.data?.globalError ? (
+            <Note tone="warning" theme={theme}>
+              {`Stored secrets could not be listed: ${credentials.error ? errorMessage(credentials.error) : credentials.data?.globalError}`}
+            </Note>
+          ) : null}
+          <Note theme={theme}>Each sandbox host keeps the agents it was created with; this choice is kept for this repository's next one.</Note>
+        </Section>
+      ) : null}
+
       <Section title="Resources" theme={theme}>
         <Field
           label="Memory (GiB)"
@@ -210,6 +286,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           {errorMessage(create.error)}
         </Note>
       ) : null}
+      {remembered ? <Note tone="warning" theme={theme}>{remembered}</Note> : null}
       {create.data && create.data.uncommitted > 0 ? (
         <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
       ) : null}

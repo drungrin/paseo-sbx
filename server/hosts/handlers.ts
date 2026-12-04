@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   addHostMcpRpc,
+  agentCredentialsRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   hostNetworkRpc,
@@ -38,7 +39,7 @@ import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
-import { repositoryOf } from "./repository";
+import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
 
 function checkedName(name: string): string {
@@ -84,7 +85,7 @@ export function registerHostHandlers(
   server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
-    const prepared = await prepareHost(input);
+    const prepared = await prepareHost(input, deps.readGateway);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
       return {
@@ -100,7 +101,25 @@ export function registerHostHandlers(
     const info = await inspectSource(source);
     const branches = await listBranches(info.root);
     if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
-    return { root: info.root, current: info.branch, branches, uncommitted: info.uncommitted };
+    return { root: info.root, repository: await repositoryKey(info.root), current: info.branch, branches, uncommitted: info.uncommitted };
+  });
+  server.handle(agentCredentialsRpc, async () => {
+    let gateway = false;
+    let gatewayError: string | null = null;
+    try {
+      gateway = deps.readGateway() !== null;
+    } catch (error) {
+      gatewayError = error instanceof Error ? error.message : String(error);
+    }
+    // Apart: a failed list must not hide the gateway, or Claude's card would ask for a key the creation refuses.
+    let global: string[] | null = null;
+    let globalError: string | null = null;
+    try {
+      global = (await listHostSecrets(deps.run, "")).global;
+    } catch (error) {
+      globalError = error instanceof Error ? error.message : String(error);
+    }
+    return { gateway, gatewayError, global, globalError };
   });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
