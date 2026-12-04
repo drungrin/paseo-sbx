@@ -47,10 +47,12 @@ function tokenFile(paths: HostPaths, name: string): string {
 
 function readToken(paths: HostPaths, name: string): string {
   try {
-    return readFileSync(tokenFile(paths, name), "utf8").trim();
+    const token = readFileSync(tokenFile(paths, name), "utf8").trim();
+    if (token) return token;
   } catch {
-    throw new Error("the front's token is missing on this host: Recreate the host to make a new one");
+    // The same recovery applies when the file cannot be read or contains no token.
   }
+  throw new Error("the front's token is missing on this host: Recreate the host to make a new one");
 }
 
 export function removeKubeToken(paths: HostPaths, name: string): void {
@@ -117,11 +119,11 @@ export class KubeFronts {
 
   async listContexts(setting: string, ask: readonly string[], record?: HostRecord | null, ticket?: string) {
     const result = await this.contexts.list(setting, ask, record === undefined ? undefined : { fronts: this, record, ticket });
-    if (record?.kubeBinding && record.kubeAccess?.file === result.file && !result.retained) {
-      // Recreate's picker also sees edits. Don't revoke a newer grant installed while it read.
+    if (result.error === null && record?.kubeBinding && record.kubeAccess?.file === result.file && !result.retained) {
+      // A failed kubeconfig listing compared nothing. For a successful listing, handle only the grant it read.
       const saved = readRecord(this.deps.paths, record.name);
       if (saved?.kubeBinding === record.kubeBinding) {
-        const unreadable = result.error ?? result.retentionError;
+        const unreadable = result.retentionError;
         const entry = this.running.get(record.name);
         if (entry) {
           entry.generation += 1;

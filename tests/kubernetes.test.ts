@@ -910,6 +910,7 @@ describe("a host's front", () => {
   let gatewayBase: string;
   let logged: string[];
   let frontDoc: KubeDoc;
+  let readFailure: Error | null;
   const closing: Array<() => void> = [];
 
   const run: SbxRunner = async (args: string[], options?: RunOptions): Promise<SbxResult> => {
@@ -932,13 +933,17 @@ describe("a host's front", () => {
     logged = [];
     frontDoc = structuredClone(doc);
     frontDoc.contexts = frontDoc.contexts!.filter(({ name }) => name === "dev" || name === "prod");
+    readFailure = null;
     fronts = new KubeFronts(
       {
         paths,
         run,
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
         kubeSettings: async () => choice,
-        readKubeconfig: async () => frontDoc,
+        readKubeconfig: async () => {
+          if (readFailure) throw readFailure;
+          return frontDoc;
+        },
       },
       (message) => logged.push(message),
     );
@@ -1153,7 +1158,27 @@ describe("a host's front", () => {
     expect(fronts.view(saved.name)?.contexts).toEqual([]); // A detected change needs an explicit choice even if reverted.
   });
 
-  it.each(["cluster token", "front token"])("suspends access without forgetting the grant when the %s is unreadable", async (unreadable) => {
+  it("does not disturb a live grant if opening Recreate cannot read the kubeconfig", async () => {
+    const cluster = http.createServer((_req, res) => res.end("{}"));
+    const port = await listen(cluster);
+    closing.push(() => { cluster.closeAllConnections(); cluster.close(); });
+    frontDoc.clusters![0].cluster = { server: `http://127.0.0.1:${port}` };
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+
+    readFailure = new Error("fixture kubeconfig read timed out");
+    expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({ error: "fixture kubeconfig read timed out" });
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+    const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
+    const response = await ask(record.kube!.port, `/c/${routeId(token, "dev")}/version`, { "impersonate-user": token });
+    expect(response.status).toBe(200);
+  });
+
+  it.each([
+    ["cluster", "missing"], ["cluster", "empty"], ["front", "missing"], ["front", "empty"],
+  ])("suspends access without forgetting the grant when the %s token is %s", async (which, problem) => {
     const tokenFile = join(root, "fixture-token");
     writeFileSync(tokenFile, "original-fixture");
     frontDoc.users![0].user = { tokenFile };
@@ -1162,13 +1187,14 @@ describe("a host's front", () => {
     await fronts.settled(record.name);
     expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
 
-    const file = unreadable === "cluster token" ? tokenFile : join(paths.root, "kube", `${record.name}.token`);
+    const file = which === "cluster" ? tokenFile : join(paths.root, "kube", `${record.name}.token`);
     const before = readFileSync(file);
-    rmSync(file);
-    if (unreadable === "cluster token") {
+    if (problem === "empty") writeFileSync(file, "");
+    else rmSync(file);
+    if (which === "cluster") {
       fronts.refreshAll();
       await fronts.settled(record.name);
-      expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/ENOENT/) });
+      expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(problem === "empty" ? /token file is empty/ : /ENOENT/) });
       expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
     }
     const picker = await fronts.listContexts("/fixture", [], record);

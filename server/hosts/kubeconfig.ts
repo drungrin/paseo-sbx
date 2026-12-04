@@ -141,7 +141,9 @@ export function upstreamOf(
   if (!credential && user.exec) throw new Error("it signs in with a command, which needs the front's credentials");
   let authorization: string | null = null;
   if (!credential) {
-    const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
+    const tokenFile = string(user.tokenFile);
+    const token = string(user.token) ?? (tokenFile ? readFile(tokenFile).trim() : null);
+    if (token === "") throw new Error("its token file is empty");
     if (token) authorization = `Bearer ${token}`;
     else if (string(user.username)) authorization = `Basic ${Buffer.from(`${user.username}:${string(user.password) ?? ""}`).toString("base64")}`;
   }
