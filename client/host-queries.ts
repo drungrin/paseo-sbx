@@ -2,6 +2,7 @@ import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   addHostMcpRpc,
+  agentCredentialsRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   createHostRpc,
@@ -71,6 +72,12 @@ export function useHostBranches(source: string | null) {
     enabled: source !== null,
     retry: false,
   });
+}
+
+/** Whether Claude has the gateway, and the global secrets by service, for the agent cards of New sandbox workspace. */
+export function useAgentCredentials() {
+  const get = useRpc(agentCredentialsRpc);
+  return useQuery({ queryKey: ["agent-credentials"], queryFn: () => get({}), retry: false });
 }
 
 export interface CreatedSandboxHost {

@@ -1,6 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { CLI_IDS, CLI_SCOPES } from "./cli-tools";
+import { AGENT_ID, DEFAULT_MIX } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
 
 /**
@@ -12,7 +12,7 @@ export const NETWORK_RULE = /^[^\s,-][^\s,]*$/;
 
 /**
  * Per-repository settings kept from the old model, keyed by its repository key: Kubernetes
- * contexts and additional CLIs, until sandbox hosts get them in their own change.
+ * contexts, until sandbox hosts get them in their own change.
  */
 const repoConfigSchema = z.object({
   /** Kubernetes contexts for this repo's sandboxes, over the global `kube`; unset follows it. */
@@ -25,14 +25,10 @@ const repoConfigSchema = z.object({
   kubeCurrent: z.string().optional(),
   /** No default context: kubectl without --context fails instead of reaching a host cluster. */
   kubeNoDefault: z.boolean().optional(),
-  /** Additional CLIs this repo's sandboxes get (true) or skip (false), over `cliTools.enabled`. */
-  cliTools: z.record(z.string(), z.boolean()).optional(),
-  /** Where this repo's additional CLIs keep their credential, over `cliTools.scope`. */
-  cliScope: z.enum(CLI_SCOPES).optional(),
 });
 export type RepoConfig = z.infer<typeof repoConfigSchema>;
 
-/** The keys of a repository's settings that version 4 keeps. */
+/** The keys of a repository's settings that are kept. */
 export const REPO_KEYS = Object.keys(repoConfigSchema.shape) as (keyof RepoConfig)[];
 
 export const sandboxSettingsSchema = z.object({
@@ -46,16 +42,6 @@ export const sandboxSettingsSchema = z.object({
   kubeconfig: z.string().default(""),
   /** Host contexts every repository's sandboxes get, unless the repository turns them off. */
   kubeContexts: z.array(z.string()).default([]),
-  /**
-   * Additional CLIs (`shared/cli-tools.ts`) and where their credential lives. Kept for sandbox
-   * hosts' own change; nothing reads it now.
-   */
-  cliTools: z
-    .object({
-      enabled: z.array(z.enum(CLI_IDS)).default([]),
-      scope: z.enum(CLI_SCOPES).default("global"),
-    })
-    .default({ enabled: [], scope: "global" }),
   repos: z.record(z.string(), repoConfigSchema).default({}),
   /**
    * Sandbox hosts: minutes a VM keeps running once its B has no agent left (archived agents do not
@@ -74,14 +60,23 @@ export const sandboxSettingsSchema = z.object({
    * fixed set; a change reaches existing ones through sbx's gateway (`sbx mcp load/unload`).
    */
   hostMcp: z.record(z.string(), z.array(z.string().regex(MCP_NAME_PATTERN))).default({}),
+  /**
+   * Sandbox hosts: the agents (catalog ids, `shared/catalog.ts`) last chosen on New sandbox
+   * workspace for each repository, keyed like `hostNetwork`; they pre-select its next one. Each host
+   * keeps its own mix in its record, which this never changes.
+   */
+  hostAgents: z.record(z.string(), z.array(z.string().regex(AGENT_ID))).default({}),
+  /** The agents last chosen on New sandbox workspace for any repository: a repository without its own starts from them. */
+  hostAgentsDefault: z.array(z.string().regex(AGENT_ID)).default([...DEFAULT_MIX]),
 });
 export type SandboxSettings = z.infer<typeof sandboxSettingsSchema>;
 
 /**
  * Version 4 drops the old model's settings; version 5 keys `hostNetwork` and `hostMcp` by
- * repository instead of by path (`server/settings-migration.ts`).
+ * repository instead of by path; version 6 turns the additional CLIs into the agents a new host
+ * gets (`server/settings-migration.ts`).
  */
-export const SETTINGS_VERSION = 5;
+export const SETTINGS_VERSION = 6;
 
 /** Shared by both runtimes. The server registers it with its migration (`server/settings-migration.ts`). */
 export const sandboxSettings = defineSettings({

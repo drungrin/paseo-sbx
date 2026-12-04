@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { AGENT_ID } from "./catalog";
 
 /**
  * A sandbox host: one Docker Sandboxes microVM running its own Paseo daemon (host B), registered on
@@ -36,6 +37,18 @@ export const hostRecordSchema = z.object({
   gatewayBaseUrl: z.string().nullable(),
   /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
   gatewayRule: z.string().nullable().default(null),
+  /**
+   * The workload the VM runs (`docker.io/sbx/shell:<tag>@<digest>`). Null on hosts created before
+   * the catalog: they run sbx's `claude` workload, with Claude only ("Claude (old base)").
+   */
+  workload: z.string().nullable().default(null),
+  /** The agents' mixins it was created with, as the catalog pinned them then. Never changed in place. */
+  mix: z.array(z.object({ id: z.string(), ref: z.string(), version: z.string() })).default([]),
+  /**
+   * Which agents of its mix B offers, decided once at creation: on with a credential (or, for
+   * Claude, the gateway), else off, with why.
+   */
+  agents: z.array(z.object({ id: z.string(), enabled: z.boolean(), reason: z.string().nullable() })).default([]),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
@@ -94,8 +107,26 @@ export const createHostRpc = defineRpc({
     memoryMiB: z.number().int().min(512).optional(),
     /** 0 or omitted: sbx's default. */
     cpus: z.number().int().min(0).optional(),
+    /** Catalog ids of the agents it gets (`shared/catalog.ts`); at least one. Omitted: Claude. */
+    agents: z.array(z.string().regex(AGENT_ID)).min(1).optional(),
+    /**
+     * Secrets for this sandbox only, stored before the VM is created so its agents start with them.
+     * Only the services of its agents' credentials; the values go to sbx through stdin.
+     */
+    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
   }),
   output: operationViewSchema,
+});
+
+/**
+ * What New sandbox workspace shows about the agents' credentials: whether this host's Claude
+ * settings have a gateway (Claude's credential then), and the global secrets of the sandbox-host
+ * instance by service. Names only.
+ */
+export const agentCredentialsRpc = defineRpc({
+  name: "hosts.agent-credentials",
+  input: z.object({}),
+  output: z.object({ gateway: z.boolean(), global: z.array(z.string()) }),
 });
 
 /**
@@ -150,6 +181,8 @@ export const hostBranchesRpc = defineRpc({
   input: z.object({ source: z.string().min(1) }),
   output: z.object({
     root: z.string(),
+    /** Its settings key (`repositoryKey`): where the agents last chosen for it are kept. */
+    repository: z.string(),
     current: z.string().nullable(),
     branches: z.array(z.string()),
     /** Tracked files with uncommitted changes: they stay out of the sandbox. */

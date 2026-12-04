@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   addHostMcpRpc,
+  agentCredentialsRpc,
   cancelHostRpc,
   checkHostAccessRpc,
   hostNetworkRpc,
@@ -38,7 +39,7 @@ import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
 import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
-import { repositoryOf } from "./repository";
+import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
 
 function checkedName(name: string): string {
@@ -84,7 +85,7 @@ export function registerHostHandlers(
   server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
-    const prepared = await prepareHost(input);
+    const prepared = await prepareHost(input, deps.readGateway() !== null);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
       return {
@@ -100,8 +101,12 @@ export function registerHostHandlers(
     const info = await inspectSource(source);
     const branches = await listBranches(info.root);
     if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
-    return { root: info.root, current: info.branch, branches, uncommitted: info.uncommitted };
+    return { root: info.root, repository: await repositoryKey(info.root), current: info.branch, branches, uncommitted: info.uncommitted };
   });
+  server.handle(agentCredentialsRpc, async () => ({
+    gateway: deps.readGateway() !== null,
+    global: (await listHostSecrets(deps.run, "")).global,
+  }));
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
     const records = listRecords(deps.paths);

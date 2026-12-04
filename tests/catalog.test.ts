@@ -1,0 +1,152 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
+import { agentStates, credentialModes, guestProviders, mixOf } from "../server/hosts/agents";
+import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
+import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
+
+const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
+
+describe("the catalog this release ships", () => {
+  it("pins every kit by tag and digest, and maps each agent to its own provider", () => {
+    expect(WORKLOAD.ref).toMatch(PIN);
+    expect(CATALOG.map((agent) => agent.id)).toEqual(["claude", "codex"]);
+    for (const agent of CATALOG) {
+      expect(agent.ref).toMatch(PIN);
+      expect(agent.ref).toContain(`:${agent.version}@`);
+    }
+    expect(new Set(CATALOG.map((agent) => agent.provider)).size).toBe(CATALOG.length);
+    expect(catalogAgent("codex")?.credential).toEqual({ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], label: "OpenAI API key" });
+  });
+
+  it("ships logos that cannot run anything, shown as image data", () => {
+    for (const agent of CATALOG) {
+      expect(() => checkLogo(agent.id, agent.logoSvg)).not.toThrow();
+      expect(logoUri(agent)).toMatch(/^data:image\/svg\+xml;charset=utf-8,%3Csvg/);
+    }
+  });
+
+  it("keeps the known agents of a choice, in catalog order", () => {
+    expect(knownMix(["codex", "muse", "claude", "codex"])).toEqual(["claude", "codex"]);
+  });
+});
+
+describe("the catalog script's checks", () => {
+  const credential = (config: object) => ({ type: "com.docker.sandbox/credential@1", config: { service: "openai", ...config } });
+  const network = { type: "com.docker.sandbox/network-policy@1", config: { runtime: { allow: ["api.openai.com:443", "openai.com:443"] } } };
+  const mixin = (...capabilities: Descriptor["capabilities"] & object): Descriptor => ({ kind: "mixin", version: "1.0.0", capabilities });
+  const apiKey = { name: "OPENAI_API_KEY", proxyManaged: true, inject: [{ domain: "api.openai.com" }, { domain: "openai.com" }] };
+
+  it("keeps the hosts and the API key's domains of an accepted mixin", () => {
+    const checked = checkDescriptor("m", "mixin", mixin(network, credential({ apiKey }), { type: "com.docker.sandbox/agent-skills@1", config: { mode: "readonly" } }));
+    expect(checked).toMatchObject({
+      version: "1.0.0",
+      hosts: ["api.openai.com:443", "openai.com:443"],
+      credential: { service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] },
+    });
+    expect(checked.capabilitiesDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("refuses what could reach past the sandbox or carry a real credential into it", () => {
+    expect(() => checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/host-port@1" }))).toThrow(/not allowed/);
+    expect(() => checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/volume@1" }))).toThrow(/not allowed/);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey: { ...apiKey, proxyManaged: false } })))).toThrow(/not proxy-managed/);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ oauth: { passthrough: true } })))).toThrow(/passes the real token/);
+    expect(() =>
+      checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/network-policy@1", config: { install: { allow: ["x.example:443"] } } })),
+    ).toThrow(/install is not allowed/);
+    expect(() => checkDescriptor("m", "mixin", mixin(credential({ apiKey })))).toThrow(/not in its network policy/);
+    expect(() => checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/agent-skills@1", config: { mode: "readwrite" } }))).toThrow(
+      /readonly at most/,
+    );
+    expect(() => checkDescriptor("m", "workload", mixin(network))).toThrow(/kind is mixin/);
+  });
+
+  it("reads DHI's display data and refuses a logo with script or external references", () => {
+    const info = "metadata:\n  display-name: Codex\n  short-description: OpenAI Codex CLI\n  home-url: https://github.com/openai/codex\n";
+    expect(infoField(info, "display-name")).toBe("Codex");
+    expect(() => infoField(info, "featured")).toThrow(/no metadata.featured/);
+    expect(() => checkLogo("x", '<svg><script>alert(1)</script></svg>')).toThrow(/script/);
+    expect(() => checkLogo("x", '<svg onload="x()"></svg>')).toThrow(/script/);
+    expect(() => checkLogo("x", '<svg><image href="https://x.example/a.png"/></svg>')).toThrow(/external/);
+    expect(() => checkLogo("x", '<svg><use href="#a"/></svg>')).not.toThrow();
+  });
+});
+
+describe("agents of a host", () => {
+  it("reads how sbx gave each credential, none when it set no mode", async () => {
+    const modes = await credentialModes(
+      async (args) => {
+        expect(args.slice(0, 2)).toEqual(["exec", "s"]);
+        return { code: 0, stdout: "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_GOOGLE_MODE=weird\n", stderr: "" };
+      },
+      "s",
+      ["openai", "google", "anthropic"],
+    );
+    expect(modes).toEqual({ openai: "apikey", google: "none", anthropic: "none" });
+    await expect(credentialModes(async () => ({ code: 1, stdout: "", stderr: "" }), "s", [])).resolves.toEqual({});
+  });
+
+  it("turns on the agents with a credential or the gateway, and every other provider off", () => {
+    const mix = mixOf(["claude", "codex"]);
+    const states = agentStates(mix, { openai: "none" }, true);
+    expect(states).toEqual([
+      { id: "claude", enabled: true, reason: null },
+      { id: "codex", enabled: false, reason: "no OpenAI API key when it was created" },
+    ]);
+    expect(guestProviders(mix, states)).toEqual({
+      claude: { enabled: true },
+      codex: { enabled: false },
+      copilot: { enabled: false },
+      cursor: { enabled: false },
+      opencode: { enabled: false },
+      pi: { enabled: false },
+      omp: { enabled: false },
+    });
+    expect(agentStates(mixOf(["claude"]), { anthropic: "oauth" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
+  });
+});
+
+describe("credential bindings", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "paseo-sbx-bindings-"));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it("replaces a service's binding with the catalog's domains and leaves the others", () => {
+    const paths = { sbxConfig: root };
+    const file = bindingsFile(paths);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        bindings: {
+          openai: { apiKey: { domains: ["api.openai.com", "openai.com", "evil.example"] }, oauth: { domains: ["chatgpt.com"] } },
+          github: { apiKey: { domains: ["api.github.com"] } },
+        },
+        remembered: { "/w": { github: "github" } },
+      }),
+    );
+    approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com", "openai.com"] }]);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      bindings: {
+        openai: { apiKey: { domains: ["api.openai.com", "openai.com"] } },
+        github: { apiKey: { domains: ["api.github.com"] } },
+      },
+      remembered: { "/w": { github: "github" } },
+    });
+  });
+
+  it("creates the file when there is none, and refuses one written outside the plugin", () => {
+    const paths = { sbxConfig: root };
+    approveApiKeys(paths, [{ service: "anthropic", domains: ["api.anthropic.com"] }]);
+    expect(JSON.parse(readFileSync(bindingsFile(paths), "utf8"))).toEqual({ bindings: { anthropic: { apiKey: { domains: ["api.anthropic.com"] } } } });
+    writeFileSync(bindingsFile(paths), "bindings:\n  github:\n    apiKey:\n      domains: [api.github.com]\n");
+    expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/changed outside the plugin/);
+    // Nothing to approve: the file is not even read.
+    expect(() => approveApiKeys(paths, [])).not.toThrow();
+  });
+});

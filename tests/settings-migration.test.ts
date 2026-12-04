@@ -7,7 +7,7 @@ import { migrateSettings } from "../server/settings-migration";
 import { sandboxSettingsSchema } from "../shared/settings";
 
 describe("settings version 4", () => {
-  it("keeps the sandbox hosts' and the Kubernetes and CLI settings, and drops the old model's", async () => {
+  it("keeps the sandbox hosts' and the Kubernetes and CLI settings, and drops the old model's (then version 6 turns the CLIs into agents)", async () => {
     const migrated = await migrateSettings(
       {
         routeClaudeAgents: true,
@@ -32,24 +32,26 @@ describe("settings version 4", () => {
     expect(migrated).toEqual({
       kube: true,
       kubeContexts: ["dev"],
-      cliTools: { enabled: ["codex"], scope: "sandbox" },
+      hostAgentsDefault: ["claude", "codex"],
       hostKeepAliveMinutes: 10,
       // Version 5 then keys them by repository; a path git cannot read keeps its own key.
       hostNetwork: { "dir:/p/app": ["pypi.org"] },
       hostMcp: { "dir:/p/app": ["exa"] },
-      repos: { "git:/p/app/.git": { kube: false, cliTools: { codex: true } } },
+      repos: { "git:/p/app/.git": { kube: false } },
+      hostAgents: { "git:/p/app/.git": ["claude", "codex"] },
     });
     expect(sandboxSettingsSchema.parse(migrated).hostKeepAliveMinutes).toBe(10);
   });
 
-  it("leaves version 5 settings as they are", async () => {
+  it("leaves version 6 settings as they are", async () => {
     const values = { hostKeepAliveMinutes: 5 };
-    expect(await migrateSettings(values, 5)).toBe(values);
+    expect(await migrateSettings(values, 6)).toBe(values);
   });
 
   it("serves the earliest versions too, and skips a repository entry that is not an object", async () => {
     const migrated = await migrateSettings({ enabledAgents: ["claude"], kube: false, repos: { "git:/p/a/.git": "broken", "git:/p/b/.git": { kube: true } } }, 1);
     expect(migrated).toEqual({ kube: false, repos: { "git:/p/b/.git": { kube: true } } });
+    expect(sandboxSettingsSchema.parse(migrated).hostAgentsDefault).toEqual(["claude"]);
     expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
   });
 });
@@ -100,5 +102,45 @@ describe("settings version 5", () => {
   it("leaves a key that is already a repository's as it is", async () => {
     const migrated = await migrateSettings({ hostNetwork: { "git:/p/app/.git": ["x.example"] }, hostMcp: {} }, 4);
     expect(migrated).toEqual({ hostNetwork: { "git:/p/app/.git": ["x.example"] }, hostMcp: {} });
+  });
+});
+
+describe("settings version 6", () => {
+  it("turns the additional CLIs into the agents new hosts get, and drops the CLIs Codex is not", async () => {
+    const migrated = await migrateSettings(
+      {
+        kube: true,
+        cliTools: { enabled: ["muse", "agy"], scope: "sandbox" },
+        hostKeepAliveMinutes: 30,
+        hostNetwork: { "git:/p/a/.git": ["x.example"] },
+        hostMcp: {},
+        repos: {
+          "git:/p/a/.git": { kube: false, cliTools: { codex: true, agy: true }, cliScope: "global" },
+          "git:/p/b/.git": { cliTools: { codex: false } },
+          "git:/p/c/.git": { cliTools: { muse: true }, cliScope: "sandbox" },
+          "git:/p/d/.git": "broken",
+        },
+      },
+      5,
+    );
+    expect(migrated).toEqual({
+      kube: true,
+      hostAgentsDefault: ["claude"],
+      hostKeepAliveMinutes: 30,
+      hostNetwork: { "git:/p/a/.git": ["x.example"] },
+      hostMcp: {},
+      repos: { "git:/p/a/.git": { kube: false } },
+      // A repository that set nothing about Codex follows the default.
+      hostAgents: { "git:/p/a/.git": ["claude", "codex"], "git:/p/b/.git": ["claude"] },
+    });
+    expect(() => sandboxSettingsSchema.parse(migrated)).not.toThrow();
+  });
+
+  it("starts new hosts with Claude when there was no CLI setting", async () => {
+    const migrated = await migrateSettings({ hostKeepAliveMinutes: 30, hostNetwork: {}, hostMcp: {} }, 5);
+    expect(migrated).toEqual({ hostKeepAliveMinutes: 30, hostNetwork: {}, hostMcp: {} });
+    const parsed = sandboxSettingsSchema.parse(migrated);
+    expect(parsed.hostAgentsDefault).toEqual(["claude"]);
+    expect(parsed.hostAgents).toEqual({});
   });
 });

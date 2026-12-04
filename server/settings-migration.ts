@@ -2,8 +2,9 @@ import { isRepositoryKey } from "../shared/hosts";
 import { REPO_KEYS, sandboxSettingsSchema } from "../shared/settings";
 import { repositoryKey } from "./hosts/repository";
 
-const KEPT = new Set(Object.keys(sandboxSettingsSchema.shape));
-const REPO_KEPT = new Set<string>(REPO_KEYS);
+// What version 4 kept: today's settings, and the additional CLIs that version 6 turns into agents.
+const KEPT = new Set([...Object.keys(sandboxSettingsSchema.shape), "cliTools"]);
+const REPO_KEPT = new Set<string>([...REPO_KEYS, "cliTools", "cliScope"]);
 
 /**
  * Version 4 keeps only what sandbox hosts use, and the Kubernetes and additional-CLI settings
@@ -51,9 +52,43 @@ async function toVersion5(values: Record<string, unknown>, sorted: ReadonlySet<s
   return next;
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** The agents an old additional-CLI choice stands for: Claude, as every old sandbox had, and Codex if it was on. */
+function mixOf(codex: boolean): string[] {
+  return codex ? ["claude", "codex"] : ["claude"];
+}
+
+/**
+ * Version 6 turns the additional CLIs into the agents a new sandbox host gets: the global choice
+ * into `hostAgentsDefault`, a repository's own into `hostAgents` under its key. Of the old CLIs only
+ * Codex is in the catalog; the others, and where a CLI kept its credential (`scope`, `cliScope`),
+ * go. A repository left with nothing goes too.
+ */
+function toVersion6(values: Record<string, unknown>): Record<string, unknown> {
+  const { cliTools, ...next } = values;
+  if (isObject(cliTools) && Array.isArray(cliTools.enabled)) next.hostAgentsDefault = mixOf(cliTools.enabled.includes("codex"));
+  if (isObject(values.repos)) {
+    const agents: Record<string, unknown> = isObject(values.hostAgents) ? { ...values.hostAgents } : {};
+    const repos: Record<string, unknown> = {};
+    for (const [key, repo] of Object.entries(values.repos)) {
+      if (!isObject(repo)) continue;
+      const { cliTools: tools, cliScope: _scope, ...kept } = repo;
+      if (isObject(tools) && typeof tools.codex === "boolean" && !(key in agents)) agents[key] = mixOf(tools.codex);
+      if (Object.keys(kept).length > 0) repos[key] = kept;
+    }
+    next.repos = repos;
+    if (Object.keys(agents).length > 0) next.hostAgents = agents;
+  }
+  return next;
+}
+
 export async function migrateSettings(values: unknown, fromVersion: number): Promise<unknown> {
-  if (fromVersion >= 5 || values === null || typeof values !== "object") return values;
+  if (fromVersion >= 6 || values === null || typeof values !== "object") return values;
   const version4 = fromVersion >= 4 ? (values as Record<string, unknown>) : toVersion4(values);
   // MCP servers are kept sorted (`useRepositoryMcp`); network rules keep their order.
-  return toVersion5(version4, new Set(["hostMcp"]));
+  const version5 = fromVersion >= 5 ? version4 : await toVersion5(version4, new Set(["hostMcp"]));
+  return toVersion6(version5);
 }

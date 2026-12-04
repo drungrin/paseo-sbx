@@ -36,7 +36,9 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
     >
       <Note theme={theme}>
         Agents sign in through sbx's secrets: its proxy adds them to their requests, and the VM sees only a placeholder. A
-        secret works only for a service this sandbox's network rules let it reach (Anthropic's are among the kit's rules).
+        secret works only for a service this sandbox's network rules let it reach (each agent's kit brings its own). An agent
+        gets its key when the VM is created: one created without it stays off, and a key stored here later does not turn it
+        on.
       </Note>
 
       <Text style={text(theme, 13, "600")}>For this sandbox</Text>
@@ -74,11 +76,13 @@ export function HostSecretsSection({ record, theme, onClose }: { record: HostRec
           theme={theme}
         />
       ))}
+      <Note theme={theme}>Global secrets of the sandbox hosts' sbx apply to every sandbox host.</Note>
+      {secrets.data ? (
+        <Code value={`${secrets.data.instanceEnv} sbx secret set -g openai`} theme={theme} />
+      ) : null}
       <Note theme={theme}>
-        Global secrets of the sandbox hosts' sbx apply to every sandbox host. A ChatGPT sign-in for Codex can only be global in
-        sbx 0.54: run this in a terminal on this host (the variables point sbx at the sandbox hosts' instance).
+        Run it in a terminal on this host to store a global key (the variables point sbx at the sandbox hosts' instance).
       </Note>
-      {secrets.data ? <Code value={`${secrets.data.instanceEnv} sbx secret set openai --oauth`} theme={theme} /> : null}
 
       <Text style={text(theme, 13, "600")}>Store a secret for this sandbox</Text>
       <Toggle<(typeof COMMON)[number] | "other">

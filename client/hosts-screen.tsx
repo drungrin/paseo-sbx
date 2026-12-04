@@ -5,6 +5,7 @@ import { CANCELLING, type HostRecord, type ListedHost } from "../shared/hosts";
 import { baseName, errorMessage, formatMiB, formatSize, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
+import { hostAgentsLine } from "./agent-picker";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import { HostSecretsSection } from "./host-secrets";
@@ -259,6 +260,18 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
             size={18}
           />
         </Figures>
+        <Text style={text(theme, 12, "600", true)}>Agents</Text>
+        <Text selectable style={text(theme, 13)}>
+          {hostAgentsLine(record)}
+        </Text>
+        {!record.workload ? (
+          <Note theme={theme}>Created before the agent catalog: it runs sbx's claude workload, with Claude only.</Note>
+        ) : record.agents.some((agent) => !agent.enabled) ? (
+          <Note theme={theme}>
+            An agent is off when sbx had no key for it as the VM was created. Store the key (Secrets, or globally) and create a
+            new sandbox workspace with it.
+          </Note>
+        ) : null}
         <Text selectable style={text(theme, 12, "400", true)}>
           {`Sandbox ${record.name} · image ${data?.image ?? "—"} · Paseo on 127.0.0.1:${record.port}\nRepository ${record.source} · staging clone ${record.staging}`}
         </Text>
