@@ -1,7 +1,7 @@
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Text } from "react-native";
-import { CANCELLING, type HostRecord, type ListedHost } from "../shared/hosts";
+import { CANCELLING, CAPTURING_COMMITS, type HostRecord, type ListedHost } from "../shared/hosts";
 import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
@@ -73,7 +73,13 @@ export function InProgressSection({
                 {onDetails && record.recreating ? <Button label="Details" small onPress={() => onDetails(record.name)} theme={theme} /> : null}
                 <ConfirmButton
                   label="Remove"
-                  confirmLabel="Remove what is left"
+                  confirmLabel={
+                    !record.recreating
+                      ? "Remove what is left"
+                      : record.step === CAPTURING_COMMITS
+                        ? "Remove the VM with its commits"
+                        : "Remove, with the VM's commits"
+                  }
                   small
                   busy={busyFor(remove, record.name)}
                   onConfirm={() => remove.mutate(record.name)}

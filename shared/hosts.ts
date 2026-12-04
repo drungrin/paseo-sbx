@@ -7,10 +7,10 @@ import { AGENT_ID } from "./catalog";
  * this daemon (host A) as a connected host. Recorded on the host side only. `serverId` is the one
  * field that comes from B, which reports it: treat it as untrusted, never as an identity.
  */
-/** The step a cancelled creation shows while it undoes what it did. */
 /** Recreate's first step: until it ends, the VM, with its commits and uncommitted work, is still there. */
 export const CAPTURING_COMMITS = "Bringing in the VM's commits";
 
+/** The step a cancelled creation shows while it undoes what it did. */
 export const CANCELLING = "Cancelling: removing what was created";
 
 export const hostRecordSchema = z.object({

@@ -156,7 +156,7 @@ export function useRecreateHost() {
   return useMutation({
     mutationFn: async (input: Parameters<typeof recreate>[0]) => {
       const started = recreate(input);
-      // Its record shows the steps once the old VM goes.
+      // Its record shows the steps from the first one (bringing in the VM's commits).
       void client.invalidateQueries({ queryKey: ["hosts"] });
       return (await awaitOperation(await started)) as unknown as StartedSandboxHost;
     },
