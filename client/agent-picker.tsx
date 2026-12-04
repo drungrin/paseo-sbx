@@ -1,10 +1,11 @@
 import { Image, Platform, Pressable, Text, View } from "react-native";
-import { CATALOG, logoUri, type CatalogAgent } from "../shared/catalog";
+import { CATALOG, logoUri, serviceDomains, type CatalogAgent } from "../shared/catalog";
 import { claudeBlocked, hasGateway, type AgentCredentials } from "./agent-credentials";
 import { Disclosure, Field, surface, text, tint, toneColor, type Theme, type Tone } from "./kit";
 
+/** The domains choosing the agent approves its key for: its service's, as the plugin binds them. */
 function hostsOf(agent: CatalogAgent): string {
-  return agent.credential!.apiKeyDomains.join(" and ");
+  return serviceDomains(agent.credential!.service).join(" and ");
 }
 
 /** How an agent will get its credential, in words and a tone: what the card says under its name. */
@@ -18,12 +19,12 @@ function credentialLine(agent: CatalogAgent, credentials: AgentCredentials | und
   const approval = `Choosing it lets the sandbox use that key on ${hostsOf(agent)}.`;
   if (typed) return { text: `Uses the ${agent.credential.label} below, for this sandbox only. ${approval}`, tone: "success" };
   if (credentials === "failed" || credentials.global === null) {
-    return { text: `Stored keys could not be checked: type a ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
+    return { text: `Stored keys could not be checked: type its ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
   }
   if (credentials.global.includes(agent.credential.service)) {
     // sbx lists a secret's name, not whether it is a key or a sign-in, which leaves the agent off.
     return {
-      text: `Uses your stored ${agent.credential.service} credential (global) if it is an ${agent.credential.label}; a sign-in leaves ${agent.displayName} off for now, so type a key below to be sure. ${approval}`,
+      text: `Uses your stored ${agent.credential.service} credential (global) if it is the ${agent.credential.label}; a sign-in leaves ${agent.displayName} off for now, so type a key below to be sure. ${approval}`,
       tone: "success",
     };
   }
@@ -51,6 +52,7 @@ function AgentCard({
   credentials,
   keyValue,
   onKey,
+  sharedWith,
   theme,
 }: {
   agent: CatalogAgent;
@@ -59,6 +61,8 @@ function AgentCard({
   credentials: AgentCredentials | undefined;
   keyValue: string;
   onKey(value: string): void;
+  /** The other chosen agents whose card asks for the same key: one value serves them all. */
+  sharedWith: string[];
   theme: Theme;
 }) {
   const accent = toneColor(theme, "accent");
@@ -112,7 +116,7 @@ function AgentCard({
         // In a row: a Field grows along its parent's main axis.
         <View style={{ flexDirection: "row" }}>
           <Field
-            label={`${agent.credential!.label} for this sandbox only (optional)`}
+            label={`${agent.credential!.label} for this sandbox only${sharedWith.length > 0 ? `, shared with ${sharedWith.join(" and ")}` : ""} (optional)`}
             hint="Stored with sbx before the VM is created, removed with the sandbox; never shown again."
             secure
             value={keyValue}
@@ -153,6 +157,10 @@ export function AgentPicker({
       {CATALOG.map((agent) => {
         const selected = mix.includes(agent.id);
         const service = agent.credential?.service;
+        // Agents whose card shows the same key field (same service, chosen, no gateway in the way).
+        const sharedWith = CATALOG.filter(
+          (other) => other !== agent && service && other.credential?.service === service && mix.includes(other.id) && !hasGateway(other, credentials) && !claudeBlocked([other.id], credentials),
+        ).map((other) => other.displayName);
         return (
           <AgentCard
             key={agent.id}
@@ -162,6 +170,7 @@ export function AgentPicker({
             credentials={credentials}
             keyValue={service ? (keys[service] ?? "") : ""}
             onKey={(value) => service && onKeys({ ...keys, [service]: value })}
+            sharedWith={sharedWith}
             theme={theme}
           />
         );

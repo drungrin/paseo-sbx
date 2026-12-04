@@ -4,7 +4,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 ## How it works
 
-**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (Claude Code, Codex, or both), and memory and CPUs. It then:
+**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (any of Claude Code, Codex, Pi and Google Antigravity), and memory and CPUs. It then:
 
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
 2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
@@ -36,7 +36,7 @@ The plugin's sbx instance is its own: its sandboxes, settings, network policy, s
 
 Requires a Linux host with `sbx` (developed with 0.54) and Paseo 0.18 or later (0.19 needs Node 22.16 or later), with the daemon running from an npm install of `@getpaseo/cli`: each VM runs a copy of that install. The first time, open **New sandbox workspace** and press **Sign in to Docker**: open Docker's page here or on another device, check the code and confirm. That sign-in is the plugin instance's own; your own `sbx login` does not count. Each new set of agents downloads its kits and has sbx assemble an image for it, reused afterwards.
 
-With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Otherwise, and for Codex, store the key (`anthropic`, `openai`) globally in the plugin's instance or type it on the agent's card for that sandbox: an agent without a key when its VM is created stays off there. Choosing an agent approves its kit's domains for that key (provisional, until approvals get their own screen).
+With a gateway in your Claude settings (`env.ANTHROPIC_BASE_URL`, and `env.ANTHROPIC_AUTH_TOKEN` for its token), Claude in each VM uses it with nothing more. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Otherwise, store each agent's key (`anthropic` for Claude Code and Pi, `openai` for Codex, `google` for Google Antigravity) globally in the plugin's instance or type it on the agent's card for that sandbox: an agent without a key when its VM is created stays off there. Choosing an agent approves the catalog's domains for that key (provisional, until approvals get their own screen).
 
 ## Upgrading from the old model
 
@@ -44,7 +44,7 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 
 ## Limits
 
-- Sandbox hosts run Claude Code and Codex; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
+- Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each through an API key, never a sign-in (Claude Code can use a Claude gateway instead); a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
 - Kubernetes contexts are not available in sandbox hosts yet.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.

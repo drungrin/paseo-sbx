@@ -1,4 +1,4 @@
-import { catalogAgent, DEFAULT_MIX, type CatalogAgent } from "../../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, serviceDomains, type CatalogAgent } from "../../shared/catalog";
 import type { HostRecord } from "../../shared/hosts";
 import type { ApiKeyApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
@@ -21,19 +21,25 @@ function usesGateway(agent: CatalogAgent, gateway: boolean): boolean {
   return agent.provider === "claude" && gateway;
 }
 
-/** The credentials a mix needs from sbx: its agents' services, except Claude's with a gateway. */
-export function credentialsOf(mix: readonly CatalogAgent[], gateway: boolean): NonNullable<CatalogAgent["credential"]>[] {
-  return mix.flatMap((agent) => (agent.credential && !usesGateway(agent, gateway) ? [agent.credential] : []));
+/** The services a mix needs a credential for, each once: its agents', except Claude's with a gateway. */
+export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): string[] {
+  return [...new Set(mix.flatMap((agent) => (agent.credential && !usesGateway(agent, gateway) ? [agent.credential.service] : [])))];
 }
 
-/** The bindings a mix needs (`approveApiKeys`). */
+/**
+ * The bindings a mix needs from sbx (`approveApiKeys`): one per service it uses, with the domains
+ * of every catalog agent of that service, not just the mix's. A binding holds for the whole
+ * instance and each creation rewrites it, so a sandbox with Pi alone must not take
+ * `mcp-proxy.anthropic.com` away from an existing one with Claude. An agent only reaches what its
+ * kit's network policy allows, so this widens no sandbox's reach.
+ */
 export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
-  return credentialsOf(mix, gateway).map((credential) => ({ service: credential.service, domains: credential.apiKeyDomains }));
+  return servicesOf(mix, gateway).map((service) => ({ service, domains: serviceDomains(service) }));
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */
 export function checkSecrets(mix: readonly CatalogAgent[], gateway: boolean, secrets: readonly { service: string; value: string }[]): void {
-  const services = new Set(credentialsOf(mix, gateway).map((credential) => credential.service));
+  const services = new Set(servicesOf(mix, gateway));
   const seen = new Set<string>();
   for (const { service, value } of secrets) {
     if (!services.has(service)) throw new Error(`No agent of this sandbox uses a ${service} secret`);

@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
-import { agentStates, credentialModes, guestProviders, mixOf } from "../server/hosts/agents";
+import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "../server/hosts/agents";
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
 import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
-import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
+import { CATALOG, catalogAgent, knownMix, logoUri, serviceDomains, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
 const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
@@ -15,13 +15,24 @@ const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
 describe("the catalog this release ships", () => {
   it("pins every kit by tag and digest, and maps each agent to its own provider", () => {
     expect(WORKLOAD.ref).toMatch(PIN);
-    expect(CATALOG.map((agent) => agent.id)).toEqual(["claude", "codex"]);
+    expect(CATALOG.map((agent) => agent.id)).toEqual(["claude", "codex", "pi", "antigravity"]);
     for (const agent of CATALOG) {
       expect(agent.ref).toMatch(PIN);
       expect(agent.ref).toContain(`:${agent.version}@`);
     }
     expect(new Set(CATALOG.map((agent) => agent.provider)).size).toBe(CATALOG.length);
     expect(catalogAgent("codex")?.credential).toEqual({ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], label: "OpenAI API key" });
+    // Each agent is offered with one credential service, and its key's domains are in its network allow list.
+    expect(CATALOG.map((agent) => [agent.id, agent.credential?.service])).toEqual([
+      ["claude", "anthropic"],
+      ["codex", "openai"],
+      ["pi", "anthropic"],
+      ["antigravity", "google"],
+    ]);
+    for (const agent of CATALOG) {
+      const hosts = new Set(agent.hosts.map((host) => host.replace(/:\d+$/, "")));
+      for (const domain of agent.credential?.apiKeyDomains ?? []) expect(hosts.has(domain)).toBe(true);
+    }
   });
 
   it("ships logos that cannot run anything, shown as image data", () => {
@@ -47,9 +58,22 @@ describe("the catalog script's checks", () => {
     expect(checked).toMatchObject({
       version: "1.0.0",
       hosts: ["api.openai.com:443", "openai.com:443"],
-      credential: { service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] },
+      credentials: [{ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] }],
     });
     expect(checked.capabilitiesDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("checks every credential of a mixin that declares more than one", () => {
+    const github = { name: "GH_TOKEN", proxyManaged: true, inject: [{ domain: "api.openai.com" }] };
+    expect(checkDescriptor("m", "mixin", mixin(network, credential({ apiKey }), credential({ service: "github", apiKey: github }))).credentials).toEqual([
+      { service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] },
+      { service: "github", apiKeyDomains: ["api.openai.com"] },
+    ]);
+    // One that could carry a real key into the VM refuses the kit, even if it is not the one offered.
+    expect(() =>
+      checkDescriptor("m", "mixin", mixin(network, credential({ apiKey }), credential({ service: "github", apiKey: { ...github, proxyManaged: false } }))),
+    ).toThrow(/not proxy-managed/);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey }), credential({ apiKey })))).toThrow(/two openai credentials/);
   });
 
   it("refuses what could reach past the sandbox or carry a real credential into it", () => {
@@ -83,6 +107,30 @@ describe("the catalog script's checks", () => {
 });
 
 describe("agents of a host", () => {
+  it("binds a service once, with the domains of every catalog agent that uses it", () => {
+    const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] };
+    expect(approvalsOf(mixOf(["claude", "pi"]), false)).toEqual([anthropic]);
+    // The binding holds for the instance: Pi alone writes the same one as Claude, so it takes nothing from a Claude sandbox.
+    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([anthropic, { service: "openai", domains: ["api.openai.com", "openai.com"] }]);
+    // With the gateway, Claude needs no key; Pi still does.
+    expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([anthropic]);
+    expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
+    // What the cards say a choice approves is what it binds.
+    expect(serviceDomains("anthropic")).toEqual(anthropic.domains);
+    expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
+    expect(servicesOf(mixOf(["claude", "pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
+    expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
+    expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
+  });
+
+  it("turns on each agent that shares a service with the key sbx gave", () => {
+    expect(agentStates(mixOf(["claude", "pi", "antigravity"]), { anthropic: "apikey", google: "none" }, false)).toEqual([
+      { id: "claude", enabled: true, reason: null },
+      { id: "pi", enabled: true, reason: null },
+      { id: "antigravity", enabled: false, reason: "no Gemini API key when it was created" },
+    ]);
+  });
+
   it("reads how sbx gave each credential, and nothing when it set no mode", async () => {
     const modes = await credentialModes(
       async (args) => {
@@ -236,6 +284,9 @@ describe("the agent cards' credential rules", () => {
       [listed(false), both, ["anthropic", "openai"]],
       [listed(true), ["claude"], []],
       [listed(false), ["codex"], ["openai"]],
+      // Claude and Pi share one Anthropic key; with the gateway, Pi still asks for it.
+      [listed(false), ["claude", "pi"], ["anthropic"]],
+      [listed(true), ["claude", "pi", "antigravity"], ["anthropic", "google"]],
     ];
     for (const [credentials, mix, services] of rows) expect(keyServices(mix, credentials)).toEqual(services);
   });

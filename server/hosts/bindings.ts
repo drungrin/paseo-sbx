@@ -8,8 +8,9 @@ import type { HostPaths } from "./paths";
  * injects nothing for a service without one, even for its own mixins, and a `--no-input` creation
  * never asks.
  *
- * PROVISIONAL: choosing an agent on New sandbox workspace is the approval of its credential's
- * domains, as the catalog lists them. A later change to how approvals are asked replaces this.
+ * PROVISIONAL: choosing an agent on New sandbox workspace is the approval of the domains the
+ * catalog lists for its credential's service (those of every catalog agent of it). A later
+ * change to how approvals are asked replaces this.
  */
 export function bindingsFile(paths: Pick<HostPaths, "sbxConfig">): string {
   return join(paths.sbxConfig, "sbx", "credentials.yaml");
