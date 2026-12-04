@@ -33,13 +33,14 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [confirmOpen, setConfirmOpen] = useState(false);
 
-  const ready =
-    mix.length > 0 &&
-    !mixCredentialConflict(mix) &&
-    !claudeBlocked(mix, known) &&
-    !badKey(mix, known, keys) &&
-    recreatable(record) &&
-    kubernetes.ready;
+  const blocker =
+    mixCredentialConflict(mix) ??
+    (mix.length === 0 ? "Select at least one agent." : null) ??
+    (claudeBlocked(mix, known) ? "Claude's gateway settings could not be read. Check the Claude Code card for details." : null) ??
+    (badKey(mix, known, keys) ? "An agent key is not a single line." : null) ??
+    (!recreatable(record) ? "This sandbox is no longer ready to recreate." : null) ??
+    (!kubernetes.ready ? "Check the sandbox's Kubernetes selection or wait for its settings to finish loading." : null);
+  const ready = blocker === null;
   const own = secrets.data?.sandbox ?? [];
 
   function submit() {
@@ -116,6 +117,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
         }
       >
         <View style={{ gap: 10 }}>
+          {blocker ? <Alert tone="warning" title="Cannot recreate yet" description={blocker} /> : null}
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.destructive.text, fontSize: 13, fontWeight: "600" }}>What will be lost</Text>
             <HelperText>

@@ -3,7 +3,7 @@ import type { HostRecord } from "../../shared/hosts";
 import type { ApiKeyApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
 
-/** The catalog agents a creation or Recreate asked for: known, unique, and compatible. */
+/** Returns a non-empty, deduplicated list of known, compatible agents for Create or Recreate. */
 export function mixOf(ids: readonly string[] | undefined): CatalogAgent[] {
   const wanted = ids ?? DEFAULT_MIX;
   if (wanted.length === 0) throw new Error("Choose at least one agent: B would have none to run");

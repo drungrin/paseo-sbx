@@ -159,9 +159,12 @@ export function AgentPicker({
       {conflict ? <Alert tone="warning" title="Incompatible agents" description={conflict} /> : null}
       {CATALOG.map((agent) => {
         const selected = mix.includes(agent.id);
-        const service = agent.credential?.service;
         // Selected cards stay editable so an incompatible saved mix can be repaired.
-        const blocked = selected ? null : mixCredentialConflict([...mix, agent.id]);
+        const blocked = selected
+          ? null
+          : conflict
+            ? "Remove one of the selected conflicting agents before adding another."
+            : mixCredentialConflict([...mix, agent.id]);
 
         return (
           <AgentCard
@@ -174,8 +177,8 @@ export function AgentPicker({
               )
             }
             credentials={credentials}
-            keyValue={service ? (keys[service] ?? "") : ""}
-            onKey={(value) => service && onKeys({ ...keys, [service]: value })}
+            keyValue={keys[agent.id] ?? ""}
+            onKey={(value) => onKeys({ ...keys, [agent.id]: value })}
             conflict={blocked}
           />
         );

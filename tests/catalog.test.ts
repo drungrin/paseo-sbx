@@ -306,12 +306,20 @@ describe("the agent cards' credential rules", () => {
     expect(claudeBlocked(both, undefined)).toBe(false);
   });
 
+  it("does not carry a typed key from one agent card to another that uses the same service", () => {
+    const keys = { claude: "test-claude" };
+    expect(typedSecrets(["claude"], listed(false), keys)).toEqual([{ service: "anthropic", value: "test-claude" }]);
+    expect(typedSecrets(["pi"], listed(false), keys)).toEqual([]);
+    expect(badKey(["pi"], listed(false), { claude: "test-claude\nmore" })).toBe(false);
+    expect(typedSecrets(["pi"], listed(false), { ...keys, pi: "test-pi" })).toEqual([{ service: "anthropic", value: "test-pi" }]);
+  });
+
   it("sends the chosen agents' typed keys only, and holds a key with a line break", () => {
-    const keys = { openai: " sk-o \n", anthropic: "sk-a", github: "x" };
+    const keys = { codex: " test-o \n", claude: "test-a", pi: "other" };
     expect(typedSecrets(["claude"], listed(true), keys)).toEqual([]);
-    expect(typedSecrets(both, listed(false), { openai: " sk-o ", anthropic: "" })).toEqual([{ service: "openai", value: "sk-o" }]);
-    expect(badKey(both, listed(false), { openai: "sk-o\nmore" })).toBe(true);
-    expect(badKey(["claude"], listed(false), { openai: "sk-o\nmore" })).toBe(false);
+    expect(typedSecrets(both, listed(false), { codex: " test-o ", claude: "" })).toEqual([{ service: "openai", value: "test-o" }]);
+    expect(badKey(both, listed(false), { codex: "test-o\nmore" })).toBe(true);
+    expect(badKey(["claude"], listed(false), { codex: "test-o\nmore" })).toBe(false);
     expect(badKey(both, listed(false), keys)).toBe(false);
   });
 });
