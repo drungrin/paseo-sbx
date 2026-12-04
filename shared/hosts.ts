@@ -8,6 +8,9 @@ import { AGENT_ID } from "./catalog";
  * field that comes from B, which reports it: treat it as untrusted, never as an identity.
  */
 /** The step a cancelled creation shows while it undoes what it did. */
+/** Recreate's first step: until it ends, the VM, with its commits and uncommitted work, is still there. */
+export const CAPTURING_COMMITS = "Bringing in the VM's commits";
+
 export const CANCELLING = "Cancelling: removing what was created";
 
 export const hostRecordSchema = z.object({
@@ -50,8 +53,8 @@ export const hostRecordSchema = z.object({
    */
   agents: z.array(z.object({ id: z.string(), enabled: z.boolean(), reason: z.string().nullable() })).default([]),
   /**
-   * The VM's memory and CPUs as asked at creation (null: sbx's default), which Recreate keeps. A host
-   * from before they were recorded gets what `sbx ls` reported at its first Recreate.
+   * The VM's memory and CPUs as asked at creation (null: sbx's default), which Recreate keeps. A null
+   * becomes what `sbx ls` reported at the host's first Recreate, whenever the host was created.
    */
   memoryMiB: z.number().int().nullable().default(null),
   cpus: z.number().int().nullable().default(null),

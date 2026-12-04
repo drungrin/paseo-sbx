@@ -3,7 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
-import { CANCELLING, type HostRecord } from "../../shared/hosts";
+import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, credentialsOf, guestProviders, mixOf } from "./agents";
 import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
@@ -573,14 +573,14 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
 
-  // As a creation from here: its steps show, Cancel applies, and Remove waits.
+  // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
   const signal = controller.signal;
   creating.set(name, controller);
   try {
     // 1. Its commits, while nothing is lost yet.
     const listed = await listedSandbox(deps.run, name);
-    updateRecord(deps.paths, name, { state: "provisioning", step: "Bringing in the VM's commits", recreating: true });
+    updateRecord(deps.paths, name, { state: "provisioning", step: CAPTURING_COMMITS, recreating: true });
     deps.daemons.stop(name);
     if (listed) {
       // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).

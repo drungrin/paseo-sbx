@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostRecord } from "../shared/hosts";
+import { CAPTURING_COMMITS, type HostRecord } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
@@ -1112,6 +1112,13 @@ describe("staging clone", () => {
     gitRun(vm, "checkout", "-q", "-b", "feature");
     const onFeature = commit(vm, "b.txt");
     gitRun(staging, "remote", "add", "sandbox-s", vm);
+    // All or nothing: a branch that cannot move leaves the others where they were.
+    const lock = join(staging, gitRun(staging, "rev-parse", "--git-dir"), "refs", "heads", "feature.lock");
+    const before = gitRun(staging, "rev-parse", "main");
+    writeFileSync(lock, "");
+    await expect(saveSandboxCommits(staging, "s", process.env)).rejects.toThrow(/cannot move feature, main|cannot move main, feature/);
+    expect(gitRun(staging, "rev-parse", "main")).toBe(before);
+    rmSync(lock);
     expect((await saveSandboxCommits(staging, "s", process.env)).sort()).toEqual(["feature", "main"]);
     expect(gitRun(staging, "rev-parse", "main")).toBe(onMain);
     expect(gitRun(staging, "rev-parse", "feature")).toBe(onFeature);
@@ -1119,6 +1126,13 @@ describe("staging clone", () => {
     expect(existsSync(join(staging, "a.txt"))).toBe(false);
     // Again, with nothing new: nothing moves.
     expect(await saveSandboxCommits(staging, "s", process.env)).toEqual([]);
+    // A branch the VM deleted goes from the fetched refs, and the clone's own branch stays.
+    gitRun(vm, "branch", "-q", "gone");
+    expect(await saveSandboxCommits(staging, "s", process.env)).toEqual(["gone"]);
+    gitRun(vm, "branch", "-q", "-D", "gone");
+    expect(await saveSandboxCommits(staging, "s", process.env)).toEqual([]);
+    expect(gitRun(staging, "for-each-ref", "--format=%(refname)", "refs/remotes/sandbox-s/")).not.toMatch(/gone/);
+    expect(gitRun(staging, "rev-parse", "gone")).toBe(onFeature);
     // A branch the VM rewrote stops it, before any branch moves.
     gitRun(vm, "checkout", "-q", "main");
     commit(vm, "c.txt");
@@ -2043,6 +2057,17 @@ exec "${realGit}" "$@"
     expect(daemons.start.mock.calls[0][0].name).toBe("paseo-host-b-0000000b");
   });
 
+  it("tells, at start, a Recreate stopped before its VM went from one stopped after", async () => {
+    writeRecord(paths, record({ name: "paseo-host-a-0000000a", state: "provisioning", recreating: true, step: CAPTURING_COMMITS }));
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "provisioning", recreating: true, step: "Creating the VM" }));
+    await startHostRuntime(deps);
+    const capturing = readRecord(paths, "paseo-host-a-0000000a")!;
+    expect(capturing.state).toBe("failed");
+    expect(capturing.error).toMatch(/the VM was not removed.*Recreate again/);
+    expect(capturing.error).not.toMatch(/in the staging clone|Remove/);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toMatch(/the VM's commits are in the staging clone/);
+  });
+
   describe("Recreate", () => {
     let vm: string;
     let listed: object[];
@@ -2172,7 +2197,7 @@ exec "${realGit}" "$@"
       expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2, recreating: false });
     });
 
-    it("undoes a Recreate cancelled while its VM is made, and Remove waits for it", async () => {
+    it("undoes a Recreate cancelled while its VM is made, and refuses Remove meanwhile", async () => {
       const before = await hostWithWork();
       const base = deps.run;
       let removing: Promise<void> | null = null;

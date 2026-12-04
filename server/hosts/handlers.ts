@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  CAPTURING_COMMITS,
   addHostMcpRpc,
   agentCredentialsRpc,
   cancelHostRpc,
@@ -289,9 +290,11 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
     try {
       updateRecord(deps.paths, record.name, {
         state: "failed",
-        error: record.recreating
-          ? "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove"
-          : "the plugin stopped while creating it",
+        error: !record.recreating
+          ? "the plugin stopped while creating it"
+          : record.step === CAPTURING_COMMITS
+            ? "the plugin stopped while recreating it, before the VM went: the VM was not removed and still has its commits and uncommitted work; Recreate again"
+            : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
       });
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);

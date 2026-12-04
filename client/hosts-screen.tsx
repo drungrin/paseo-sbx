@@ -53,7 +53,7 @@ export function InProgressSection({
           detail={
             <Text style={text(theme, 12, "400", record.state !== "failed")}>
               {record.state === "failed"
-                ? `Failed: ${record.error ?? "unknown error"}`
+                ? `Failed: ${record.error ?? "unknown error"}${record.recreating && !onDetails ? " Recreate is in Sandbox hosts, in this host's Details." : ""}`
                 : record.creating
                   ? `${record.step ?? "Working"}…`
                   : "Stopped before it finished: remove what is left."}
