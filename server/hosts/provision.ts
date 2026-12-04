@@ -573,11 +573,19 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const listed = await listedSandbox(deps.run, name);
   deps.daemons.stop(name);
   if (listed) {
+    // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
+    const started = listed.status !== "running";
     try {
+      if (started) await sbxOk(deps.run, ["exec", name, "true"], "start the VM to read its commits", { timeoutMs: 180_000 });
       ensureSbxStateLink(deps.paths);
       await saveSandboxCommits(record.staging, name, hostSbxEnv(deps.paths));
     } catch (error) {
       if (record.state === "active") deps.daemons.start(record);
+      else if (started) {
+        await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 }).catch((stopping: unknown) => {
+          console.warn(`[paseo-sbx] ${name}: stopping the VM again: ${message(stopping)}`);
+        });
+      }
       throw new Error(`Nothing was changed: ${message(error)}`);
     }
   }

@@ -1,11 +1,23 @@
 import { useState } from "react";
 import { Text } from "react-native";
+import { CATALOG } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
 import { baseName, errorMessage, startingMix } from "./format";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 import { Actions, Button, ConfirmButton, Note, Section, text, type Theme } from "./kit";
+
+/** How to keep a host's own secrets through Recreate: an agent's key on its card, the others in Secrets after. */
+function ownAdvice(own: readonly string[]): string {
+  const agents = new Set(CATALOG.flatMap((agent) => (agent.credential ? [agent.credential.service] : [])));
+  const onCards = own.filter((service) => agents.has(service));
+  const others = own.filter((service) => !agents.has(service));
+  return [
+    onCards.length > 0 ? ` Type ${onCards.join(" and ")} again on its agent's card to keep it.` : "",
+    others.length > 0 ? ` Store ${others.join(", ")} again in Secrets once it is recreated.` : "",
+  ].join("");
+}
 
 /**
  * A sandbox host's agents, to change with Recreate: the same cards as New sandbox workspace, keys
@@ -49,7 +61,7 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
           "• Uncommitted work in the VM. Its commits come into the staging clone first; if a branch there moved apart from the VM's, nothing changes.",
           "• B's agents and their history.",
           own.length > 0
-            ? `• This host's own secrets: ${own.join(", ")}. Type a key again on its agent's card to keep it.`
+            ? `• This host's own secrets: ${own.join(", ")}.${ownAdvice(own)}`
             : secrets.data
               ? "• This host's own secrets: it has none."
               : "• This host's own secrets, if it has any.",

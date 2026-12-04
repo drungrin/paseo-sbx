@@ -2110,6 +2110,26 @@ exec "${realGit}" "$@"
       expect(guestConfig?.agents?.providers).toMatchObject({ codex: { enabled: true }, claude: { enabled: false } });
     });
 
+    it("starts a stopped host's VM to bring its commits in, and stops it again if that fails", async () => {
+      const before = await hostWithWork();
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "stopped" });
+      listed = [{ name: before.name, status: "stopped" }];
+      const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(calls[calls.findIndex((args) => args[0] === "ls") + 1]).toEqual(["exec", before.name, "true"]);
+      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      expect(after.state).toBe("active");
+
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "stopped" });
+      gitRun(before.staging, "remote", "remove", `sandbox-${before.name}`);
+      calls = [];
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/Nothing was changed/);
+      expect(calls.filter((args) => args[0] === "exec" || args[0] === "stop" || args[0] === "rm")).toEqual([
+        ["exec", before.name, "true"],
+        ["stop", before.name],
+      ]);
+      expect(readRecord(paths, before.name)?.state).toBe("stopped");
+    });
+
     it("moves an old-base host to the shell workload", async () => {
       const before = await hostWithWork();
       writeRecord(paths, { ...readRecord(paths, before.name)!, workload: null, mix: [], agents: [] });
