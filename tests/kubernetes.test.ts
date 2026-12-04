@@ -1111,6 +1111,29 @@ describe("a host's front", () => {
     expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/kubeconfig changed/) });
   });
 
+  it.each(["missing", "empty"])("invalidates a changed kubeconfig path even when the front token is %s", async (problem) => {
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    const file = join(paths.root, "kube", `${record.name}.token`);
+    const token = readFileSync(file);
+    if (problem === "missing") rmSync(file);
+    else writeFileSync(file, "");
+    choice = { ...choice, kubeconfig: "/other" };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/kubeconfig changed/) });
+    expect(readRecord(paths, record.name)?.kubeBinding).toBeUndefined();
+
+    writeFileSync(file, token, { mode: 0o600 });
+    choice = { ...choice, kubeconfig: "/fixture" };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/choose the context again/) });
+  });
+
   it.each(["cluster server", "token file"])("requires explicit reselection after changing only the selected %s", async (change) => {
     const local = http.createServer((_req, res) => res.end("{}"));
     const port = await listen(local);
@@ -1158,7 +1181,33 @@ describe("a host's front", () => {
     expect(fronts.view(saved.name)?.contexts).toEqual([]); // A detected change needs an explicit choice even if reverted.
   });
 
-  it("does not disturb a live grant if opening Recreate cannot read the kubeconfig", async () => {
+  it.each(["picker", "front refresh"])("preserves a missing context's binding when detected by the %s", async (detector) => {
+    const original = frontDoc;
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+
+    frontDoc = {}; // A missing kubeconfig can appear as a successful empty read.
+    if (detector === "picker") {
+      expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({
+        error: null, contexts: [], retained: null, retentionError: expect.stringMatching(/context is unavailable/),
+      });
+    } else {
+      fronts.refreshAll();
+      await fronts.settled(record.name);
+      expect(fronts.view(record.name)?.error).toMatch(/not in the kubeconfig/);
+    }
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
+
+    frontDoc = original;
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+  });
+
+  it("leaves a live grant alone after a failed picker read but closes it on refresh", async () => {
     const cluster = http.createServer((_req, res) => res.end("{}"));
     const port = await listen(cluster);
     closing.push(() => { cluster.closeAllConnections(); cluster.close(); });
@@ -1167,13 +1216,18 @@ describe("a host's front", () => {
     fronts.start(record);
     await fronts.settled(record.name);
 
-    readFailure = new Error("fixture kubeconfig read timed out");
-    expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({ error: "fixture kubeconfig read timed out" });
+    readFailure = new Error("fixture certificate could not be read");
+    expect(await fronts.listContexts("/fixture", [], record)).toMatchObject({ error: readFailure.message });
     expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
     expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
-    const response = await ask(record.kube!.port, `/c/${routeId(token, "dev")}/version`, { "impersonate-user": token });
-    expect(response.status).toBe(200);
+    const version = () => ask(record.kube!.port, `/c/${routeId(token, "dev")}/version`, { "impersonate-user": token });
+    expect((await version()).status).toBe(200);
+
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect((await version()).status).toBe(503);
+    expect(readRecord(paths, record.name)?.kubeBinding).toBe(record.kubeBinding);
   });
 
   it.each([

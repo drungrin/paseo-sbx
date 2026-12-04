@@ -30,6 +30,7 @@ const ENV = "PASEO_SBX_KUBE_TOKEN";
 const HOSTS = ["host.docker.internal", "localhost"];
 const RESELECT = "the Kubernetes context or its credentials changed; choose the context again in Recreate";
 const STALE_TICKET = "the Kubernetes context selection is out of date; refresh the list and choose the context again";
+const CONTEXT_UNAVAILABLE = "the saved Kubernetes context is unavailable in the kubeconfig";
 const CREDENTIAL_UNREADABLE = "the saved Kubernetes credential could not be read on this host";
 
 export interface PreparedKubeAccess {
@@ -260,32 +261,30 @@ export class KubeFronts {
       const file = hostKubeconfigPath(settings.kubeconfig);
       if (!current()) return;
       const access = record.kubeAccess;
-      const token = readToken(this.deps.paths, name);
       let disabled = !settings.enabled ? "Kubernetes is off in the plugin settings" : null;
+      let invalidate = file !== access.file;
       let doc: KubeDoc = {};
       let upstream: Upstream | null = null;
-      if (file !== access.file) {
+      let token = ""; // An empty guest kubeconfig has no route IDs and does not need the token.
+      if (invalidate) {
         disabled = "the plugin's kubeconfig changed; choose a context in Recreate";
       } else if (!disabled && !record.kubeBinding) {
         disabled = RESELECT;
       } else if (!disabled) {
+        token = readToken(this.deps.paths, name);
         doc = await this.read(file);
         if (!current()) return;
-        const info = hostContexts(doc).find(({ name }) => name === access.context);
-        if (info && !info.unsupported) {
-          // An unreadable credential throws to fail the front without deleting its binding.
-          upstream = upstreamOf(doc, access.context, undefined, (from, context) => this.credentials.source(from, context, file));
-        }
-        // Check and serve the same snapshot, including the value read from any static token file.
-        if (!upstream || record.kubeBinding !== bindingKey(token, access, contextDefinition(doc, access.context, upstream))) {
+        // Missing or unreadable definitions throw and fail closed without forgetting the binding.
+        // Compare and serve the same snapshot, including the value read from any static token file.
+        upstream = upstreamOf(doc, access.context, undefined, (from, context) => this.credentials.source(from, context, file));
+        if (record.kubeBinding !== bindingKey(token, access, contextDefinition(doc, access.context, upstream))) {
           disabled = RESELECT;
+          invalidate = true;
         }
       }
       if (disabled) {
         this.fail(entry, disabled); // Close existing HTTP and WebSocket streams before touching the VM.
-        if (record.kubeBinding && (file !== access.file || disabled === RESELECT)) {
-          updateRecord(this.deps.paths, name, { kubeBinding: undefined });
-        }
+        if (invalidate && record.kubeBinding) updateRecord(this.deps.paths, name, { kubeBinding: undefined });
       }
       const { config, contexts, skipped } = guestKubeconfig(doc, {
         names: disabled ? [] : [access.context],
@@ -413,18 +412,25 @@ export class KubeContexts {
       return { file, error: error instanceof Error ? error.message : String(error), current: null, contexts: [] };
     }
     let retained: string | null = null;
-    let retentionError: string | undefined;
-    const saved = picker?.record?.kubeAccess;
+    const saved = picker?.record?.kubeBinding ? picker.record.kubeAccess : null;
+    const savedName = saved?.file === file ? saved.context : undefined;
+    const listed = hostContexts(doc);
+    // kubectl can report an empty document successfully when its file is missing.
+    let retentionError = savedName && !listed.some(({ name }) => name === savedName) ? CONTEXT_UNAVAILABLE : undefined;
     const contexts = await Promise.all(
-      hostContexts(doc).map(async (context): Promise<KubeContextView> => {
+      listed.map(async (context): Promise<KubeContextView> => {
         const asked = ask.includes(context.name);
         const view: KubeContextView = { ...context, admin: null, adminError: null };
-        if (context.unsupported || (!picker && !asked)) return view;
+        if (context.unsupported) {
+          if (context.name === savedName) retentionError = CONTEXT_UNAVAILABLE;
+          return view;
+        }
+        if (!picker && !asked) return view;
         let upstream: Upstream;
         try {
           upstream = upstreamOf(doc, context.name, undefined, (from, name) => this.credentials.source(from, name, file));
         } catch (error) {
-          if (saved?.file === file && saved.context === context.name) retentionError = CREDENTIAL_UNREADABLE;
+          if (context.name === savedName) retentionError = CREDENTIAL_UNREADABLE;
           return picker
             ? { ...view, unsupported: "its credential could not be read on this host" }
             : { ...view, adminError: error instanceof Error ? error.message : String(error) };

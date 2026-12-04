@@ -75,7 +75,7 @@ export function KubernetesPicker({ selection, theme }: { selection: ReturnType<t
           ) : null}
           {access && contexts.data && !contexts.data.error && !contexts.isFetching && !selected ? (
             <Note tone="warning" theme={theme}>{contexts.data.retentionError
-              ? "The saved Kubernetes credential could not be read. Restore it, then stop and start the sandbox, or choose another context in Recreate."
+              ? `Access is suspended: ${contexts.data.retentionError}. Restore the original context and credentials, then stop and start the sandbox, or choose another context in Recreate.`
               : "The previous selection no longer matches this kubeconfig. Choose a context again or turn access off."}</Note>
           ) : null}
           {contexts.data && !contexts.data.error && listed.length === 0 ? <Note theme={theme}>No contexts in the host kubeconfig.</Note> : null}
