@@ -46,7 +46,9 @@ export function approveApiKeys(paths: Pick<HostPaths, "sbxConfig">, approvals: r
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error(`${file} was changed outside the plugin and is not JSON: fix or remove it, then create the sandbox again`);
+      throw new Error(
+        `${file} was changed outside the plugin and is not JSON, the only format the plugin reads: convert it to JSON keeping its content (it holds sbx's approvals; removing it drops them all), then create the sandbox again`,
+      );
     }
     if (!isObject(parsed)) throw new Error(`${file} is not an object: fix or remove it, then create the sandbox again`);
     current = parsed;
