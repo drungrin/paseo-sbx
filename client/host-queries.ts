@@ -217,14 +217,14 @@ export function useRepositoryRules(repository: string | null) {
  * This host's kubeconfig contexts, those in `admin` (the chosen ones) asked whether they are admins.
  * Asking runs a context's sign-in command, so it is not polled, and no other context is asked.
  */
-export function useKubeContexts(kubeconfig: string | null, admin: readonly string[], preview?: string) {
+export function useKubeContexts(kubeconfig: string | null, admin: readonly string[], { preview, sandbox, ticket }: { preview?: string; sandbox?: string; ticket?: string } = {}) {
   const get = useRpc(kubeContextsRpc);
   const ask = [...new Set(admin)].sort();
   return useQuery({
-    queryKey: ["kube-contexts", kubeconfig, ask, preview],
-    queryFn: () => get({ kubeconfig: kubeconfig!, admin: ask }),
+    queryKey: ["kube-contexts", kubeconfig, ask, preview, sandbox, ticket],
+    queryFn: () => get({ kubeconfig: kubeconfig!, admin: ask, sandbox, ticket }),
     enabled: kubeconfig !== null,
-    staleTime: 60_000,
+    staleTime: sandbox === undefined ? 60_000 : 0,
     retry: false,
     // Choosing a context asks again: the list stays on screen meanwhile.
     placeholderData: (previous, query) => query?.queryKey[1] === kubeconfig ? previous : undefined,

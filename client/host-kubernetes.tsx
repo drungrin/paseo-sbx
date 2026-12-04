@@ -1,7 +1,7 @@
 import { useSettings } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { View } from "react-native";
-import type { KubeAccess, ListedHost } from "../shared/hosts";
+import type { KubeAccess, KubeSelection, ListedHost } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { errorMessage } from "./format";
 import { useKubeContexts } from "./host-queries";
@@ -9,23 +9,31 @@ import { Actions, Button, Choice, Note, Section, Toggle, type Theme } from "./ki
 import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES } from "./kube-texts";
 
 /** Local form state, never used as a repository default. */
-export function useSandboxKubernetes(initial: KubeAccess | null = null) {
+export function useSandboxKubernetes(sandbox = "", initial: KubeAccess | null = null) {
   const settings = useSettings(sandboxSettings);
   const available = settings.status === "ready" && settings.values.kubernetes.enabled;
   const [enabled, setEnabled] = useState(initial !== null);
-  const [access, setAccess] = useState(initial);
+  const [access, setAccess] = useState<KubeAccess | KubeSelection | null>(initial);
+  const picked = access && "ticket" in access ? access : undefined;
   const kubeconfig = available && enabled ? settings.values.kubernetes.kubeconfig : null;
-  const listing = useKubeContexts(kubeconfig, []);
-  const file = listing.data?.file;
-  const selected = access && access.file === file ? access.context : null;
-  // Don't ask a new kubeconfig to sign in to a same-named, previously selected context.
-  const permission = useKubeContexts(selected ? kubeconfig : null, selected ? [selected] : []);
-  const contexts = selected ? { ...permission, data: permission.data ?? listing.data } : listing;
-  const usable = contexts.data?.contexts.some(({ name, unsupported }) => name === selected && unsupported === null);
-  const grant = available && enabled && access && usable && !contexts.data?.error && !contexts.error && !contexts.isFetching && !contexts.isPlaceholderData ? access : null;
+  const listing = useKubeContexts(kubeconfig, [], { sandbox });
+  function matches(data: typeof listing.data): boolean {
+    return !!access && !!data && access.file === data.file && (picked
+      ? data.contexts.some(({ name, ticket }) => name === access.context && ticket === picked.ticket)
+      : data.retained === access.context);
+  }
+  const asked = available && enabled && matches(listing.data) ? access?.context : undefined;
+  const permission = useKubeContexts(asked ? kubeconfig : null, asked ? [asked] : [], { sandbox, ticket: picked?.ticket });
+  const contexts = asked ? { ...permission, data: permission.data ?? listing.data } : listing;
+  const selected = matches(contexts.data) ? access?.context : undefined;
+  const ticket = permission.data?.contexts.find(({ name }) => name === selected)?.ticket;
+  const grant = available && enabled && access && ticket && matches(permission.data) && !listing.isFetching &&
+    !listing.isPlaceholderData && !contexts.data?.error && !contexts.error && !contexts.isFetching && !contexts.isPlaceholderData
+    ? (picked ?? { ...access, ticket, keep: true }) : null;
   return {
     available,
     enabled,
+    // Even retaining a saved grant is conditional on the definition the form showed.
     grant,
     ready: settings.status === "ready" && (!available || !enabled || grant !== null),
     selected,
@@ -35,7 +43,11 @@ export function useSandboxKubernetes(initial: KubeAccess | null = null) {
       setEnabled(on);
       if (!on) setAccess(null);
     },
-    pick: (context: string) => { if (file) setAccess({ context, file }); },
+    pick: (context: string, ticket: string) => {
+      if (contexts.data) setAccess({ context, file: contexts.data.file, ticket });
+      // The permission response can have a newer definition than the initial listing.
+      if (picked?.ticket === ticket || !listing.data?.contexts.some((entry) => entry.name === context && entry.ticket === ticket)) void listing.refetch();
+    },
     reset: () => { setEnabled(false); setAccess(null); },
   };
 }
@@ -61,16 +73,16 @@ export function KubernetesPicker({ selection, theme }: { selection: ReturnType<t
           {contexts.error || contexts.data?.error ? (
             <Note tone="danger" theme={theme}>{contexts.error ? errorMessage(contexts.error) : contexts.data?.error}</Note>
           ) : null}
-          {access && contexts.data && !listed.some(({ name, unsupported }) => name === selected && unsupported === null) ? (
-            <Note tone="warning" theme={theme}>The previous selection is no longer available. Choose a context again or turn access off.</Note>
+          {access && contexts.data && !contexts.isFetching && !selected ? (
+            <Note tone="warning" theme={theme}>The previous selection no longer matches this kubeconfig. Choose a context again or turn access off.</Note>
           ) : null}
           {contexts.data && !contexts.data.error && listed.length === 0 ? <Note theme={theme}>No contexts in the host kubeconfig.</Note> : null}
           <View role="radiogroup" accessibilityLabel="Kubernetes context" style={{ gap: 6 }}>
-            {listed.map((context) => context.unsupported ? (
+            {listed.map((context) => context.ticket ? (
+              <Choice key={context.name} title={context.name} detail={contextLine(context)} selected={selected === context.name} onPress={() => selection.pick(context.name, context.ticket!)} theme={theme} />
+            ) : context.unsupported ? (
               <Note key={context.name} theme={theme}>{`${context.name}: ${contextProblem(context)}`}</Note>
-            ) : (
-              <Choice key={context.name} title={context.name} detail={contextLine(context)} selected={selected === context.name} onPress={() => selection.pick(context.name)} theme={theme} />
-            ))}
+            ) : null)}
           </View>
           {warning ? <Note tone="warning" theme={theme}>{warning}</Note> : null}
         </>

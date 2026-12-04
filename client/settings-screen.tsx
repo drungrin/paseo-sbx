@@ -37,7 +37,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
   // The contexts listed are those of the kubeconfig last read: typing a path does not run kubectl.
   const previewId = useId();
   const [preview, setPreview] = useState({ path: settings.values.kubernetes.kubeconfig, attempt: 0 });
-  const contexts = useKubeContexts(preview.path, [], `${previewId}:${preview.attempt}`);
+  const contexts = useKubeContexts(preview.path, [], { preview: `${previewId}:${preview.attempt}` });
   const [error, setError] = useState<string | null>(null);
 
   const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData && !contexts.isFetching;

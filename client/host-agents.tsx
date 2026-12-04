@@ -27,7 +27,7 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
   const known = credentials.isError ? "failed" : credentials.data;
   const secrets = useHostSecrets(record.name);
   const recreate = useRecreateHost();
-  const kubernetes = useSandboxKubernetes(record.kubeAccess);
+  const kubernetes = useSandboxKubernetes(record.name, record.kubeAccess);
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
   const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && recreatable(record) && kubernetes.ready;

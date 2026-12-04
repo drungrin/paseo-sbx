@@ -1,15 +1,15 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HostRecord, KubeAccess, KubeContextView, KubernetesView } from "../../shared/hosts";
+import type { HostRecord, KubeAccess, KubeContextView, KubeSelection, KubernetesView } from "../../shared/hosts";
 import type { KubernetesSettings } from "../../shared/settings";
 import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
 import { setCustomSecret, setGatewaySecret, type Gateway } from "./gateway";
 import { KubeCredentials } from "./kube-credentials";
 import { askCluster, KubeFront } from "./kube-front";
-import { guestKubeconfig, hostContexts, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
+import { contextDefinition, guestKubeconfig, hostContexts, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
 import type { HostPaths } from "./paths";
-import { readRecord } from "./records";
+import { readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /**
@@ -28,6 +28,17 @@ import { sbxOk, type SbxRunner } from "./sbx";
 
 const ENV = "PASEO_SBX_KUBE_TOKEN";
 const HOSTS = ["host.docker.internal", "localhost"];
+const RESELECT = "the Kubernetes context or its credentials changed; choose the context again in Recreate";
+const STALE_TICKET = "the Kubernetes context selection is out of date; refresh the list and choose the context again";
+
+export interface PreparedKubeAccess {
+  access: KubeAccess;
+  bind(token: string): string;
+}
+
+function bindingKey(key: string | Buffer, { file, context }: KubeAccess, definition: string): string {
+  return createHmac("sha256", key).update(JSON.stringify(["paseo-sbx kube access v1", file, context, definition])).digest("hex");
+}
 
 function tokenFile(paths: HostPaths, name: string): string {
   return join(paths.root, "kube", `${name}.token`);
@@ -50,7 +61,7 @@ export function removeKubeToken(paths: HostPaths, name: string): void {
  * sandbox-scoped custom secret, and the network rule to the front's port (`localhost:<port>` in
  * sbx's policy, `host.docker.internal` in the VM). Returns what the record keeps.
  */
-export async function installKube(run: SbxRunner, paths: HostPaths, name: string, port: number): Promise<NonNullable<HostRecord["kube"]>> {
+export async function installKube(run: SbxRunner, paths: HostPaths, name: string, port: number, access: PreparedKubeAccess) {
   const token = randomBytes(24).toString("base64url");
   const file = tokenFile(paths, name);
   mkdirSync(join(paths.root, "kube"), { recursive: true, mode: 0o700 });
@@ -60,7 +71,7 @@ export async function installKube(run: SbxRunner, paths: HostPaths, name: string
   const placeholder = await setCustomSecret(run, name, HOSTS, ENV, token);
   const rule = `localhost:${port}`;
   await sbxOk(run, ["policy", "allow", "network", "--sandbox", name, rule], `sbx policy allow ${rule}`);
-  return { port, placeholder, rule };
+  return { kube: { port, placeholder, rule }, kubeBinding: access.bind(token) };
 }
 
 export interface KubeDeps {
@@ -90,6 +101,9 @@ interface Running {
  */
 export class KubeFronts {
   private readonly running = new Map<string, Running>();
+  private readonly selectionKey = randomBytes(32);
+  private readonly tickets = new Map<string, string>();
+  private readonly contexts: KubeContexts;
   readonly credentials: KubeCredentials;
 
   constructor(
@@ -97,23 +111,68 @@ export class KubeFronts {
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
   ) {
     this.credentials = deps.credentials ?? new KubeCredentials();
+    this.contexts = new KubeContexts(this.credentials, (file) => this.read(file));
+  }
+
+  async listContexts(setting: string, ask: readonly string[], record?: HostRecord | null, ticket?: string) {
+    const result = await this.contexts.list(setting, ask, record === undefined ? undefined : { fronts: this, record, ticket });
+    if (record?.kubeBinding && record.kubeAccess?.file === result.file && !result.error && !result.retained) {
+      // Recreate's picker also sees edits. Don't revoke a newer grant installed while it read.
+      const saved = readRecord(this.deps.paths, record.name);
+      if (saved?.kubeBinding === record.kubeBinding) {
+        const entry = this.running.get(record.name);
+        if (entry) {
+          entry.generation += 1;
+          this.fail(entry, RESELECT);
+        }
+        updateRecord(this.deps.paths, record.name, { kubeBinding: undefined });
+      }
+    }
+    return result;
   }
 
   private read(file: string): Promise<KubeDoc> {
     return (this.deps.readKubeconfig ?? readHostKubeconfig)(file);
   }
 
-  /** Validate the user's selection before any change to a VM, without signing in to the cluster. */
-  async validateAccess(access: KubeAccess): Promise<void> {
+  /** The picker gets a random handle, not the key or a credential digest. Keep only recent handles. */
+  selectionTicket(access: KubeAccess, definition: string): string {
+    const key = bindingKey(this.selectionKey, access, definition);
+    const ticket = this.tickets.get(key) ?? randomBytes(24).toString("base64url");
+    this.tickets.delete(key);
+    this.tickets.set(key, ticket);
+    if (this.tickets.size > 2048) this.tickets.delete(this.tickets.keys().next().value!);
+    return ticket;
+  }
+
+  retainsAccess(record: HostRecord, access: KubeAccess, definition: string): boolean {
+    if (!record.kubeBinding || record.kubeAccess?.file !== access.file || record.kubeAccess.context !== access.context) return false;
+    try {
+      return record.kubeBinding === bindingKey(readToken(this.deps.paths, record.name), access, definition);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Validate before changing a VM, without signing in. Seal this snapshot with the new token later. */
+  async validateAccess(selection: KubeSelection | HostRecord, keep?: HostRecord): Promise<PreparedKubeAccess> {
+    const explicit = "ticket" in selection;
+    const saved = explicit ? keep : selection;
+    const picked = explicit ? selection : selection.kubeAccess;
+    if (!picked) throw new Error(RESELECT);
+    const access = { context: picked.context, file: picked.file };
     const settings = await this.deps.kubeSettings();
     if (!settings.enabled) throw new Error("Kubernetes is disabled in the plugin settings");
     const file = hostKubeconfigPath(settings.kubeconfig);
     if (file !== access.file) throw new Error("the plugin's kubeconfig changed: choose a Kubernetes context again");
     const doc = await this.read(file);
-    const info = hostContexts(doc).find(({ name }) => name === access.context);
-    if (!info) throw new Error(`Kubernetes context ${access.context} is not in the host kubeconfig`);
-    if (info.unsupported) throw new Error(`Kubernetes context ${access.context} cannot be used: ${info.unsupported}`);
-    upstreamOf(doc, access.context, undefined, (from, name) => this.credentials.source(from, name, file));
+    const upstream = upstreamOf(doc, access.context, undefined, (from, name) => this.credentials.source(from, name, file));
+    const definition = contextDefinition(doc, access.context, upstream);
+    if (explicit && (!selection.ticket || selection.ticket !== this.tickets.get(bindingKey(this.selectionKey, access, definition)))) {
+      throw new Error(STALE_TICKET);
+    }
+    if (saved && !this.retainsAccess(saved, access, definition)) throw new Error(RESELECT);
+    return { access, bind: (token) => bindingKey(token, access, definition) };
   }
 
   /** Starts a host's front (nothing for a host made without Kubernetes, or one already running). */
@@ -190,47 +249,50 @@ export class KubeFronts {
       if (!record?.kube || !record.kubeAccess) throw new Error("this sandbox has no Kubernetes selection");
       const settings = await this.deps.kubeSettings();
       const file = hostKubeconfigPath(settings.kubeconfig);
-      const disabled = !settings.enabled
-        ? "Kubernetes is off in the plugin settings"
-        : record.kubeAccess.file !== file ? "the plugin's kubeconfig changed; choose a context in Recreate" : null;
       if (!current()) return;
+      const access = record.kubeAccess;
       const token = readToken(this.deps.paths, name);
-      const doc = disabled ? {} : await this.read(file);
-      const guest = guestKubeconfig(doc, {
-        names: disabled ? [] : [record.kubeAccess.context],
+      let disabled = !settings.enabled ? "Kubernetes is off in the plugin settings" : null;
+      let doc: KubeDoc = {};
+      let upstream: Upstream | null = null;
+      if (file !== access.file) {
+        disabled = "the plugin's kubeconfig changed; choose a context in Recreate";
+      } else if (!disabled && !record.kubeBinding) {
+        disabled = RESELECT;
+      } else if (!disabled) {
+        doc = await this.read(file);
+        if (!current()) return;
+        const info = hostContexts(doc).find(({ name }) => name === access.context);
+        if (info && !info.unsupported) {
+          try {
+            upstream = upstreamOf(doc, access.context, undefined, (from, context) => this.credentials.source(from, context, file));
+          } catch {
+            // A static credential could not be read. Don't silently adopt a replacement later.
+          }
+        }
+        // Check and serve the same snapshot, including the value read from any static token file.
+        if (!upstream || record.kubeBinding !== bindingKey(token, access, contextDefinition(doc, access.context, upstream))) {
+          disabled = RESELECT;
+        }
+      }
+      if (disabled) {
+        this.fail(entry, disabled); // Close existing HTTP and WebSocket streams before touching the VM.
+        if (record.kubeBinding && (file !== access.file || disabled === RESELECT)) {
+          updateRecord(this.deps.paths, name, { kubeBinding: undefined });
+        }
+      }
+      const { config, contexts, skipped } = guestKubeconfig(doc, {
+        names: disabled ? [] : [access.context],
         port: record.kube.port,
         token,
         placeholder: record.kube.placeholder,
       });
-      const routes = new Map<string, Upstream>();
-      const skipped = [...guest.skipped];
-      const contexts = guest.contexts.filter((context) => {
-        try {
-          routes.set(
-            context.id,
-            upstreamOf(doc, context.name, undefined, (from, name) => this.credentials.source(from, name, file)),
-          );
-          return true;
-        } catch (error) {
-          skipped.push({ name: context.name, reason: error instanceof Error ? error.message : String(error) });
-          return false;
-        }
-      });
-      if (contexts.length < guest.contexts.length) {
-        const kept = new Set(contexts.map((context) => context.name));
-        const config = guest.config as { contexts: { name: string }[]; clusters: { name: string }[]; "current-context"?: string };
-        config.contexts = config.contexts.filter((entry) => kept.has(entry.name));
-        config.clusters = config.clusters.filter((entry) => kept.has(entry.name));
-        if (config["current-context"] && !kept.has(config["current-context"])) delete config["current-context"];
-      }
-      if (!current()) return;
-      if (routes.size > 0) {
+      if (upstream && contexts[0]) {
+        const routes = new Map([[contexts[0].id, upstream]]);
         const secrets = [token, ...(await this.gatewayToken(record, entry.front))];
         if (!current()) return;
         // Serving first: a kubectl that reads the new file finds its route.
         entry.front.configure({ token, secrets, routes });
-      } else {
-        entry.front.configure(null, disabled ?? skipped[0]?.reason ?? "no usable context");
       }
       // Keep the new routes active even if the VM file could not be updated. An old file may point to a removed route.
       let unwritten: string | null = null;
@@ -238,7 +300,7 @@ export class KubeFronts {
         this.deps.run,
         ["exec", "-i", name, "sh", "-c", `umask 077; mkdir -p "$(dirname '${GUEST_KUBECONFIG}')"; cat > '${GUEST_KUBECONFIG}'`],
         "write the VM's kubeconfig",
-        { input: `${JSON.stringify(guest.config, null, 2)}\n`, timeoutMs: 120_000 },
+        { input: `${JSON.stringify(config, null, 2)}\n`, timeoutMs: 120_000 },
       ).catch((error: unknown) => {
         unwritten = `the VM's kubeconfig was not written: ${error instanceof Error ? error.message : String(error)}`;
       });
@@ -332,7 +394,11 @@ export class KubeContexts {
     private readonly admin: (upstream: Upstream) => Promise<boolean> = isAdmin,
   ) {}
 
-  async list(setting: string, ask: readonly string[] = []): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[] }> {
+  async list(
+    setting: string,
+    ask: readonly string[] = [],
+    picker?: { fronts: KubeFronts; record: HostRecord | null; ticket?: string },
+  ): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[]; retained?: string | null }> {
     const file = hostKubeconfigPath(setting);
     let doc: KubeDoc;
     try {
@@ -340,25 +406,39 @@ export class KubeContexts {
     } catch (error) {
       return { file, error: error instanceof Error ? error.message : String(error), current: null, contexts: [] };
     }
+    let retained: string | null = null;
     const contexts = await Promise.all(
       hostContexts(doc).map(async (context): Promise<KubeContextView> => {
-        if (context.unsupported || !ask.includes(context.name)) return { ...context, admin: null, adminError: null };
-        return { ...context, ...(await this.adminOf(doc, context.name, file)) };
+        const asked = ask.includes(context.name);
+        const view: KubeContextView = { ...context, admin: null, adminError: null };
+        if (context.unsupported || (!picker && !asked)) return view;
+        let upstream: Upstream;
+        try {
+          upstream = upstreamOf(doc, context.name, undefined, (from, name) => this.credentials.source(from, name, file));
+        } catch (error) {
+          return picker
+            ? { ...view, unsupported: "its credential could not be read on this host" }
+            : { ...view, adminError: error instanceof Error ? error.message : String(error) };
+        }
+        if (picker) {
+          const access = { context: context.name, file };
+          const definition = contextDefinition(doc, context.name, upstream);
+          const keep = picker.record !== null && picker.fronts.retainsAccess(picker.record, access, definition);
+          if (keep) retained = context.name;
+          view.ticket = picker.fronts.selectionTicket(access, definition);
+          // Do not sign in to a definition the operator hasn't selected, even when the alias matches.
+          if (picker.ticket ? picker.ticket !== view.ticket : !keep) return view;
+        }
+        return asked ? { ...view, ...(await this.adminOf(upstream, file)) } : view;
       }),
     );
-    return { file, error: null, current: doc["current-context"] || null, contexts };
+    return { file, error: null, current: doc["current-context"] || null, contexts, ...(picker ? { retained } : {}) };
   }
 
-  private async adminOf(doc: KubeDoc, name: string, file: string): Promise<{ admin: boolean | null; adminError: string | null }> {
-    let upstream: Upstream;
-    try {
-      upstream = upstreamOf(doc, name, undefined, (from, context) => this.credentials.source(from, context, file));
-    } catch (error) {
-      return { admin: null, adminError: error instanceof Error ? error.message : String(error) };
-    }
+  private async adminOf(upstream: Upstream, file: string): Promise<{ admin: boolean | null; adminError: string | null }> {
     // Same cluster, same identity: the answer kept is still good.
     const key = upstream.credential ? null : createHash("sha256").update(JSON.stringify([
-      file, name, upstream.url.href, upstream.authorization, upstream.cert, upstream.key, upstream.ca, upstream.servername, upstream.insecure,
+      file, upstream.context, upstream.url.href, upstream.authorization, upstream.cert, upstream.key, upstream.ca, upstream.servername, upstream.insecure,
     ])).digest("hex");
     const kept = key ? this.admins.get(key) : undefined;
     if (kept && this.now() - kept.at < ADMIN_TTL_MS) return { admin: kept.admin, adminError: kept.error };

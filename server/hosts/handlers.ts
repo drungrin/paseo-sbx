@@ -52,7 +52,6 @@ import {
   stopHost,
   type HostDeps,
 } from "./provision";
-import { KubeContexts } from "./kubernetes";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
@@ -141,7 +140,7 @@ export function registerHostHandlers(
     const records = listRecords(deps.paths);
     return {
       hosts: await Promise.all(
-        records.map(async (record) => ({
+        records.map(async ({ kubeBinding: _privateBinding, ...record }) => ({
           ...record,
           creating: isCreating(record.name),
           // Null while git cannot tell (a host from before the key was recorded): asked again next poll.
@@ -184,8 +183,9 @@ export function registerHostHandlers(
     ]);
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
-  const kubeContexts = new KubeContexts(deps.fronts.credentials);
-  server.handle(kubeContextsRpc, async ({ kubeconfig, admin }) => kubeContexts.list(kubeconfig, admin));
+  server.handle(kubeContextsRpc, async ({ kubeconfig, admin, sandbox, ticket }) => deps.fronts.listContexts(
+    kubeconfig, admin, sandbox === undefined ? undefined : sandbox ? existingRecord(deps, sandbox) : null, ticket,
+  ));
   server.handle(hostDetailsRpc, async ({ name }) => ({
     ...(await hostDetails(deps.run, existingRecord(deps, name))),
     kubernetes: deps.fronts.view(name),

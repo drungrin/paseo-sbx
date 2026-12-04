@@ -166,6 +166,18 @@ export function hostKubeconfigPath(setting: string, env: NodeJS.ProcessEnv = pro
 }
 
 /**
+ * Just the selected entries and the static credential actually read (including a token file).
+ * For exec, bind its definition, never a credential it returned. Do not store or send this string.
+ */
+export function contextDefinition(doc: KubeDoc, name: string, upstream: Upstream): string {
+  const { context, cluster, user } = lookup(doc, name)!;
+  return JSON.stringify([context, cluster, user ?? null, upstream.authorization], (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
+}
+
+/**
  * The host kubeconfig, merged and flattened by this host's kubectl (certificate files inline), read
  * as JSON. Without kubectl, Kubernetes stays off with why.
  */

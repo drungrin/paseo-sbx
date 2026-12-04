@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CAPTURING_COMMITS, type HostRecord } from "../shared/hosts";
+import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
@@ -1540,13 +1540,15 @@ describe("provisioning", () => {
   });
 
   describe("Kubernetes", () => {
-    const kubeAccess = { context: "dev", file: "/fixture" };
+    let kubeAccess: KubeSelection;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
       kubeSettings = { ...kubeSettings, enabled: true };
       let next = 41234;
       deps.freePort = async () => next++;
+      const { contexts, file } = await deps.fronts.listContexts("/fixture", [], null);
+      kubeAccess = { context: "dev", file, ticket: contexts[0].ticket! };
     });
 
     it("gives only an opted-in sandbox the kubectl kit, its front's token, secret, rule and port", async () => {
@@ -1557,7 +1559,8 @@ describe("provisioning", () => {
       const kube = created.record.kube!;
       expect(kube).toEqual({ port: 41235, placeholder: "sbx-cs-PH1", rule: "localhost:41235" });
       expect(kube.port).not.toBe(port);
-      expect(created.record.kubeAccess).toEqual(kubeAccess);
+      expect(created.record.kubeAccess).toEqual({ context: kubeAccess.context, file: kubeAccess.file });
+      expect(created.record.kubeBinding).toBeTruthy();
       expect(calls).toContainEqual(["secret", "set-custom", "--sandbox", name, "--host", "host.docker.internal", "--host", "localhost", "--env", "PASEO_SBX_KUBE_TOKEN", "--value-stdin"]);
       expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "localhost:41235"]);
       const token = join(paths.root, "kube", `${name}.token`);
@@ -1601,7 +1604,7 @@ describe("provisioning", () => {
       expect(calls.flat()).not.toContain("PASEO_SBX_KUBE_TOKEN");
     });
     it("rejects disabled, missing or stale-file selections before creating a VM", async () => {
-      await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, context: "missing" } })).rejects.toThrow(/not in the host kubeconfig/);
+      await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, context: "missing" } })).rejects.toThrow(/not in the kubeconfig/);
       await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, file: "/previous" } })).rejects.toThrow(/kubeconfig changed/);
       kubeSettings = { ...kubeSettings, enabled: false };
       await expect(createHost(deps, hostsApi, { source: repo, kubeAccess })).rejects.toThrow(/disabled/);
