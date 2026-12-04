@@ -3,11 +3,14 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
+import type { KubernetesChoice } from "../../shared/kubernetes";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
 import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
-import { installGateway, type Gateway } from "./gateway";
+import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
+import { ensureKubectlKit } from "./kube-kit";
+import { installKube, removeKubeToken, type KubeFronts } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
@@ -36,6 +39,10 @@ export interface HostDeps {
   networkRules: (repository: string) => Promise<string[]>;
   /** A repository's MCP servers (plugin settings), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
+  /** A repository's Kubernetes choices (plugin settings), by repository key. */
+  kubeChoice: (repository: string) => Promise<KubernetesChoice>;
+  /** The hosts' Kubernetes fronts; `daemons` starts and stops them with B. */
+  fronts: KubeFronts;
   now?: () => number;
   /** How long a new registration may take to come online. */
   onlineTimeoutMs?: number;
@@ -242,6 +249,8 @@ interface SandboxBuild {
   cpus: number | null;
   /** Its fixed MCP set (`fixedMcpSet`). */
   servers: readonly string[];
+  /** With Kubernetes (its repository's choice): the front's port, kept by a Recreate, else a new one (null). */
+  kube: { port: number | null } | null;
   paseoRuntime: string;
   signal: AbortSignal;
   /** Each piece made pushes how to take it away again. */
@@ -273,6 +282,7 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);
   if (build.cpus) create.push("--cpus", String(build.cpus));
   for (const agent of mix) create.push("--kit", agent.ref);
+  if (build.kube) create.push("--kit", ensureKubectlKit(deps.paths.root));
   create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, staging, `${build.paseoRuntime}:ro`);
   await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
 
@@ -288,12 +298,18 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
     const placeholder = await installGateway(deps.run, name, gateway);
     updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
   }
+  if (build.kube) {
+    step("Letting the VM reach this host's Kubernetes");
+    undo.push(async () => removeKubeToken(deps.paths, name));
+    const kube = await installKube(deps.run, deps.paths, name, build.kube.port ?? (await unreservedPort(deps)));
+    updateRecord(deps.paths, name, { kube });
+  }
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
   const rules = await deps.networkRules(build.repository);
   if (rules.length > 0) {
     step("Opening the repository's network rules");
-    await applyRepositoryRules(deps.run, name, rules, gateway?.rule ?? null).catch((error: unknown) => {
+    await applyRepositoryRules(deps.run, name, rules, pluginRulesOf(readRecord(deps.paths, name)!)).catch((error: unknown) => {
       console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
     });
   }
@@ -345,11 +361,13 @@ async function catchUp(
   repository: string,
   rules: readonly string[],
   servers: readonly string[],
-  gatewayRule: string | null,
 ): Promise<void> {
   try {
     const latest = await deps.networkRules(repository);
-    if (latest.join("\n") !== rules.join("\n")) await applyRepositoryRules(deps.run, name, latest, gatewayRule);
+    if (latest.join("\n") !== rules.join("\n")) {
+      const record = readRecord(deps.paths, name);
+      if (record) await applyRepositoryRules(deps.run, name, latest, pluginRulesOf(record));
+    }
   } catch (error) {
     console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
   }
@@ -398,6 +416,7 @@ export async function createHost(
     const staging = join(hostDir, basename(source.root));
     const port = await unreservedPort(deps);
     const servers = await fixedMcpSet(deps, name, repository);
+    const kube = (await deps.kubeChoice(repository)).enabled ? { port: null } : null;
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -415,6 +434,7 @@ export async function createHost(
       gatewayPlaceholder: null,
       gatewayBaseUrl: null,
       gatewayRule: null,
+      kube: null,
       mcp: servers,
       ports: [],
       state: "provisioning",
@@ -452,6 +472,7 @@ export async function createHost(
         memoryMiB: input.memoryMiB ?? null,
         cpus: input.cpus || null,
         servers,
+        kube,
         paseoRuntime,
         signal,
         undo,
@@ -459,7 +480,7 @@ export async function createHost(
       });
       if (signal.aborted) throw new Cancelled();
       record = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null });
-      await catchUp(deps, name, repository, built.rules, servers, gateway?.rule ?? null);
+      await catchUp(deps, name, repository, built.rules, servers);
       return { record: readRecord(deps.paths, name) ?? record, uncommitted: source.uncommitted };
     } catch (caught) {
       if (signal.aborted) {
@@ -527,6 +548,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
+    removeKubeToken(deps.paths, name);
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;
@@ -572,6 +594,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
+  const kubeChoice = await deps.kubeChoice(repository);
 
   // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
@@ -615,6 +638,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     try {
       if (record.registrationId) await removeRegistration(hosts, record.registrationId);
       await removeSandbox(deps.run, name);
+      // The old front's token went with its secret; a host made without Kubernetes keeps none.
+      removeKubeToken(deps.paths, name);
       const servers = await fixedMcpSet(deps, name, repository);
       current = updateRecord(deps.paths, name, {
         registrationId: null,
@@ -623,6 +648,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         gatewayPlaceholder: null,
         gatewayBaseUrl: null,
         gatewayRule: null,
+        kube: null,
         workload: WORKLOAD.ref,
         mix: mixRecord(mix),
         agents: [],
@@ -641,6 +667,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         memoryMiB,
         cpus,
         servers,
+        kube: kubeChoice.enabled ? { port: record.kube?.port ?? null } : null,
         paseoRuntime,
         signal,
         undo,
@@ -662,7 +689,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         error = `ports not published again: ${message(caught)}`;
       }
       current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error, recreating: false });
-      await catchUp(deps, name, repository, built.rules, servers, gateway?.rule ?? null);
+      await catchUp(deps, name, repository, built.rules, servers);
       return readRecord(deps.paths, name) ?? current;
     } catch (caught) {
       if (signal.aborted) {

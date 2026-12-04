@@ -80,22 +80,54 @@ export function gatewayRuleOf(record: { gatewayRule?: string | null; gatewayBase
 const PLACEHOLDER = /sbx-cs-[A-Za-z0-9]+/;
 
 /**
+ * A custom secret scoped to one sandbox: sbx's proxy swaps its placeholder for `value` in requests to
+ * `hosts`, and the VM only sees the placeholder (in `env`). The value goes to sbx over stdin; storing
+ * it again under its `placeholder` replaces the value and keeps the placeholder. Returns the
+ * placeholder. `sbx rm` removes it with the sandbox (sbx 0.54).
+ */
+export async function setCustomSecret(
+  run: SbxRunner,
+  sandbox: string,
+  hosts: readonly string[],
+  env: string,
+  value: string,
+  placeholder?: string,
+): Promise<string> {
+  // A new one gets a placeholder from sbx. One that exists is replaced only under its own
+  // placeholder: without it, sbx 0.54 refuses a second secret for the same env.
+  const keep = placeholder ? ["--placeholder", placeholder] : [];
+  const result = await run(
+    ["secret", "set-custom", "--sandbox", sandbox, ...hosts.flatMap((host) => ["--host", host]), "--env", env, ...keep, "--value-stdin"],
+    { input: value },
+  );
+  if (result.code !== 0) throw new HostSbxError("sbx secret set-custom", result);
+  // sbx prints the generated placeholder on stdout or stderr depending on the terminal.
+  const reported = PLACEHOLDER.exec(`${result.stdout}\n${result.stderr}`)?.[0];
+  if (!reported) throw new Error(`sbx did not report the secret's placeholder: ${`${result.stdout} ${result.stderr}`.trim()}`);
+  return reported;
+}
+
+/**
+ * Stores the gateway's token for one sandbox; given the placeholder it has, stores it again under it
+ * (from the current Claude settings, before its Kubernetes front starts).
+ */
+export function setGatewaySecret(run: SbxRunner, sandbox: string, gateway: Gateway & { token: string }, placeholder?: string): Promise<string> {
+  return setCustomSecret(run, sandbox, gateway.secretHosts, "ANTHROPIC_AUTH_TOKEN", gateway.token, placeholder);
+}
+
+/**
  * Lets one sandbox use the gateway: a network rule for it and, with a token, a sandbox-scoped custom
- * secret whose placeholder is all the VM sees. The token goes to sbx over stdin. Returns the
- * placeholder, or null without a token. Both are scoped to the sandbox and `sbx rm` removes them
- * with it (checked with sbx 0.54), so there is no separate cleanup.
+ * secret whose placeholder is all the VM sees. Returns the placeholder, or null without a token.
+ * Both are scoped to the sandbox and `sbx rm` removes them with it (checked with sbx 0.54), so there
+ * is no separate cleanup.
  */
 export async function installGateway(run: SbxRunner, sandbox: string, gateway: Gateway): Promise<string | null> {
   await sbxOk(run, ["policy", "allow", "network", "--sandbox", sandbox, gateway.rule], `sbx policy allow ${gateway.rule}`);
   if (!gateway.token) return null;
-  const hosts = gateway.secretHosts.flatMap((host) => ["--host", host]);
-  const result = await run(
-    ["secret", "set-custom", "--sandbox", sandbox, ...hosts, "--env", "ANTHROPIC_AUTH_TOKEN", "--value-stdin"],
-    { input: gateway.token },
-  );
-  if (result.code !== 0) throw new HostSbxError("sbx secret set-custom", result);
-  // sbx prints the generated placeholder on stdout or stderr depending on the terminal.
-  const placeholder = PLACEHOLDER.exec(`${result.stdout}\n${result.stderr}`)?.[0];
-  if (!placeholder) throw new Error(`sbx did not report the gateway secret's placeholder: ${`${result.stdout} ${result.stderr}`.trim()}`);
-  return placeholder;
+  return setGatewaySecret(run, sandbox, { ...gateway, token: gateway.token });
+}
+
+/** The rules the plugin made for a host (`PluginRules`): the gateway's and the Kubernetes front's. */
+export function pluginRulesOf(record: { gatewayRule?: string | null; gatewayBaseUrl: string | null; kube?: { rule: string } | null }) {
+  return { gateway: gatewayRuleOf(record), kubernetes: record.kube?.rule ?? null };
 }

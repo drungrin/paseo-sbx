@@ -45,10 +45,10 @@ A second sidebar item, for every sandbox host of this daemon.
 
 - **In progress**: creations and Recreates under way, with their step and **Cancel**, and failed ones, with **Details** (where **Recreate** builds a failed Recreate's host again) and **Remove** for what is left.
 - **Hosts**: each sandbox host with its state (running, stopped, archived), **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**.
-- **Details**: the host's state, memory and CPUs, its agents (each with its version, on or off and why; a host created before the catalog shows "Claude (old base)"), "Newer versions available" when this release pins other versions than it was made with, image, the disk it adds on this host (its files' changes and its Docker volume), its sandbox name, staging clone and Paseo port, and five sections:
+- **Details**: the host's state, memory and CPUs, its agents (each with its version, on or off and why; a host created before the catalog shows "Claude (old base)"), "Newer versions available" when this release pins other versions than it was made with, image, the disk it adds on this host (its files' changes and its Docker volume), its sandbox name, staging clone and Paseo port, its Kubernetes contexts (see [Kubernetes](#kubernetes)), and five sections:
   - **Ports**: Paseo's own connection, which stays, and the ports you publish: a VM port on `127.0.0.1:<port you pick>` of this host, with **Open** and **Unpublish**.
   - **Agents**: the same agent cards as New sandbox workspace, to change the host's agents with **Recreate** (see [Recreate](#recreate)).
-  - **Network**: the destinations the VM may reach, by where each comes from (the agents' kits, the Claude gateway, the repository), **Allow a destination**, **Test access**, and what the VM tried to reach and was blocked, with **Allow**.
+  - **Network**: the destinations the VM may reach, by where each comes from (the agents' kits, the Claude gateway, the Kubernetes front, the repository), **Allow a destination**, **Test access**, and what the VM tried to reach and was blocked, with **Allow**.
   - **MCP**: the MCP servers registered for sandbox hosts, each on or off for the repository, whether it is loaded, and **Register a server**.
   - **Secrets**: the secrets that apply to the host (its own and the instance's global ones, by name), and a form to store one for this sandbox only.
 
@@ -118,6 +118,7 @@ Only these, each set from this host:
 - **Secrets as placeholders**: the VM sees a placeholder; sbx's proxy on this host swaps it for the real value in requests to the service's hosts, and only when the VM may reach them.
 - **MCP servers**: each sandbox has a fixed set, reached through sbx's MCP gateway on this host, which keeps their sign-in tokens and API keys. Its agents cannot add servers.
 - **Ports you publish**, on `127.0.0.1` only.
+- **Kubernetes**, on a host made with it: the API of the contexts chosen for its repository, through the host's front, with this host's credentials, which stay here (see [Kubernetes](#kubernetes)).
 
 There are no other mounts: your home, your Claude config and your other projects are not in the VM.
 
@@ -163,6 +164,20 @@ A host's agents are fixed when its VM is made. **Recreate**, in a host's **Agent
 
 If step 3 fails, or you **Cancel** it, what it made is taken away and the host is left failed, with its staging clone and the VM's commits in it: **Recreate** again from its **Details**, or **Remove** it. Only a host a Recreate left failed can be recreated: one that failed while being created or removed is finished with **Remove**.
 
+## Kubernetes
+
+A sandbox host can reach the clusters of this host's kubeconfig without their credentials entering the VM.
+
+- **Which contexts.** The Kubernetes settings choose them: on or off for every repository, the kubeconfig to read (else the daemon's `KUBECONFIG`, else `~/.kube/config`) and the contexts, with a repository's own choices over them (on or off, its contexts, a namespace per context, its default context, or none, so that kubectl without `--context` fails). There is no screen for them yet: they come from the old model's Kubernetes settings, which the upgrade converts.
+- **Made with the host.** A host whose repository has Kubernetes on when it is created (or recreated) gets kubectl (a small mixin the plugin builds with sbx, kubectl 1.36.7 pinned by digest), a port on this host's loopback for its front, a token, a sandbox-scoped secret whose placeholder stands for the token, and a network rule to the front. A host made without it gets it with **Recreate**, which keeps the port and makes a new token.
+- **The front.** While the host runs, the plugin serves its front on `127.0.0.1:<port>`; the VM reaches it at `host.docker.internal`, through sbx's proxy. The VM's kubeconfig (`~/.kube/paseo-sbx.json`, after the VM's own `~/.kube/config` in B's `KUBECONFIG`) points each context at the front and holds only the placeholder, as kubectl's `as:`. kubectl sends it as `Impersonate-User`; the proxy swaps it for the token; the front checks the token, takes the header off, and calls the cluster with this host's client certificate, token or user and password, checking its certificate. The cluster sees this host's identity: the agents cannot impersonate anyone.
+- **What the front lets through.** Only requests with the token, from no browser (`Origin`), to the context's API path (no `..`, `//` or encoded characters in it), with a fixed list of headers. The proxy writes the real value of any of the host's placeholders into any header, so a request whose headers hold the front's token or the Claude gateway's is refused; the gateway's secret is stored again from your Claude settings each time the front starts, so the front knows the token the proxy has, as long as they still name the gateway the host was made with: after a change of `ANTHROPIC_BASE_URL`, the host's Kubernetes stays off until you **Recreate** it. Streams go over WebSocket only: kubectl 1.30 or newer for `exec` and `attach`, and kubectl and the cluster at 1.31 or newer for `port-forward`; SPDY does not pass sbx's proxy, and the front says so.
+- **Watches.** sbx's proxy sends a response to the VM only in 4096-byte blocks, or when it ends, so a stream's last bytes wait there. The front ends client-go's informer watches shortly after their last event (or after 1.5 s with none), and client-go resumes them: `kubectl wait`, `rollout status`, `run -i` and `delete` work. `kubectl get -w` and `kubectl logs -f` still show their output late or not at all; use `kubectl wait`, or `kubectl logs` without `-f`.
+- **When it changes.** The front reads the kubeconfig and the settings each time the host starts, and again when the Kubernetes settings change, and writes the VM's kubeconfig then. A token file or certificate renewed on this host is used from then on.
+- **Not served.** Contexts that sign in with a command or an auth provider (EKS, GKE, kubelogin), and clusters behind a `proxy-url`: **Details** lists them with why. Clients that ignore `as:` cannot authenticate.
+
+The plugin reads the kubeconfig with this host's `kubectl`: without it, the front says so and serves nothing.
+
 ## Agents and their credentials
 
 - **Claude Code**: with a Claude gateway in your Claude settings whose token is in `env.ANTHROPIC_AUTH_TOKEN` (or that takes none), nothing more is needed. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Without a gateway, it uses an `anthropic` key: a global one of the sandbox hosts' instance, or one typed on its card for this sandbox only.
@@ -185,7 +200,7 @@ Versions before sandbox hosts (0.3.x) ran each agent through providers of their 
 - **The old model's folders** in `~/.local/state/paseo-sbx`: everything there except `hosts/`, which is the sandbox hosts' own. `cli-auth/` held the additional CLIs' shared sign-ins: sandbox hosts get their agents from kits with keys in sbx instead, so it can go too. The rest: `sbx/` is the old instance, `claude/` the old sandboxes' Claude config folders with their conversations, `homes/` the agents' shared homes, and `sandboxes/`, `catalog/`, `bin/`, `agents/`, `workspaces/`, `locks/`, `run/` and a few JSON files. Delete them once the old VMs are removed and that sandboxd is stopped.
 - **GSD Path**: if you used it, its `daemon.json` (`~/.gsd-path/daemon.json`) may still list old sandboxes' session folders under `session_dirs`; `~/.local/state/paseo-sbx/gsd-session-dirs.json` lists the ones the old plugin added. Remove those entries.
 
-**Settings** move to version 6 (version 4 dropped the old model's, version 5 keys network rules and MCP servers by repository, merging the lists of its worktrees, version 6 turns the additional CLIs into the agents new sandbox hosts start with: Claude, plus Codex where it was on, globally or for a repository), which keeps the Kubernetes settings (for when sandbox hosts get them) and the sandbox hosts' own. The other additional CLIs and where they kept their credential go. The old model's other settings go: routing, resources, mounts, forwarded variables, templates, MCP choices, alerts, GSD Path and **Keep idle agents' VMs running** (hours), which is not converted: the sandbox hosts' keep-alive starts at 30 minutes.
+**Settings** move to version 7 (version 4 dropped the old model's, version 5 keys network rules and MCP servers by repository, merging the lists of its worktrees, version 6 turns the additional CLIs into the agents new sandbox hosts start with: Claude, plus Codex where it was on, globally or for a repository, version 7 turns the Kubernetes settings into the sandbox hosts' own: see [Kubernetes](#kubernetes)), which keeps the sandbox hosts' settings. The other additional CLIs and where they kept their credential go. The old model's other settings go: routing, resources, mounts, forwarded variables, templates, MCP choices, alerts, GSD Path and **Keep idle agents' VMs running** (hours), which is not converted: the sandbox hosts' keep-alive starts at 30 minutes.
 
 ## Troubleshooting
 
@@ -203,7 +218,7 @@ Versions before sandbox hosts (0.3.x) ran each agent through providers of their 
 
 - Four agents: Claude Code, Codex, Pi and Google Antigravity, each through an API key, never a sign-in (Claude Code can use a Claude gateway instead). Not offered yet: Cursor (its kit would put the real key in the VM), Kiro (it signs in inside the VM), OpenCode (it needs a choice among its seven providers) and GitHub Copilot (its CLI checks its token on `api.github.com`, which needs a `github` binding as well as the `copilot` one). A host keeps the agents (and versions) it was created with until you **Recreate** it, which loses the VM's uncommitted work, B's agents and history, and the host's own secrets. Hosts created before the catalog keep sbx's Claude workload until then. No templates yet.
 - The native app shows each agent's initial instead of its logo (its images do not draw SVG).
-- Kubernetes contexts are not available in sandbox hosts yet; their settings are kept for when they are.
+- Kubernetes has no settings screen yet, and serves contexts that sign in with a certificate, a token or a user and password only (see [Kubernetes](#kubernetes)).
 - Removed and stopped sandbox hosts stay in the app as offline hosts with a History banner until you remove them there, and a host keeps the label it had when the app first saw it ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Each running sandbox host is a VM with its own memory, and its disks are files on this host that grow as it writes: **Remove** gives the space back. **Details** shows what each takes.
 - Linux only.

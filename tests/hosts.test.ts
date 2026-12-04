@@ -26,7 +26,8 @@ import {
   setInstanceReady,
 } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
-import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, unpublishHostPort } from "../server/hosts/dashboard";
+import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
+import { ensureKubectlKit } from "../server/hosts/kube-kit";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
@@ -45,7 +46,9 @@ import {
   type HostsApi,
 } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
-import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
+import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
+import { KubeFronts } from "../server/hosts/kubernetes";
+import type { KubernetesChoice } from "../shared/kubernetes";
 import { bindingsFile } from "../server/hosts/bindings";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm, saveSandboxCommits } from "../server/hosts/staging";
@@ -82,6 +85,7 @@ function makeRepo(dir: string): string {
 }
 
 const ok = (stdout = "", stderr = ""): SbxResult => ({ code: 0, stdout, stderr });
+const NO_PLUGIN_RULES = { gateway: null, kubernetes: null };
 
 function record(overrides: Partial<HostRecord> = {}): HostRecord {
   return {
@@ -98,6 +102,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     cpus: null,
     registrationId: null,
     serverId: null,
+    kube: null,
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
     gatewayRule: null,
@@ -514,7 +519,7 @@ describe("network", () => {
         { scope: "global", resource_type: "network", decision: "deny", resources: ["**"] },
       ]),
       "s",
-      "172.17.0.1:8317",
+      { gateway: "172.17.0.1:8317", kubernetes: null },
     );
     expect(rules).toEqual([
       { resource: "api.anthropic.com:443", source: "kit" },
@@ -522,6 +527,21 @@ describe("network", () => {
       { resource: "172.17.0.1:8317", source: "gateway" },
       { resource: "registry.npmjs.org:443", source: "repository" },
     ]);
+  });
+
+  it("tells the Kubernetes front's rule apart, and never removes it as a repository rule", async () => {
+    const plugin = { gateway: null, kubernetes: "localhost:47000" };
+    expect(sandboxRules(listed([added("localhost:47000"), added("x.example")]), "s", plugin)).toEqual([
+      { resource: "localhost:47000", source: "kubernetes" },
+      { resource: "x.example", source: "repository" },
+    ]);
+    const calls: string[] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args.join(" "));
+      return args[1] === "ls" ? ok(listed([added("localhost:47000"), added("x.example")])) : ok();
+    };
+    expect(await reconcileSandboxRules(run, "s", [], plugin)).toEqual({ added: [], removed: ["x.example"] });
+    expect(calls).not.toContain("policy rm network --sandbox s --resource localhost:47000 -f");
   });
 
   it("adds the repository's missing rules and removes the ones it dropped, one per resource", async () => {
@@ -532,16 +552,16 @@ describe("network", () => {
       if (args[1] === "rm") return { code: 1, stdout: "", stderr: "error: remove network rule: remove-resource: not found" };
       return ok();
     };
-    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], "localhost:4000");
+    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], { gateway: "localhost:4000", kubernetes: null });
     expect(changed).toEqual({ added: ["*.npmjs.org"], removed: ["old.example"] });
     expect(calls).toEqual([
       "policy ls s --json",
       "policy rm network --sandbox s --resource old.example -f",
       "policy allow network --sandbox s *.npmjs.org",
     ]);
-    await expect(reconcileSandboxRules(run, "s", ["a b"], null)).rejects.toThrow(/not a network rule/);
+    await expect(reconcileSandboxRules(run, "s", ["a b"], NO_PLUGIN_RULES)).rejects.toThrow(/not a network rule/);
     // sbx would read it as an option.
-    await expect(reconcileSandboxRules(run, "s", ["--sandbox=other"], null)).rejects.toThrow(/not a network rule/);
+    await expect(reconcileSandboxRules(run, "s", ["--sandbox=other"], NO_PLUGIN_RULES)).rejects.toThrow(/not a network rule/);
   });
 
   it("removes the dropped rules even when sbx refuses a new one", async () => {
@@ -552,14 +572,14 @@ describe("network", () => {
       if (args[1] === "allow") return { code: 1, stdout: "", stderr: "error: invalid resource" };
       return ok();
     };
-    await expect(reconcileSandboxRules(run, "s", ["refused.example"], null)).rejects.toThrow(/invalid resource/);
+    await expect(reconcileSandboxRules(run, "s", ["refused.example"], NO_PLUGIN_RULES)).rejects.toThrow(/invalid resource/);
     expect(calls).toContain("policy rm network --sandbox s --resource old.example -f");
   });
 
   it("reports a removal sbx refuses for another reason", async () => {
     const run: SbxRunner = async (args) =>
       args[1] === "ls" ? ok(listed([added("old.example")])) : { code: 1, stdout: "", stderr: "error: sandboxd is not running" };
-    await expect(reconcileSandboxRules(run, "s", [], null)).rejects.toThrow(/sandboxd is not running/);
+    await expect(reconcileSandboxRules(run, "s", [], NO_PLUGIN_RULES)).rejects.toThrow(/sandboxd is not running/);
   });
 
   it("checks access and reads the blocked destinations of sbx 0.54", async () => {
@@ -967,6 +987,7 @@ describe("dashboard", () => {
         { hostIp: "127.0.0.1", hostPort: 46891, sandboxPort: 3000, protocol: "tcp4", paseo: false },
       ],
       problems: [],
+      kubernetes: null,
     });
     // Only listing commands: none of them starts a stopped VM.
     expect(calls.map((args) => args[0]).sort()).toEqual(["df", "inspect", "ls"]);
@@ -1376,6 +1397,7 @@ describe("provisioning", () => {
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
+  let kubeChoice: KubernetesChoice;
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
@@ -1391,6 +1413,7 @@ describe("provisioning", () => {
     // sbx 0.54 sets each declared credential's mode, `none` without one.
     credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
     guestConfig = null;
+    kubeChoice = { enabled: false, contexts: [], namespaces: {}, current: null, noDefault: false, kubeconfig: "" };
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
       if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
@@ -1458,6 +1481,8 @@ describe("provisioning", () => {
       waitHealthy: async () => undefined,
       networkRules: async () => [],
       mcpServers: async () => [],
+      kubeChoice: async () => kubeChoice,
+      fronts: new KubeFronts({ paths, run: (args: string[], options?: RunOptions) => deps.run(args, options), readGateway: () => deps.readGateway(), kubeChoice: async () => kubeChoice }),
       onlineTimeoutMs: 1500,
     };
   });
@@ -1504,6 +1529,57 @@ describe("provisioning", () => {
     ]);
     expect(readRecord(paths, name)?.state).toBe("active");
     expect(daemons.start).toHaveBeenCalledOnce();
+  });
+
+  describe("Kubernetes", () => {
+    beforeEach(() => {
+      inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+      kubeChoice = { ...kubeChoice, enabled: true };
+      let next = 41234;
+      deps.freePort = async () => next++;
+    });
+
+    it("gives a host of a repository with Kubernetes the kubectl kit, its front's token, secret, rule and port", async () => {
+      const created = await createHost(deps, hostsApi, { source: repo });
+      const { name, port } = created.record;
+      const create = calls.find((args) => args[0] === "create")!;
+      expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref, ensureKubectlKit(paths.root)]);
+      const kube = created.record.kube!;
+      expect(kube).toEqual({ port: 41235, placeholder: "sbx-cs-PH1", rule: "localhost:41235" });
+      expect(kube.port).not.toBe(port);
+      expect(calls).toContainEqual(["secret", "set-custom", "--sandbox", name, "--host", "host.docker.internal", "--host", "localhost", "--env", "PASEO_SBX_KUBE_TOKEN", "--value-stdin"]);
+      expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "localhost:41235"]);
+      const token = join(paths.root, "kube", `${name}.token`);
+      expect(statSync(token).mode & 0o777).toBe(0o600);
+      expect(calls.flat().join(" ")).not.toContain(readFileSync(token, "utf8").trim());
+      // Its port is held for it like a published one, its own host's included.
+      expect(reservedPorts(listRecords(paths), name).has(41235)).toBe(true);
+
+      // Recreate keeps the port and makes a new token; Remove takes the token away.
+      const before = readFileSync(token, "utf8");
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+      const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      expect(after.kube).toEqual(kube);
+      expect(readFileSync(token, "utf8")).not.toBe(before);
+      kubeChoice = { ...kubeChoice, enabled: false };
+      expect((await recreateHost(deps, hostsApi, name, { agents: ["claude"] })).kube).toBeNull();
+      expect(existsSync(token)).toBe(false);
+      kubeChoice = { ...kubeChoice, enabled: true };
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      expect(existsSync(token)).toBe(true);
+      await removeHost(deps, hostsApi, name);
+      expect(existsSync(token)).toBe(false);
+    });
+
+    it("leaves a host of a repository without Kubernetes as it was", async () => {
+      kubeChoice = { ...kubeChoice, enabled: false };
+      const created = await createHost(deps, hostsApi, { source: repo });
+      expect(created.record.kube).toBeNull();
+      const create = calls.find((args) => args[0] === "create")!;
+      expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref]);
+      expect(calls.flat()).not.toContain("PASEO_SBX_KUBE_TOKEN");
+    });
   });
 
   describe("agents", () => {

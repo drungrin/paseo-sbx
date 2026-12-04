@@ -1,7 +1,7 @@
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Text } from "react-native";
-import { CANCELLING, CAPTURING_COMMITS, type HostRecord, type ListedHost } from "../shared/hosts";
+import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
 import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
@@ -233,6 +233,28 @@ function PortsSection({ record, theme, onClose }: { record: ListedHost; theme: T
   );
 }
 
+/** A host's Kubernetes front: the contexts its VM reaches through it, the ones it cannot serve, and why. */
+function KubernetesNote({ record, view, theme }: { record: ListedHost; view: HostDetails["kubernetes"]; theme: Theme }) {
+  if (!view) {
+    return <Note theme={theme}>{`Kubernetes: its front (127.0.0.1:${record.kube!.port}) runs while the host does.`}</Note>;
+  }
+  const lines = [
+    view.state === "starting"
+      ? "Kubernetes: the front is starting."
+      : view.contexts.length + view.skipped.length === 0
+        ? `Kubernetes: its front on 127.0.0.1:${view.port} serves no context.`
+        : `Kubernetes, through its front on 127.0.0.1:${view.port}:`,
+    ...view.contexts.map((context) => `• ${context.name}${context.namespace ? ` (${context.namespace})` : ""}`),
+    ...view.skipped.map((context) => `• ${context.name} left out: ${context.reason}`),
+  ];
+  return (
+    <>
+      <Note theme={theme}>{lines.join("\n")}</Note>
+      {view.error ? <Note tone={view.state === "failed" ? "danger" : "warning"} theme={theme}>{view.error}</Note> : null}
+    </>
+  );
+}
+
 /** One sandbox host as sbx sees it now (status, resources, image, disk), and its sections. */
 function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
   const details = useHostDetails(record.name);
@@ -301,6 +323,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
           Disk is what this sandbox adds on this host: its files' changes and its Docker volume. The image is shared by every
           sandbox host.
         </Note>
+        {record.kube ? <KubernetesNote record={record} view={data?.kubernetes ?? null} theme={theme} /> : null}
         {record.error ? <Note tone="danger" theme={theme}>{record.error}</Note> : null}
         {(data?.problems ?? []).map((problem) => (
           <Note key={problem} tone="warning" theme={theme}>

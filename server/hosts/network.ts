@@ -2,7 +2,13 @@ import { NETWORK_RULE } from "../../shared/settings";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 
 /** Where a sandbox's allow rule comes from. */
-export type RuleSource = "kit" | "gateway" | "repository";
+export type RuleSource = "kit" | "gateway" | "kubernetes" | "repository";
+
+/** The rules the plugin itself made for a host, which its repository's rules leave alone. */
+export interface PluginRules {
+  gateway: string | null;
+  kubernetes: string | null;
+}
 
 export interface SandboxRule {
   resource: string;
@@ -19,11 +25,11 @@ interface ListedRule {
 
 /**
  * The allow rules scoped to one sandbox, by source: the kit's own (sbx provisions them at create
- * and refuses to remove them), the gateway's (`gatewayRule`, added by the plugin at create), and
- * the rest, which the plugin adds from the repository's rules. One rule per resource: sbx splits a
- * comma-separated allow into one rule each.
+ * and refuses to remove them), the gateway's and the Kubernetes front's (added by the plugin at
+ * create), and the rest, which the plugin adds from the repository's rules. One rule per resource:
+ * sbx splits a comma-separated allow into one rule each.
  */
-export function sandboxRules(stdout: string, sandbox: string, gatewayRule: string | null): SandboxRule[] {
+export function sandboxRules(stdout: string, sandbox: string, plugin: PluginRules): SandboxRule[] {
   const parsed = JSON.parse(stdout || "{}") as { rules?: ListedRule[] };
   if (!Array.isArray(parsed.rules)) throw new Error("sbx policy ls returned no rules list");
   const rules: SandboxRule[] = [];
@@ -31,27 +37,28 @@ export function sandboxRules(stdout: string, sandbox: string, gatewayRule: strin
     if (rule.scope !== `sandbox:${sandbox}` || rule.decision !== "allow" || rule.resource_type !== "network") continue;
     const kit = rule.provenance?.created_via === "provisioned";
     for (const resource of rule.resources ?? []) {
-      rules.push({ resource, source: kit ? "kit" : resource === gatewayRule ? "gateway" : "repository" });
+      const source = kit ? "kit" : resource === plugin.gateway ? "gateway" : resource === plugin.kubernetes ? "kubernetes" : "repository";
+      rules.push({ resource, source });
     }
   }
   return rules;
 }
 
-export async function listSandboxRules(run: SbxRunner, sandbox: string, gatewayRule: string | null): Promise<SandboxRule[]> {
-  return sandboxRules(await sbxOk(run, ["policy", "ls", sandbox, "--json"], "sbx policy ls"), sandbox, gatewayRule);
+export async function listSandboxRules(run: SbxRunner, sandbox: string, plugin: PluginRules): Promise<SandboxRule[]> {
+  return sandboxRules(await sbxOk(run, ["policy", "ls", sandbox, "--json"], "sbx policy ls"), sandbox, plugin);
 }
 
 /**
  * Brings a sandbox's repository rules to `wanted`: adds the missing ones, removes the ones the
- * repository no longer has. The kit's and the gateway's rules are left alone. Returns what changed.
+ * repository no longer has. The kit's and the plugin's own rules are left alone. Returns what changed.
  */
 export async function reconcileSandboxRules(
   run: SbxRunner,
   sandbox: string,
   wanted: readonly string[],
-  gatewayRule: string | null,
+  plugin: PluginRules,
 ): Promise<{ added: string[]; removed: string[] }> {
-  const current = await listSandboxRules(run, sandbox, gatewayRule);
+  const current = await listSandboxRules(run, sandbox, plugin);
   const present = new Set(current.map((rule) => rule.resource));
   const repository = current.filter((rule) => rule.source === "repository").map((rule) => rule.resource);
   const added = [...new Set(wanted)].filter((resource) => !present.has(resource));
@@ -88,10 +95,10 @@ export async function applyRepositoryRules(
   run: SbxRunner,
   sandbox: string,
   wanted: readonly string[],
-  gatewayRule: string | null,
+  plugin: PluginRules,
 ): Promise<{ added: string[]; removed: string[] }> {
   try {
-    const changed = await reconcileSandboxRules(run, sandbox, wanted, gatewayRule);
+    const changed = await reconcileSandboxRules(run, sandbox, wanted, plugin);
     applyErrors.delete(sandbox);
     return changed;
   } catch (error) {

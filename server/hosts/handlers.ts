@@ -31,7 +31,7 @@ import {
 import { getOperationRpc } from "../../shared/operations";
 import { getOperation, runOperation } from "../operations";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
-import { gatewayRuleOf } from "./gateway";
+import { pluginRulesOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
 import type { HostObserver } from "./observer";
@@ -177,12 +177,15 @@ export function registerHostHandlers(
   server.handle(hostNetworkRpc, async ({ name }) => {
     const record = existingRecord(deps, name);
     const [rules, blocked] = await Promise.all([
-      listSandboxRules(deps.run, name, gatewayRuleOf(record)),
+      listSandboxRules(deps.run, name, pluginRulesOf(record)),
       blockedDestinations(deps.run, name),
     ]);
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
-  server.handle(hostDetailsRpc, async ({ name }) => hostDetails(deps.run, existingRecord(deps, name)));
+  server.handle(hostDetailsRpc, async ({ name }) => ({
+    ...(await hostDetails(deps.run, existingRecord(deps, name))),
+    kubernetes: deps.fronts.view(name),
+  }));
   // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
   // The record keeps what is published, so the port stays the host's while it is stopped.
   server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>
@@ -269,7 +272,7 @@ export async function reconcileNetwork(
     try {
       const repository = await repositoryOf(deps.paths, record);
       if (repositories && !repositories.has(repository) && !rulesApplyError(record.name)) continue;
-      const changed = await applyRepositoryRules(deps.run, record.name, rules(repository), gatewayRuleOf(record));
+      const changed = await applyRepositoryRules(deps.run, record.name, rules(repository), pluginRulesOf(record));
       if (changed.added.length + changed.removed.length > 0) {
         console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
       }

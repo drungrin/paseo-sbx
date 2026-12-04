@@ -98,6 +98,7 @@ export async function hostDetails(run: SbxRunner, record: HostRecord): Promise<H
     disk: disk && (disk.filesystemBytes !== null || disk.dockerBytes !== null) ? disk : null,
     ports: entry ? portsOf(entry, record) : [],
     problems,
+    kubernetes: null,
   };
 }
 
@@ -112,13 +113,15 @@ export interface KeptPort {
 }
 
 /**
- * The host ports other sandbox hosts hold, whatever their state: B's own (`port`) and the ones
- * published for them (`ports`). Free while such a host is stopped, but taken by another one they
+ * The host ports other sandbox hosts hold, whatever their state: B's own (`port`), the ones
+ * published for them (`ports`) and their Kubernetes front's (every host's, `except` included). Free while such a host is stopped, but taken by another one they
  * would keep it from coming back as it was on Start.
  */
 export function reservedPorts(records: readonly HostRecord[], except?: string): Set<number> {
   const reserved = new Set<number>();
   for (const record of records) {
+    // Its Kubernetes front's port, its own host's included: no VM port is published on it.
+    if (record.kube) reserved.add(record.kube.port);
     if (record.name === except) continue;
     reserved.add(record.port);
     for (const kept of record.ports) reserved.add(kept.hostPort);

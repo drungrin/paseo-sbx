@@ -58,6 +58,14 @@ export const hostRecordSchema = z.object({
    */
   memoryMiB: z.number().int().nullable().default(null),
   cpus: z.number().int().nullable().default(null),
+  /**
+   * Kubernetes through the host's front (`server/hosts/kubernetes.ts`), when its VM was made with
+   * it: the loopback port the front listens on (held like `ports`), the placeholder sbx's proxy
+   * swaps for the front's token in the VM kubeconfig's `as:` (not a secret: the token stays in a
+   * file of its own on this host), and the network rule letting the VM reach the front. Recreate
+   * keeps the port and makes a new token.
+   */
+  kube: z.object({ port: z.number().int(), placeholder: z.string(), rule: z.string() }).nullable().default(null),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
@@ -227,7 +235,7 @@ export const hostBranchesRpc = defineRpc({
   }),
 });
 
-const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "repository"]) });
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "kubernetes", "repository"]) });
 
 /**
  * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to
@@ -407,6 +415,19 @@ const hostPortSchema = z.object({
 });
 export type HostPort = z.infer<typeof hostPortSchema>;
 
+/** A sandbox host's Kubernetes front as it serves now (`server/hosts/kubernetes.ts`). */
+const kubernetesViewSchema = z.object({
+  state: z.enum(["starting", "ready", "failed"]),
+  /** The loopback port it listens on. */
+  port: z.number().int(),
+  /** The contexts the VM's kubeconfig has, and where the VM reaches each. */
+  contexts: z.array(z.object({ name: z.string(), namespace: z.string().nullable(), url: z.string() })),
+  /** Chosen contexts it cannot serve, with why. */
+  skipped: z.array(z.object({ name: z.string(), reason: z.string() })),
+  error: z.string().nullable(),
+});
+export type KubernetesView = z.infer<typeof kubernetesViewSchema>;
+
 const hostDetailsSchema = z.object({
   /** Whether sbx has the sandbox; null when `sbx ls` could not tell. */
   exists: z.boolean().nullable(),
@@ -422,6 +443,8 @@ const hostDetailsSchema = z.object({
   ports: z.array(hostPortSchema),
   /** sbx calls that failed: their part of the view is empty. */
   problems: z.array(z.string()),
+  /** Its Kubernetes front, while its B runs; null otherwise (and for a host made without Kubernetes). */
+  kubernetes: kubernetesViewSchema.nullable().default(null),
 });
 export type HostDetails = z.infer<typeof hostDetailsSchema>;
 

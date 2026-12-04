@@ -6,7 +6,7 @@ import { baseName, errorMessage } from "./format";
 import { Actions, Button, Field, ListRow, Note, Section, text, type Theme } from "./kit";
 import { useCheckHostAccess, useHostNetwork, useRepositoryRules } from "./host-queries";
 
-const SOURCE_LABEL = { kit: "Agent kit", gateway: "Claude gateway", repository: "Repository" } as const;
+const SOURCE_LABEL = { kit: "Agent kit", gateway: "Claude gateway", kubernetes: "Kubernetes front", repository: "Repository" } as const;
 
 /**
  * A sandbox host's network: what it may reach (the kit's rules, the Claude gateway, the rules of

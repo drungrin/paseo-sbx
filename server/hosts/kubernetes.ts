@@ -1,0 +1,249 @@
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HostRecord, KubernetesView } from "../../shared/hosts";
+import type { KubernetesChoice } from "../../shared/kubernetes";
+import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
+import { setCustomSecret, setGatewaySecret, type Gateway } from "./gateway";
+import { KubeFront } from "./kube-front";
+import { guestKubeconfig, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
+import type { HostPaths } from "./paths";
+import { readRecord } from "./records";
+import { repositoryOf } from "./repository";
+import { sbxOk, type SbxRunner } from "./sbx";
+
+/**
+ * Kubernetes in sandbox hosts (K2): each host made with it has a front on this host's loopback
+ * (`kube-front.ts`) that its VM reaches through sbx's proxy, and a kubeconfig in the VM that points
+ * at the front and holds only a placeholder. The host's credentials stay here.
+ *
+ * - At creation (and Recreate) the host gets a loopback port, a token (in a file of its own, never in
+ *   the record), a sandbox-scoped custom secret whose placeholder stands for the token, and a
+ *   network rule to the front (`installKube`).
+ * - The front runs while the host's B does (`KubeFronts`, started and stopped with it). Each time it
+ *   starts, and when the Kubernetes settings change, it reads this host's kubeconfig again, stores
+ *   the sandbox's Claude gateway token again from the current Claude settings (so the token it
+ *   refuses to forward is the one the proxy has), and writes the VM's kubeconfig.
+ */
+
+const ENV = "PASEO_SBX_KUBE_TOKEN";
+const HOSTS = ["host.docker.internal", "localhost"];
+
+function tokenFile(paths: HostPaths, name: string): string {
+  return join(paths.root, "kube", `${name}.token`);
+}
+
+function readToken(paths: HostPaths, name: string): string {
+  try {
+    return readFileSync(tokenFile(paths, name), "utf8").trim();
+  } catch {
+    throw new Error("the front's token is missing on this host: Recreate the host to make a new one");
+  }
+}
+
+export function removeKubeToken(paths: HostPaths, name: string): void {
+  rmSync(tokenFile(paths, name), { force: true });
+}
+
+/**
+ * Gives a sandbox its front's credentials: a new token (a file only this user reads), its
+ * sandbox-scoped custom secret, and the network rule to the front's port (`localhost:<port>` in
+ * sbx's policy, `host.docker.internal` in the VM). Returns what the record keeps.
+ */
+export async function installKube(run: SbxRunner, paths: HostPaths, name: string, port: number): Promise<NonNullable<HostRecord["kube"]>> {
+  const token = randomBytes(24).toString("base64url");
+  const file = tokenFile(paths, name);
+  mkdirSync(join(paths.root, "kube"), { recursive: true, mode: 0o700 });
+  chmodSync(join(paths.root, "kube"), 0o700);
+  writeFileSync(file, `${token}\n`, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  const placeholder = await setCustomSecret(run, name, HOSTS, ENV, token);
+  const rule = `localhost:${port}`;
+  await sbxOk(run, ["policy", "allow", "network", "--sandbox", name, rule], `sbx policy allow ${rule}`);
+  return { port, placeholder, rule };
+}
+
+export interface KubeDeps {
+  paths: HostPaths;
+  run: SbxRunner;
+  readGateway: () => Gateway | null;
+  /** A repository's Kubernetes choices (plugin settings), by repository key. */
+  kubeChoice: (repository: string) => Promise<KubernetesChoice>;
+  readKubeconfig?: (file: string) => Promise<KubeDoc>;
+}
+
+interface Running {
+  front: KubeFront;
+  port: number;
+  /** False until the front holds its port: each refresh tries again (another process may have had it). */
+  listening: boolean;
+  /** Bumped by each refresh and by stop: a refresh that is no longer the latest leaves no trace. */
+  generation: number;
+  queue: Promise<void>;
+  view: KubernetesView;
+}
+
+/**
+ * The fronts of the hosts whose B runs. `start` and `stop` follow B (`HostDaemons`); `refreshAll`
+ * applies changed Kubernetes settings to the running ones.
+ */
+export class KubeFronts {
+  private readonly running = new Map<string, Running>();
+
+  constructor(
+    private readonly deps: KubeDeps,
+    private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
+  ) {}
+
+  /** Starts a host's front (nothing for a host made without Kubernetes, or one already running). */
+  start(record: HostRecord): void {
+    if (!record.kube || this.running.has(record.name)) return;
+    const front = new KubeFront(record.kube.port);
+    const entry: Running = {
+      front,
+      port: record.kube.port,
+      listening: false,
+      generation: 0,
+      queue: Promise.resolve(),
+      view: { state: "starting", port: record.kube.port, contexts: [], skipped: [], error: null },
+    };
+    this.running.set(record.name, entry);
+    entry.queue = this.refresh(record.name, entry);
+  }
+
+  stop(name: string): void {
+    const entry = this.running.get(name);
+    if (!entry) return;
+    this.running.delete(name);
+    entry.generation += 1;
+    void entry.front.close();
+  }
+
+  stopAll(): void {
+    for (const name of [...this.running.keys()]) this.stop(name);
+  }
+
+  /** The running fronts read their settings and this host's kubeconfig again. */
+  refreshAll(): void {
+    for (const [name, entry] of this.running) {
+      entry.queue = entry.queue.then(() => this.refresh(name, entry));
+    }
+  }
+
+  /** What a host's front serves now; null while it is not running. */
+  view(name: string): KubernetesView | null {
+    return this.running.get(name)?.view ?? null;
+  }
+
+  /** Resolves once the host's front has applied what it was asked so far (for tests). */
+  settled(name: string): Promise<void> {
+    return this.running.get(name)?.queue ?? Promise.resolve();
+  }
+
+  private fail(entry: Running, error: string): void {
+    entry.front.configure(null, `Kubernetes is not available in this sandbox: ${error}`);
+    entry.view = { ...entry.view, state: "failed", contexts: [], skipped: [], error };
+  }
+
+  private async refresh(name: string, entry: Running): Promise<void> {
+    const generation = ++entry.generation;
+    const current = () => this.running.get(name) === entry && entry.generation === generation;
+    try {
+      if (!entry.listening) {
+        await entry.front.listen().catch((error: unknown) => {
+          throw new Error(`cannot listen on 127.0.0.1:${entry.port}: ${error instanceof Error ? error.message : error}`);
+        });
+        entry.listening = true;
+        // Stopped while it got the port: let it go again.
+        if (this.running.get(name) !== entry) {
+          void entry.front.close();
+          return;
+        }
+      }
+      const record = readRecord(this.deps.paths, name);
+      if (!record?.kube) throw new Error("the host has no Kubernetes front any more");
+      const token = readToken(this.deps.paths, name);
+      const secrets = [token, ...(await this.gatewayToken(record))];
+      const choice = await this.deps.kubeChoice(await repositoryOf(this.deps.paths, record));
+      let doc: KubeDoc = {};
+      if (choice.contexts.length > 0) {
+        const read = this.deps.readKubeconfig ?? ((file: string) => readHostKubeconfig(file));
+        doc = await read(hostKubeconfigPath(choice.kubeconfig));
+      }
+      const guest = guestKubeconfig(doc, {
+        names: choice.contexts,
+        port: record.kube.port,
+        token,
+        placeholder: record.kube.placeholder,
+        namespaces: choice.namespaces,
+        current: choice.current,
+        noDefault: choice.noDefault,
+      });
+      const routes = new Map<string, Upstream>();
+      const skipped = [...guest.skipped];
+      const contexts = guest.contexts.filter((context) => {
+        try {
+          routes.set(context.id, upstreamOf(doc, context.name));
+          return true;
+        } catch (error) {
+          skipped.push({ name: context.name, reason: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+      });
+      if (contexts.length < guest.contexts.length) {
+        const kept = new Set(contexts.map((context) => context.name));
+        const config = guest.config as { contexts: { name: string }[]; clusters: { name: string }[]; "current-context"?: string };
+        config.contexts = config.contexts.filter((entry) => kept.has(entry.name));
+        config.clusters = config.clusters.filter((entry) => kept.has(entry.name));
+        if (config["current-context"] && !kept.has(config["current-context"])) delete config["current-context"];
+      }
+      if (!current()) return;
+      // Serving first: a kubectl that reads the new file finds its routes.
+      entry.front.configure({ token, secrets, routes });
+      await sbxOk(
+        this.deps.run,
+        ["exec", "-i", name, "sh", "-c", `umask 077; mkdir -p "$(dirname '${GUEST_KUBECONFIG}')"; cat > '${GUEST_KUBECONFIG}'`],
+        "write the VM's kubeconfig",
+        { input: `${JSON.stringify(guest.config, null, 2)}\n`, timeoutMs: 120_000 },
+      );
+      if (!current()) return;
+      entry.view = {
+        state: "ready",
+        port: entry.port,
+        contexts: contexts.map((context) => ({
+          name: context.name,
+          namespace: context.namespace,
+          url: `http://host.docker.internal:${entry.port}/c/${context.id}`,
+        })),
+        skipped,
+        error: choice.enabled ? null : "Kubernetes is off for this host's repository: its VM gets no context",
+      };
+    } catch (error) {
+      if (!current()) return;
+      const why = error instanceof Error ? error.message : String(error);
+      this.log(`${name}: Kubernetes front: ${why}`);
+      this.fail(entry, why);
+    }
+  }
+
+  /**
+   * The sandbox's Claude gateway token, stored again from the current Claude settings: the proxy
+   * then writes in the token the front checks for. None for a host without one.
+   */
+  private async gatewayToken(record: HostRecord): Promise<string[]> {
+    if (!record.gatewayPlaceholder) return [];
+    const gateway = this.deps.readGateway();
+    if (!gateway?.token) {
+      throw new Error("the host's Claude gateway has no token in the Claude settings now, so the front cannot tell it from a request: restore it, then stop and start the host, or Recreate it");
+    }
+    // Stored for another gateway's hosts, the secret would no longer reach the one B calls.
+    if (gateway.baseUrl !== record.gatewayBaseUrl) {
+      throw new Error("the Claude gateway in the Claude settings changed since the host was made, so the front cannot tell its token from a request: Recreate the host");
+    }
+    const placeholder = await setGatewaySecret(this.deps.run, record.name, { ...gateway, token: gateway.token }, record.gatewayPlaceholder);
+    if (placeholder !== record.gatewayPlaceholder) {
+      throw new Error("sbx gave the Claude gateway's secret a new placeholder: Recreate the host");
+    }
+    return [gateway.token];
+  }
+}
