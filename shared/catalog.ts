@@ -37,6 +37,15 @@ export function catalogAgent(id: string): CatalogAgent | undefined {
   return CATALOG.find((agent) => agent.id === id);
 }
 
+/**
+ * The domains a service's key is approved for: those of every catalog agent of that service (Claude
+ * and Pi share `anthropic`). The binding holds for the whole sbx instance, so it is the same whichever
+ * of them a sandbox has.
+ */
+export function serviceDomains(service: string): string[] {
+  return [...new Set(CATALOG.flatMap((agent) => (agent.credential?.service === service ? agent.credential.apiKeyDomains : [])))];
+}
+
 /** The catalog's agents among `ids`, in catalog order, each once. */
 export function knownMix(ids: readonly string[]): string[] {
   return CATALOG.filter((agent) => ids.includes(agent.id)).map((agent) => agent.id);

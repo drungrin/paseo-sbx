@@ -1,4 +1,4 @@
-import { CATALOG, catalogAgent, DEFAULT_MIX, type CatalogAgent } from "../../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, serviceDomains, type CatalogAgent } from "../../shared/catalog";
 import type { HostRecord } from "../../shared/hosts";
 import type { ApiKeyApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
@@ -34,10 +34,7 @@ export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): stri
  * kit's network policy allows, so this widens no sandbox's reach.
  */
 export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
-  return servicesOf(mix, gateway).map((service) => ({
-    service,
-    domains: [...new Set(CATALOG.flatMap((agent) => (agent.credential?.service === service ? agent.credential.apiKeyDomains : [])))],
-  }));
+  return servicesOf(mix, gateway).map((service) => ({ service, domains: serviceDomains(service) }));
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */

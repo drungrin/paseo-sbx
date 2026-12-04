@@ -1,10 +1,11 @@
 import { Image, Platform, Pressable, Text, View } from "react-native";
-import { CATALOG, logoUri, type CatalogAgent } from "../shared/catalog";
+import { CATALOG, logoUri, serviceDomains, type CatalogAgent } from "../shared/catalog";
 import { claudeBlocked, hasGateway, type AgentCredentials } from "./agent-credentials";
 import { Disclosure, Field, surface, text, tint, toneColor, type Theme, type Tone } from "./kit";
 
+/** The domains choosing the agent approves its key for: its service's, as the plugin binds them. */
 function hostsOf(agent: CatalogAgent): string {
-  return agent.credential!.apiKeyDomains.join(" and ");
+  return serviceDomains(agent.credential!.service).join(" and ");
 }
 
 /** How an agent will get its credential, in words and a tone: what the card says under its name. */

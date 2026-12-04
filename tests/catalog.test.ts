@@ -7,7 +7,7 @@ import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
 import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
-import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
+import { CATALOG, catalogAgent, knownMix, logoUri, serviceDomains, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
 const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
@@ -115,6 +115,8 @@ describe("agents of a host", () => {
     // With the gateway, Claude needs no key; Pi still does.
     expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([anthropic]);
     expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
+    // What the cards say a choice approves is what it binds.
+    expect(serviceDomains("anthropic")).toEqual(anthropic.domains);
     expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
     expect(servicesOf(mixOf(["claude", "pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
     expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
