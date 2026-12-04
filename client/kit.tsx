@@ -361,14 +361,14 @@ export function Meter({
 }
 
 /** The notes behind a screen's figures, folded until asked for. */
-export function Disclosure({ title, notes, theme }: ThemeProps & { title: string; notes: readonly string[] }) {
+export function Disclosure({ title, label, notes, theme }: ThemeProps & { title: string; label?: string; notes: readonly string[] }) {
   const [open, setOpen] = useState(false);
   if (!notes.length) return null;
   return (
     <View style={{ gap: 8 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={title}
+        accessibilityLabel={label ?? title}
         accessibilityState={{ expanded: open }}
         onPress={() => setOpen(!open)}
         style={{ alignSelf: "flex-start", minHeight: 32, justifyContent: "center" }}

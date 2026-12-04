@@ -52,7 +52,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [cpus, setCpus] = useState("");
   /** The agents chosen; null until the repository's last choice is known. */
   const [mix, setMix] = useState<string[] | null>(null);
-  /** Keys typed for this sandbox only, by service; cleared once the creation starts. */
+  /** Keys typed for this sandbox only, by service; cleared once the creation succeeds. */
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [remembered, setRemembered] = useState<string | null>(null);
   const settings = useSettings(sandboxSettings);
@@ -71,7 +71,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const settingsReady = settings.status === "ready";
   useEffect(() => {
     if (!repository || settings.status !== "ready") return;
-    const last = knownMix(settings.values.hostAgents[repository] ?? settings.values.hostAgentsDefault);
+    const own = knownMix(settings.values.hostAgents[repository] ?? []);
+    const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
   }, [repository, settingsReady]);
 
@@ -116,7 +117,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     if (!ready || source === null || base === null || mix === null) return;
     const services = keyServices(mix, credentials.data);
     const secrets = services.flatMap((service) => (keys[service]?.trim() ? [{ service, value: keys[service].trim() }] : []));
-    setKeys({});
     create.mutate(
       {
         source,
@@ -127,7 +127,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
         ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
       },
-      { onSuccess: (created) => open(created) },
+      {
+        // Kept on a failure, so they need not be typed again.
+        onSuccess: (created) => {
+          setKeys({});
+          open(created);
+        },
+      },
     );
     void remember(mix);
   }
@@ -222,7 +228,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               <Note tone="danger" theme={theme}>{`The plugin settings cannot be read: ${settings.error}`}</Note>
             )
           ) : (
-            <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={credentials.data} theme={theme} />
+            <AgentPicker
+              mix={mix}
+              onMix={setMix}
+              keys={keys}
+              onKeys={setKeys}
+              credentials={credentials.isError ? "failed" : credentials.data}
+              theme={theme}
+            />
           )}
           {mix !== null && mix.length === 0 ? <Note tone="warning" theme={theme}>Choose at least one agent.</Note> : null}
           {credentials.error ? <Note tone="warning" theme={theme}>{`Stored secrets could not be listed: ${errorMessage(credentials.error)}`}</Note> : null}

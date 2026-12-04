@@ -55,7 +55,11 @@ describe("the catalog script's checks", () => {
     expect(() => checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/host-port@1" }))).toThrow(/not allowed/);
     expect(() => checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/volume@1" }))).toThrow(/not allowed/);
     expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey: { ...apiKey, proxyManaged: false } })))).toThrow(/not proxy-managed/);
-    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ oauth: { passthrough: true } })))).toThrow(/passes the real token/);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey, oauth: { passthrough: true } })))).toThrow(
+      /passes the real token/,
+    );
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ oauth: {} })))).toThrow(/without an API key/);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey: { inject: [] } })))).toThrow(/injects nowhere/);
     expect(() =>
       checkDescriptor("m", "mixin", mixin({ type: "com.docker.sandbox/network-policy@1", config: { install: { allow: ["x.example:443"] } } })),
     ).toThrow(/install is not allowed/);
@@ -87,7 +91,7 @@ describe("agents of a host", () => {
       "s",
       ["openai", "google", "anthropic"],
     );
-    expect(modes).toEqual({ openai: "apikey", google: "none", anthropic: "none" });
+    expect(modes).toEqual({ openai: "apikey", google: "weird", anthropic: "none" });
     await expect(credentialModes(async () => ({ code: 1, stdout: "", stderr: "" }), "s", [])).resolves.toEqual({});
   });
 
@@ -113,7 +117,12 @@ describe("agents of a host", () => {
       hoplite: { enabled: false },
       muse: { enabled: false },
     });
-    expect(agentStates(mixOf(["claude"]), { anthropic: "oauth" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
+    expect(agentStates(mixOf(["claude"]), { anthropic: "apikey" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
+    // An OAuth sign-in is not offered yet (the binding approves the API key only), and an unknown mode is not trusted.
+    expect(agentStates(mixOf(["claude", "codex"]), { anthropic: "oauth", openai: "api_key" }, false)).toEqual([
+      { id: "claude", enabled: false, reason: "its stored credential is a sign-in, which this version does not offer yet" },
+      { id: "codex", enabled: false, reason: 'sbx gave its credential as "api_key", which this version does not know' },
+    ]);
   });
 });
 

@@ -126,7 +126,12 @@ export const createHostRpc = defineRpc({
 export const agentCredentialsRpc = defineRpc({
   name: "hosts.agent-credentials",
   input: z.object({}),
-  output: z.object({ gateway: z.boolean(), global: z.array(z.string()) }),
+  output: z.object({
+    gateway: z.boolean(),
+    /** Why the Claude settings could not be read: a host with Claude cannot be created until fixed. */
+    gatewayError: z.string().nullable(),
+    global: z.array(z.string()),
+  }),
 });
 
 /**

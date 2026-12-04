@@ -267,8 +267,8 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
           <Note theme={theme}>Created before the agent catalog: it runs sbx's claude workload, with Claude only.</Note>
         ) : record.agents.some((agent) => !agent.enabled) ? (
           <Note theme={theme}>
-            An agent is off when sbx had no key for it as the VM was created. Store the key (Secrets, or globally) and create a
-            new sandbox workspace with it.
+            An agent is off when sbx had no key for it as the VM was created. A key stored in this host's Secrets does not reach
+            another sandbox: create a new sandbox workspace with the key typed on the agent's card, or stored globally.
           </Note>
         ) : null}
         <Text selectable style={text(theme, 12, "400", true)}>

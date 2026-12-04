@@ -43,15 +43,13 @@ export function checkSecrets(mix: readonly CatalogAgent[], gateway: boolean, sec
   }
 }
 
-export type CredentialMode = "none" | "apikey" | "oauth";
-
 /**
- * How sbx gave each service's credential to the VM at creation (`SBX_CRED_<SERVICE>_MODE`): the
- * mixins' install hooks read it once then, and set up their agent for it or for a sign-in inside
- * the VM. A service sbx sets no mode for reads as `none`.
+ * How sbx gave each service's credential to the VM at creation (`SBX_CRED_<SERVICE>_MODE`, as
+ * read: `apikey`, `oauth`, `none`): the mixins' install hooks read it once then, and set up their
+ * agent for it or for a sign-in inside the VM. A service sbx sets no mode for reads as `none`.
  */
-export async function credentialModes(run: SbxRunner, sandbox: string, services: readonly string[]): Promise<Record<string, CredentialMode>> {
-  const modes: Record<string, CredentialMode> = {};
+export async function credentialModes(run: SbxRunner, sandbox: string, services: readonly string[]): Promise<Record<string, string>> {
+  const modes: Record<string, string> = {};
   if (services.length === 0) return modes;
   const stdout = await sbxOk(run, ["exec", sandbox, "sh", "-c", "env | grep '^SBX_CRED_' || true"], "read the credentials' modes");
   const found = new Map<string, string>();
@@ -59,24 +57,29 @@ export async function credentialModes(run: SbxRunner, sandbox: string, services:
     const match = /^SBX_CRED_([A-Z0-9_]+)_MODE=(.*)$/.exec(line.trim());
     if (match) found.set(match[1], match[2]);
   }
-  for (const service of services) {
-    const mode = found.get(service.toUpperCase().replace(/[^A-Z0-9]/g, "_"));
-    modes[service] = mode === "apikey" || mode === "oauth" ? mode : "none";
-  }
+  for (const service of services) modes[service] = found.get(service.toUpperCase().replace(/[^A-Z0-9]/g, "_")) || "none";
   return modes;
 }
 
 /**
- * Which agents B offers: one with its credential given at creation (or Claude with the gateway, or
- * one that needs none) is on; one without is off, so that no agent offers a sign-in inside the VM.
+ * Which agents B offers: one whose API key sbx gave at creation (or Claude with the gateway, or one
+ * that needs none) is on. One without is off, so that no agent offers a sign-in inside the VM; so
+ * is one whose stored credential is an OAuth sign-in, which the plugin's bindings do not approve
+ * yet, or one given in a mode this version does not know.
  */
-export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, CredentialMode>, gateway: boolean): HostRecord["agents"] {
+export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, string>, gateway: boolean): HostRecord["agents"] {
   return mix.map((agent) => {
     if (!agent.credential || usesGateway(agent, gateway)) return { id: agent.id, enabled: true, reason: null };
-    if (modes[agent.credential.service] !== "none" && modes[agent.credential.service] !== undefined) {
-      return { id: agent.id, enabled: true, reason: null };
-    }
-    return { id: agent.id, enabled: false, reason: `no ${agent.credential.label} when it was created` };
+    const { label } = agent.credential;
+    const mode = modes[agent.credential.service] ?? "none";
+    if (mode === "apikey") return { id: agent.id, enabled: true, reason: null };
+    const reason =
+      mode === "none"
+        ? `no ${label} when it was created`
+        : mode === "oauth"
+          ? "its stored credential is a sign-in, which this version does not offer yet"
+          : `sbx gave its credential as "${mode}", which this version does not know`;
+    return { id: agent.id, enabled: false, reason };
   });
 }
 

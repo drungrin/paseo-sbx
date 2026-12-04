@@ -2,17 +2,21 @@ import { Image, Pressable, Text, View } from "react-native";
 import { CATALOG, logoUri, type CatalogAgent } from "../shared/catalog";
 import { Disclosure, Field, surface, text, tint, toneColor, type Theme, type Tone } from "./kit";
 
-/** What New sandbox workspace knows about the credentials: Claude's gateway, and the global secrets by service. */
-export interface AgentCredentials {
-  gateway: boolean;
-  global: readonly string[];
-}
+/**
+ * What New sandbox workspace knows about the credentials: Claude's gateway (or why the Claude
+ * settings cannot be read), and the global secrets by service. `failed`: they could not be checked.
+ */
+export type AgentCredentials = { gateway: boolean; gatewayError: string | null; global: readonly string[] } | "failed";
 
 /** The services whose key a sandbox with these agents may be given, Claude's only without a gateway. */
 export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
-  return CATALOG.filter((agent) => mix.includes(agent.id) && agent.credential && !(agent.provider === "claude" && credentials?.gateway)).map(
+  return CATALOG.filter((agent) => mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials)).map(
     (agent) => agent.credential!.service,
   );
+}
+
+function hasGateway(agent: CatalogAgent, credentials: AgentCredentials | undefined): boolean {
+  return agent.provider === "claude" && typeof credentials === "object" && credentials.gateway;
 }
 
 function hostsOf(agent: CatalogAgent): string {
@@ -23,9 +27,15 @@ function hostsOf(agent: CatalogAgent): string {
 function credentialLine(agent: CatalogAgent, credentials: AgentCredentials | undefined, typed: boolean): { text: string; tone: Tone } {
   if (!agent.credential) return { text: "Needs no credential.", tone: "success" };
   if (!credentials) return { text: "Checking its credential…", tone: "neutral" };
-  if (agent.provider === "claude" && credentials.gateway) return { text: "Signs in through your Claude gateway.", tone: "success" };
+  if (agent.provider === "claude" && typeof credentials === "object" && credentials.gatewayError) {
+    return { text: `Your Claude settings cannot be read (${credentials.gatewayError}): fix them to create a sandbox with Claude.`, tone: "danger" };
+  }
+  if (hasGateway(agent, credentials)) return { text: "Signs in through your Claude gateway.", tone: "success" };
   const approval = `Choosing it lets the sandbox use that key on ${hostsOf(agent)}.`;
   if (typed) return { text: `Uses the ${agent.credential.label} below, for this sandbox only. ${approval}`, tone: "success" };
+  if (credentials === "failed") {
+    return { text: `Stored keys could not be checked: type a ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
+  }
   if (credentials.global.includes(agent.credential.service)) {
     return { text: `Uses your stored ${agent.credential.label} (global). ${approval}`, tone: "success" };
   }
@@ -51,7 +61,7 @@ function AgentCard({
 }) {
   const accent = toneColor(theme, "accent");
   const line = credentialLine(agent, credentials, keyValue.trim() !== "");
-  const asksKey = selected && agent.credential && credentials && !(agent.provider === "claude" && credentials.gateway);
+  const asksKey = selected && agent.credential && credentials && !hasGateway(agent, credentials);
   return (
     <View
       style={{
@@ -109,7 +119,7 @@ function AgentCard({
           />
         </View>
       ) : null}
-      <Disclosure title="Reaches" notes={[agent.hosts.join(", ")]} theme={theme} />
+      <Disclosure title="Reaches" label={`What ${agent.displayName} reaches`} notes={[agent.hosts.join(", ")]} theme={theme} />
     </View>
   );
 }

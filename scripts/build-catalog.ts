@@ -115,12 +115,14 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
     if (type === "credential@1") {
       if (credential) fail("more than one credential");
       if (typeof config.service !== "string" || config.service === "") fail("credential without a service");
-      const apiKey = config.apiKey === undefined ? null : record(config.apiKey);
+      // The plugin offers an agent through its API key only (OAuth comes later): one without is refused.
+      if (config.apiKey === undefined) fail("credential without an API key");
+      const apiKey = record(config.apiKey);
       // A named variable without proxyManaged would carry the real key into the VM.
-      if (apiKey && apiKey.name !== undefined && apiKey.proxyManaged !== true) fail("API key credential is not proxy-managed");
+      if (apiKey.name !== undefined && apiKey.proxyManaged !== true) fail("API key credential is not proxy-managed");
       const oauth = config.oauth === undefined ? null : record(config.oauth);
       if (oauth && oauth.passthrough === true) fail("OAuth credential passes the real token through");
-      const inject = apiKey ? (Array.isArray(apiKey.inject) ? apiKey.inject : fail("API key credential injects nowhere")) : [];
+      const inject = Array.isArray(apiKey.inject) && apiKey.inject.length > 0 ? apiKey.inject : fail("API key credential injects nowhere");
       const domains = inject.map((entry) => {
         const domain = record(entry).domain;
         return typeof domain === "string" && domain !== "" ? domain : fail("API key inject entry without a domain");

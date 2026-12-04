@@ -1502,6 +1502,16 @@ describe("provisioning", () => {
       expect(listRecords(paths)).toEqual([]);
     });
 
+    it("creates a host without Claude when the Claude settings cannot be read, and refuses one with Claude", async () => {
+      deps.readGateway = () => {
+        throw new Error("settings.json is not valid JSON");
+      };
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"] })).rejects.toThrow(/not valid JSON/);
+      expect(calls).toEqual([]);
+      const created = await createHost(deps, hostsApi, { source: repo, agents: ["codex"] });
+      expect(created.record.state).toBe("active");
+    });
+
     it("removes the sandbox's secrets when its creation fails", async () => {
       inspectMounts = [];
       await expect(
@@ -1569,6 +1579,16 @@ describe("provisioning", () => {
     hostsApi.registered = false;
     await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
     expect(hostsApi.removed).toEqual(["hst_1"]);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("removes the keys stored for a host whose VM never came to exist", async () => {
+    // Left provisioning by a plugin that stopped between storing its key and creating its VM.
+    const codex = catalogAgent("codex")!;
+    writeRecord(paths, record({ state: "failed", mix: [{ id: "codex", ref: codex.ref, version: codex.version }] }));
+    rmResult = { code: 1, stdout: "", stderr: "sandbox 'paseo-host-app-0123abcd' not found" };
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(calls).toContainEqual(["secret", "rm", "openai", "--sandbox", "paseo-host-app-0123abcd", "-f"]);
     expect(listRecords(paths)).toEqual([]);
   });
 
@@ -1854,7 +1874,7 @@ exec "${realGit}" "$@"
       return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
     };
     const key = repoKey();
-    expect((await prepareHost({ source: worktree }, true)).repository).toBe(key);
+    expect((await prepareHost({ source: worktree }, deps.readGateway)).repository).toBe(key);
     await reconcileNetwork(deps, (repository) => (repository === key ? ["shared.example"] : ["other.example"]), new Set([key]));
     const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
     expect(allows).toEqual([
@@ -2159,7 +2179,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
     let started = false;
     const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
-    const prepared = await prepareHost({ source: repo }, true);
+    const prepared = await prepareHost({ source: repo }, deps.readGateway);
     const creation = createHost(deps, hostsApi, { source: repo }, prepared);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(started).toBe(false);

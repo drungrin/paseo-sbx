@@ -85,7 +85,7 @@ export function registerHostHandlers(
   server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
-    const prepared = await prepareHost(input, deps.readGateway() !== null);
+    const prepared = await prepareHost(input, deps.readGateway);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
       return {
@@ -103,10 +103,16 @@ export function registerHostHandlers(
     if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
     return { root: info.root, repository: await repositoryKey(info.root), current: info.branch, branches, uncommitted: info.uncommitted };
   });
-  server.handle(agentCredentialsRpc, async () => ({
-    gateway: deps.readGateway() !== null,
-    global: (await listHostSecrets(deps.run, "")).global,
-  }));
+  server.handle(agentCredentialsRpc, async () => {
+    let gateway = false;
+    let gatewayError: string | null = null;
+    try {
+      gateway = deps.readGateway() !== null;
+    } catch (error) {
+      gatewayError = error instanceof Error ? error.message : String(error);
+    }
+    return { gateway, gatewayError, global: (await listHostSecrets(deps.run, "")).global };
+  });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
     const records = listRecords(deps.paths);
