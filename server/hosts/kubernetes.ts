@@ -78,7 +78,7 @@ export interface KubeDeps {
 
 /**
  * Has this host's kubectl sign a context in (an OIDC auth provider refreshes its token and writes
- * it back to the kubeconfig), with no terminal, then reads the kubeconfig again.
+ * it back to the kubeconfig), with its stdin closed, then reads the kubeconfig again.
  */
 export function kubectlRefresh(read: (file: string) => Promise<KubeDoc> = (file) => readHostKubeconfig(file)) {
   return (context: string, file: string): Promise<KubeDoc> =>

@@ -4,8 +4,8 @@ import type { KubeDoc } from "./kubeconfig";
 /**
  * The credentials of contexts that sign in with a command (an exec plugin: EKS, GKE, kubelogin...)
  * or with the OIDC auth provider, got on this host as kubectl would get them, never interactively:
- * a plugin that must ask (`interactiveMode: Always`) is not run, and one that would ask gets no
- * terminal. Each credential is kept until it expires (or until the cluster refuses it), and a
+ * a plugin that must ask (`interactiveMode: Always`) is not run, and one that would ask gets its
+ * stdin closed. Each credential is kept until it expires (or until the cluster refuses it), and a
  * context has at most one run in flight, shared by every front that asks.
  */
 
@@ -37,7 +37,7 @@ export interface RunResult {
 
 export type CommandRunner = (command: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<RunResult>;
 
-/** Runs a command with no terminal and no stdin. */
+/** Runs a command with its stdin closed (it still shares the daemon's session, and a terminal the daemon may have). */
 export const runCommand: CommandRunner = (command, args, env, timeoutMs) =>
   new Promise((resolve) => {
     const child = execFile(command, args, { env, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -112,6 +112,7 @@ export function parseExecCredential(stdout: string): Credential {
   const cert = string(status.clientCertificateData);
   const key = string(status.clientKeyData);
   if (parsed.kind !== "ExecCredential" || (!token && !(cert && key))) throw new Error("it printed no token and no client certificate");
+  if (token && !/^[\x21-\x7e]+$/.test(token)) throw new Error("it printed a token with spaces or control characters");
   const stamp = string(status.expirationTimestamp);
   const expires = stamp ? Date.parse(stamp) : NaN;
   return {

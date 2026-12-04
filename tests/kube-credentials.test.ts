@@ -45,6 +45,7 @@ describe("credentials got with a command", () => {
     expect(() => parseExecCredential("Please sign in")).toThrow(/not JSON/);
     expect(() => parseExecCredential(execCredential({ clientCertificateData: "CERT" }))).toThrow(/no token and no client certificate/);
     expect(jwtExpiry("opaque")).toBeNull();
+    expect(() => parseExecCredential(execCredential({ token: "abc\n" }))).toThrow(/control characters/);
   });
 
   it("runs the plugin without a terminal, keeps its credential until it expires, and runs it once for every request waiting", async () => {

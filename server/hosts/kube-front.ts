@@ -223,7 +223,10 @@ function poolKey(upstream: Upstream, signed?: Signed): string {
 /** A context's route as configured: the pools a refresh keeps, and those a renewed certificate replaces. */
 const routeKey = (upstream: Upstream) => JSON.stringify([upstream.context, poolKey(upstream)]);
 
-/** A cluster's own address and credential stay here: the Status says only that signing in failed. */
+/**
+ * Why the front could not sign in, for the VM: the context and the reason (a command's last stderr
+ * lines say what to do on this host). Never the cluster's credential, or the command line.
+ */
 function signInFailed(upstream: Upstream, error: unknown): string {
   return `cannot sign in to ${upstream.context} on this host: ${error instanceof Error ? error.message : String(error)}`;
 }
@@ -367,12 +370,13 @@ export class KubeFront {
       return;
     }
     const { upstream, path, headers } = decided;
-    signIn(upstream).then(
-      (signed) => this.forward(req, res, upstream, path, headers, signed),
-      (error: unknown) => {
+    signIn(upstream)
+      .then((signed) => this.forward(req, res, upstream, path, headers, signed))
+      // Signing in failed, or sending did (a credential Node will not put in a header).
+      .catch((error: unknown) => {
+        if (res.headersSent) return void res.destroy();
         res.writeHead(502, { "content-type": "application/json", connection: "close" }).end(status(signInFailed(upstream, error), 502));
-      },
-    );
+      });
   }
 
   private forward(req: IncomingMessage, res: ServerResponse, upstream: Upstream, path: string, headers: Record<string, string | string[]>, signed: Signed): void {
@@ -417,12 +421,13 @@ export class KubeFront {
     const kind = String(req.headers.upgrade ?? "").toLowerCase();
     if (kind !== "websocket") return refuse(400, kind.startsWith("spdy") ? SPDY_REFUSED.replace(/^paseo-sbx: /, "") : `cannot upgrade to ${kind || "(none)"}`);
     const { upstream, path, headers } = decided;
-    signIn(upstream).then(
-      (signed) => {
+    signIn(upstream)
+      .then((signed) => {
         if (!socket.destroyed) this.pipeUpgrade(req, socket, head, upstream, path, headers, signed, refuse);
-      },
-      (error: unknown) => refuse(502, signInFailed(upstream, error)),
-    );
+      })
+      .catch((error: unknown) => {
+        if (!socket.destroyed) refuse(502, signInFailed(upstream, error));
+      });
   }
 
   private pipeUpgrade(

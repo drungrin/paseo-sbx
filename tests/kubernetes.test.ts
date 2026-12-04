@@ -485,6 +485,10 @@ describe("the front", () => {
     expect(await upgrade(port, `/c/${id}/exec`, "websocket", "hi", /echo:hi/)).toMatch(/^HTTP\/1\.1 101 /);
     expect(seen.at(-1)!.headers.authorization).toBe("Bearer dyn-2");
 
+    // A credential Node will not put in a header: refused, not left hanging.
+    token = "a\nb";
+    expect((await ask(port, `/c/${id}/version`)).status).toBe(502);
+    expect(await upgrade(port, `/c/${id}/exec`, "websocket", "", /\}$/)).toMatch(/^HTTP\/1\.1 502 /);
     failing = new Error("aws failed: token expired, run aws sso login");
     const refused = await ask(port, `/c/${id}/version`);
     expect(refused.status).toBe(502);
