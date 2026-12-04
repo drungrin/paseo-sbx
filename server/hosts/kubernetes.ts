@@ -75,6 +75,8 @@ export interface KubeDeps {
 interface Running {
   front: KubeFront;
   port: number;
+  /** False until the front holds its port: each refresh tries again (another process may have had it). */
+  listening: boolean;
   /** Bumped by each refresh and by stop: a refresh that is no longer the latest leaves no trace. */
   generation: number;
   queue: Promise<void>;
@@ -100,15 +102,13 @@ export class KubeFronts {
     const entry: Running = {
       front,
       port: record.kube.port,
+      listening: false,
       generation: 0,
       queue: Promise.resolve(),
       view: { state: "starting", port: record.kube.port, contexts: [], skipped: [], error: null },
     };
     this.running.set(record.name, entry);
-    entry.queue = front.listen().then(
-      () => this.refresh(record.name, entry),
-      (error: unknown) => this.fail(entry, `cannot listen on 127.0.0.1:${entry.port}: ${error instanceof Error ? error.message : error}`),
-    );
+    entry.queue = this.refresh(record.name, entry);
   }
 
   stop(name: string): void {
@@ -149,6 +149,17 @@ export class KubeFronts {
     const generation = ++entry.generation;
     const current = () => this.running.get(name) === entry && entry.generation === generation;
     try {
+      if (!entry.listening) {
+        await entry.front.listen().catch((error: unknown) => {
+          throw new Error(`cannot listen on 127.0.0.1:${entry.port}: ${error instanceof Error ? error.message : error}`);
+        });
+        entry.listening = true;
+        // Stopped while it got the port: let it go again.
+        if (this.running.get(name) !== entry) {
+          void entry.front.close();
+          return;
+        }
+      }
       const record = readRecord(this.deps.paths, name);
       if (!record?.kube) throw new Error("the host has no Kubernetes front any more");
       const token = readToken(this.deps.paths, name);
@@ -224,6 +235,10 @@ export class KubeFronts {
     const gateway = this.deps.readGateway();
     if (!gateway?.token) {
       throw new Error("the host's Claude gateway has no token in the Claude settings now, so the front cannot tell it from a request: restore it, or Recreate the host");
+    }
+    // Stored for another gateway's hosts, the secret would no longer reach the one B calls.
+    if (gateway.baseUrl !== record.gatewayBaseUrl) {
+      throw new Error("the Claude gateway in the Claude settings changed since the host was made, so the front cannot tell its token from a request: Recreate the host");
     }
     const placeholder = await setGatewaySecret(this.deps.run, record.name, { ...gateway, token: gateway.token }, record.gatewayPlaceholder);
     if (placeholder !== record.gatewayPlaceholder) {

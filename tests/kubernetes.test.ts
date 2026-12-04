@@ -233,6 +233,18 @@ function echoServer(server: http.Server, seen: IncomingMessage[]) {
       socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\nno");
       return;
     }
+    if (req.url?.endsWith("/moved")) {
+      socket.end("HTTP/1.1 302 Found\r\nlocation: https://10.0.0.1:6443/elsewhere\r\ncontent-length: 0\r\n\r\n");
+      return;
+    }
+    if (req.url?.endsWith("/forbidden")) {
+      // A Status that arrives in two pieces, on a connection the cluster keeps open.
+      const body = '{"kind":"Status","code":403}';
+      socket.write(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body.slice(0, 10)}`);
+      setTimeout(() => socket.write(body.slice(10)), 30);
+      socket.on("end", () => socket.end());
+      return;
+    }
     socket.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n");
     socket.on("data", (chunk) => socket.write(`echo:${chunk}`));
     // An http server's sockets stay half open: end this side when the front ends its own.
@@ -390,6 +402,12 @@ describe("the front", () => {
 
     const notUpgraded = await upgrade(port, `/c/${id}/refuse`, "websocket", "", /no$/);
     expect(notUpgraded).toMatch(/^HTTP\/1\.1 400 [\s\S]*no$/);
+    // A refusal reaches the VM whole, with the headers of any response: no redirect target.
+    const moved = await upgrade(port, `/c/${id}/moved`, "websocket", "", /\r\n\r\n$/);
+    expect(moved).toMatch(/^HTTP\/1\.1 302 /);
+    expect(moved).not.toMatch(/location/i);
+    const forbidden = await upgrade(port, `/c/${id}/forbidden`, "websocket", "", /\}$/);
+    expect(forbidden).toMatch(/^HTTP\/1\.1 403 [\s\S]*content-length: 28\r\n[\s\S]*\r\n\r\n\{"kind":"Status","code":403\}$/);
 
     const spdy = await upgrade(port, `/c/${id}/api/v1/namespaces/default/pods/p/exec`, "SPDY/3.1", "", /\}$/);
     expect(spdy).toMatch(/^HTTP\/1\.1 400 /);
@@ -403,7 +421,7 @@ describe("the front", () => {
       socket.on("close", () => resolve(text));
     });
     expect(badToken).toMatch(/^HTTP\/1\.1 401 /);
-    expect(seen).toHaveLength(2);
+    expect(seen).toHaveLength(4);
   });
 
   describe("over TLS", () => {
@@ -482,6 +500,7 @@ describe("a host's front", () => {
   let choice: KubernetesChoice;
   let fronts: KubeFronts;
   let gatewayToken: string | null;
+  let gatewayBase: string;
   let logged: string[];
   const closing: Array<() => void> = [];
 
@@ -501,12 +520,13 @@ describe("a host's front", () => {
     placeholders = { PASEO_SBX_KUBE_TOKEN: "sbx-cs-KUBE", ANTHROPIC_AUTH_TOKEN: "sbx-cs-GW" };
     choice = { enabled: true, contexts: ["dev", "aws"], namespaces: {}, current: null, noDefault: false, kubeconfig: "" };
     gatewayToken = GATEWAY_TOKEN;
+    gatewayBase = "http://host.docker.internal:8317/";
     logged = [];
     fronts = new KubeFronts(
       {
         paths,
         run,
-        readGateway: () => ({ baseUrl: "http://host.docker.internal:8317/", rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
+        readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
         kubeChoice: async () => choice,
         readKubeconfig: async () => doc,
       },
@@ -611,7 +631,26 @@ describe("a host's front", () => {
     expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off for this host's repository/) });
   });
 
-  it("serves nothing when the gateway token cannot be stored as the proxy has it, or the front's token is gone", async () => {
+  it("tries the front's port again on each refresh while another process holds it", async () => {
+    const record = await host();
+    const squatter = net.createServer();
+    await new Promise<void>((resolve) => squatter.listen(record.kube!.port, "127.0.0.1", () => resolve()));
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ state: "failed", error: expect.stringMatching(/cannot listen/) });
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ state: "failed", error: expect.stringMatching(/cannot listen/) });
+
+    await new Promise<void>((resolve) => squatter.close(() => resolve()));
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.state).toBe("ready");
+    const id = fronts.view(record.name)!.contexts[0].url.split("/c/")[1];
+    expect((await ask(record.kube!.port, `/c/${id}/x`, { host: `localhost:${record.kube!.port}`, "impersonate-user": "wrong" })).status).toBe(401);
+  });
+
+  it("serves nothing when the gateway token cannot be stored as the proxy has it, its gateway changed, or the front's token is gone", async () => {
     const record = await host();
     gatewayToken = null;
     fronts.start(record);
@@ -629,12 +668,22 @@ describe("a host's front", () => {
     expect(fronts.view(record.name)?.error).toMatch(/new placeholder/);
     fronts.stop(record.name);
 
+    // Another gateway now: its secret is left as B uses it.
     placeholders.ANTHROPIC_AUTH_TOKEN = "sbx-cs-GW";
+    gatewayBase = "https://gw-b.example/";
+    calls = [];
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ state: "failed", error: expect.stringMatching(/gateway in the Claude settings changed/) });
+    expect(calls.some((call) => call.args[1] === "set-custom")).toBe(false);
+    fronts.stop(record.name);
+
+    gatewayBase = "http://host.docker.internal:8317/";
     removeKubeToken(paths, record.name);
     fronts.start(record);
     await fronts.settled(record.name);
     expect(fronts.view(record.name)?.error).toMatch(/token is missing/);
-    expect(logged).toHaveLength(3);
+    expect(logged).toHaveLength(4);
   });
 
   it("does nothing for a host made without Kubernetes, and follows B through HostDaemons", async () => {

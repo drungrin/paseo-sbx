@@ -239,7 +239,11 @@ function KubernetesNote({ record, view, theme }: { record: ListedHost; view: Hos
     return <Note theme={theme}>{`Kubernetes: its front (127.0.0.1:${record.kube!.port}) runs while the host does.`}</Note>;
   }
   const lines = [
-    view.state === "starting" ? "Kubernetes: the front is starting." : `Kubernetes, through its front on 127.0.0.1:${view.port}:`,
+    view.state === "starting"
+      ? "Kubernetes: the front is starting."
+      : view.contexts.length + view.skipped.length === 0
+        ? `Kubernetes: its front on 127.0.0.1:${view.port} serves no context.`
+        : `Kubernetes, through its front on 127.0.0.1:${view.port}:`,
     ...view.contexts.map((context) => `• ${context.name}${context.namespace ? ` (${context.namespace})` : ""}`),
     ...view.skipped.map((context) => `• ${context.name} left out: ${context.reason}`),
   ];

@@ -82,7 +82,11 @@ function endWhenQuiet(incoming: IncomingMessage, res: ServerResponse): void {
   };
   endIn(WATCH_IDLE_MS);
   incoming.on("data", (chunk: Buffer) => {
-    res.write(chunk);
+    // A VM that reads slowly holds the cluster back, as a pipe would.
+    if (!res.write(chunk)) {
+      incoming.pause();
+      res.once("drain", () => incoming.resume());
+    }
     endIn(WATCH_QUIET_MS);
   });
   incoming.on("end", () => {
@@ -189,6 +193,18 @@ function tlsOptions(upstream: Upstream): tls.ConnectionOptions {
   };
 }
 
+/** The cluster's response headers the VM gets: a redirect is not followed, nor handed to the VM (it would name the cluster's own address). */
+function responseHeaders(incoming: IncomingMessage): http.OutgoingHttpHeaders {
+  const response = { ...incoming.headers };
+  delete response.connection;
+  delete response["keep-alive"];
+  if ((incoming.statusCode ?? 0) >= 300 && (incoming.statusCode ?? 0) < 400) delete response.location;
+  return response;
+}
+
+/** The most of a refused upgrade's body the front hands on (a Kubernetes Status is a few hundred bytes). */
+const REFUSAL_LIMIT = 65_536;
+
 function portOf(url: URL): number {
   return Number(url.port) || (url.protocol === "https:" ? 443 : 80);
 }
@@ -271,12 +287,7 @@ export class KubeFront {
         agent: this.agents.get(upstream),
       },
       (incoming) => {
-        const response = { ...incoming.headers };
-        delete response.connection;
-        delete response["keep-alive"];
-        // Not followed, and not handed to the VM: it would name the cluster's own address.
-        if ((incoming.statusCode ?? 0) >= 300 && (incoming.statusCode ?? 0) < 400) delete response.location;
-        res.writeHead(incoming.statusCode ?? 502, response);
+        res.writeHead(incoming.statusCode ?? 502, responseHeaders(incoming));
         // At once, as the cluster sent them: a watch may wait long for its first event.
         res.flushHeaders();
         if (resumable(path, incoming)) endWhenQuiet(incoming, res);
@@ -302,46 +313,61 @@ export class KubeFront {
     const kind = String(req.headers.upgrade ?? "").toLowerCase();
     if (kind !== "websocket") return refuse(400, kind.startsWith("spdy") ? SPDY_REFUSED.replace(/^paseo-sbx: /, "") : `cannot upgrade to ${kind || "(none)"}`);
     const { upstream, path, headers } = decided;
-    const options = { host: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"), port: portOf(upstream.url) };
-    const cluster: Socket = upstream.url.protocol === "https:" ? tls.connect({ ...options, ...tlsOptions(upstream) }) : net.connect(options);
-    cluster.setTimeout(15_000, () => cluster.destroy(new Error("the cluster did not answer")));
-    let piping = false;
-    const close = () => {
+    const send = upstream.url.protocol === "https:" ? https.request : http.request;
+    const outgoing = send({
+      ...(upstream.url.protocol === "https:" ? tlsOptions(upstream) : {}),
+      protocol: upstream.url.protocol,
+      hostname: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
+      port: portOf(upstream.url),
+      method: req.method,
+      path,
+      headers: { ...headers, host: upstream.url.host, connection: "Upgrade", upgrade: "websocket" },
+      agent: false,
+    });
+    outgoing.setTimeout(15_000, () => outgoing.destroy(new Error("the cluster did not answer")));
+    let answered = false;
+    outgoing.on("error", (error) => {
+      if (!answered) refuse(502, `cannot reach the cluster: ${error.message}`);
       socket.destroy();
-      cluster.destroy();
-    };
-    cluster.on("error", (error) => {
-      if (!piping) refuse(502, `cannot reach the cluster: ${error.message}`);
-      close();
     });
-    socket.on("close", () => cluster.destroy());
-    cluster.once(upstream.url.protocol === "https:" ? "secureConnect" : "connect", () => {
-      let request = `${req.method} ${path} HTTP/1.1\r\nhost: ${upstream.url.host}\r\nconnection: Upgrade\r\nupgrade: websocket\r\n`;
-      for (const [name, value] of Object.entries(headers)) for (const item of [value].flat()) request += `${name}: ${item}\r\n`;
-      cluster.write(`${request}\r\n`);
+    socket.on("close", () => outgoing.destroy());
+    outgoing.on("upgrade", (incoming: IncomingMessage, cluster: Socket, clusterHead: Buffer) => {
+      answered = true;
+      outgoing.setTimeout(0);
+      let head = `HTTP/1.1 101 ${incoming.statusMessage || "Switching Protocols"}\r\n`;
+      for (let i = 0; i < incoming.rawHeaders.length; i += 2) head += `${incoming.rawHeaders[i]}: ${incoming.rawHeaders[i + 1]}\r\n`;
+      socket.write(`${head}\r\n`);
+      if (clusterHead.length > 0) socket.write(clusterHead);
+      // What the client sent past its request (none from kubectl) goes to the cluster once it upgraded.
       if (head.length > 0) cluster.write(head);
-    });
-    let buffer = Buffer.alloc(0);
-    const onData = (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      const end = buffer.indexOf("\r\n\r\n");
-      if (end < 0) {
-        if (buffer.length > 65_536) close();
-        return;
-      }
-      cluster.off("data", onData);
-      piping = true;
-      cluster.setTimeout(0);
-      const statusLine = buffer.subarray(0, buffer.indexOf("\r\n")).toString();
-      socket.write(buffer);
-      if (!/^HTTP\/1\.[01] 101 /.test(statusLine)) {
-        socket.end();
-        cluster.end();
-        return;
-      }
+      cluster.on("error", () => socket.destroy());
+      socket.on("close", () => cluster.destroy());
+      cluster.on("close", () => socket.destroy());
       cluster.pipe(socket);
       socket.pipe(cluster);
-    };
-    cluster.on("data", onData);
+    });
+    // Refused: the cluster's status and whole body, with the same headers as any response.
+    outgoing.on("response", (incoming: IncomingMessage) => {
+      answered = true;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      incoming.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size <= REFUSAL_LIMIT) chunks.push(chunk);
+        else incoming.destroy();
+      });
+      incoming.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const response = responseHeaders(incoming);
+        delete response["transfer-encoding"];
+        delete response["content-length"];
+        let head = `HTTP/1.1 ${incoming.statusCode ?? 502} ${incoming.statusMessage ?? ""}\r\n`;
+        for (const [name, value] of Object.entries(response)) for (const item of [value ?? []].flat()) head += `${name}: ${item}\r\n`;
+        socket.end(Buffer.concat([Buffer.from(`${head}content-length: ${body.length}\r\nconnection: close\r\n\r\n`), body]));
+        outgoing.destroy();
+      });
+      incoming.on("error", () => socket.destroy());
+    });
+    outgoing.end();
   }
 }
