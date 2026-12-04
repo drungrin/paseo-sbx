@@ -5,7 +5,7 @@ import type { RepoKubernetes } from "../shared/settings";
 import { baseName, errorMessage } from "./format";
 import { useKubeContexts, useRepositoryKubernetes } from "./host-queries";
 import { Actions, Button, Choice, Field, ListRow, Note, Section, Toggle, text, type Theme } from "./kit";
-import { adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS, NAMESPACE } from "./kube-texts";
+import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS, NAMESPACE } from "./kube-texts";
 
 type Follow = "follow" | "on" | "off";
 
@@ -44,17 +44,22 @@ function KubernetesChoices({
   theme: Theme;
   onClose(): void;
 }) {
-  const contexts = useKubeContexts(repository.global ? repository.global.kubeconfig : null);
   const { own, choice, global, save } = repository;
+  const chosen = choice?.contexts ?? [];
+  const contexts = useKubeContexts(global ? global.kubeconfig : null, chosen);
   const [namespaces, setNamespaces] = useState<Record<string, string>>(() => ({ ...(own.namespaces ?? {}) }));
-  const update = (patch: Partial<RepoKubernetes>) => save.mutate({ ...own, ...patch });
+  // One save at a time: a second one would carry the revision the first replaced, and be refused.
+  const update = (patch: Partial<RepoKubernetes>) => {
+    if (!save.isPending) save.mutate({ ...own, ...patch });
+  };
 
   const listed = contexts.data?.contexts ?? [];
   const known = new Map(listed.map((context) => [context.name, context]));
   // Chosen here or globally but gone from the kubeconfig: shown, so they can be turned off.
   const names = [...new Set([...listed.map((context) => context.name), ...(global?.contexts ?? []), ...Object.keys(own.contexts ?? {})])];
-  const chosen = choice?.contexts ?? [];
-  const admins = chosen.filter((name) => known.get(name)?.admin === true);
+  const { admins, unknown } = adminsOf(chosen, listed);
+  // What the VM can get (`guestKubeconfig`): the chosen contexts this host can serve.
+  const usable = chosen.filter((name) => known.has(name) && !known.get(name)!.unsupported);
   const badNamespace = Object.entries(namespaces).find(([, value]) => value.trim() !== "" && !NAMESPACE.test(value.trim()));
   const namespacesChanged = chosen.some((name) => (namespaces[name] ?? "").trim() !== (own.namespaces?.[name] ?? ""));
 
@@ -66,13 +71,14 @@ function KubernetesChoices({
     update({ contexts: next });
   };
   const saveNamespaces = () => {
+    if (badNamespace !== undefined || !namespacesChanged) return;
     const next: Record<string, string> = {};
     for (const [name, value] of Object.entries(namespaces)) if (value.trim() !== "") next[name] = value.trim();
     update({ namespaces: next });
   };
   const hostCurrent = contexts.data?.current ?? null;
   // A default set here that is no longer chosen: the VM gets this host's current one (`guestKubeconfig`).
-  const staleCurrent = own.current && !chosen.includes(own.current) ? own.current : null;
+  const staleCurrent = own.current && !usable.includes(own.current) ? own.current : null;
   const defaultValue = own.noDefault ? "none" : own.current && !staleCurrent ? own.current : "host";
 
   return (
@@ -153,7 +159,7 @@ function KubernetesChoices({
                 title={`This host's current context${hostCurrent ? ` (${hostCurrent})` : ""}`}
                 detail={[
                   staleCurrent ? `${staleCurrent}, set as the default here, is not chosen any more.` : null,
-                  hostCurrent && !chosen.includes(hostCurrent) ? `${hostCurrent} is not chosen here: ${chosen[0]} instead.` : null,
+                  hostCurrent && !usable.includes(hostCurrent) && usable.length > 0 ? `${hostCurrent} is not chosen here: ${usable[0]} instead.` : null,
                 ]
                   .filter(Boolean)
                   .join(" ") || null}
@@ -173,7 +179,7 @@ function KubernetesChoices({
               />
             </>
           ) : null}
-          {adminWarning(admins) ? <Note tone="warning" theme={theme}>{adminWarning(admins)}</Note> : null}
+          {adminWarning(admins, unknown) ? <Note tone="warning" theme={theme}>{adminWarning(admins, unknown)}</Note> : null}
         </>
       ) : null}
       {save.error ? <Note tone="danger" theme={theme}>{errorMessage(save.error)}</Note> : null}

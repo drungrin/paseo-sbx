@@ -448,7 +448,6 @@ const hostDetailsSchema = z.object({
 });
 export type HostDetails = z.infer<typeof hostDetailsSchema>;
 
-/** A sandbox host as sbx sees it now (status, resources, image, disk, ports); never starts its VM. */
 /** A context of this host's kubeconfig, as the Kubernetes settings show it. */
 const kubeContextSchema = z.object({
   name: z.string(),
@@ -457,7 +456,7 @@ const kubeContextSchema = z.object({
   auth: z.enum(["client-certificate", "token", "token-file", "basic", "exec", "auth-provider", "none"]),
   /** Why a sandbox host cannot use it; null when it can. */
   unsupported: z.string().nullable(),
-  /** Whether its identity may do anything in the cluster; null when it could not be asked (`adminError`). */
+  /** Whether its identity may do anything in the cluster; null when not asked, or it could not be (`adminError`). */
   admin: z.boolean().nullable(),
   adminError: z.string().nullable(),
 });
@@ -466,8 +465,15 @@ export type KubeContextView = z.infer<typeof kubeContextSchema>;
 /** This host's kubeconfig contexts, for the Kubernetes settings. */
 export const kubeContextsRpc = defineRpc({
   name: "hosts.kube-contexts",
-  /** The `kubernetes.kubeconfig` setting, as it is being edited. */
-  input: z.object({ kubeconfig: z.string() }),
+  input: z.object({
+    /** The `kubernetes.kubeconfig` setting, as it is being edited. */
+    kubeconfig: z.string(),
+    /**
+     * The contexts to ask whether they are admins: asking runs a context's sign-in command, so only
+     * the chosen ones are; the others come back with `admin` null.
+     */
+    admin: z.array(z.string()).default([]),
+  }),
   output: z.object({
     /** The kubeconfig read. */
     file: z.string(),
@@ -478,6 +484,7 @@ export const kubeContextsRpc = defineRpc({
   }),
 });
 
+/** A sandbox host as sbx sees it now (status, resources, image, disk, ports); never starts its VM. */
 export const hostDetailsRpc = defineRpc({
   name: "hosts.details",
   input: z.object({ name: z.string() }),

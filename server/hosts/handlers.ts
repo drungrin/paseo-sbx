@@ -185,7 +185,7 @@ export function registerHostHandlers(
     return { source: record.source, rules, blocked, applyError: rulesApplyError(name) };
   });
   const kubeContexts = new KubeContexts(deps.fronts.credentials);
-  server.handle(kubeContextsRpc, async ({ kubeconfig }) => kubeContexts.list(kubeconfig));
+  server.handle(kubeContextsRpc, async ({ kubeconfig, admin }) => kubeContexts.list(kubeconfig, admin));
   server.handle(hostDetailsRpc, async ({ name }) => ({
     ...(await hostDetails(deps.run, existingRecord(deps, name))),
     kubernetes: deps.fronts.view(name),

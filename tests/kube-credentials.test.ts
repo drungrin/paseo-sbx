@@ -99,7 +99,8 @@ describe("credentials got with a command", () => {
     const results: RunResult[] = [
       { code: null, stdout: "", stderr: "", error: { code: "ENOENT", message: "spawn get-token ENOENT" } },
       { code: 1, stdout: "", stderr: "line 1\nerror: the SSO session expired\nrun: aws sso login\n" },
-      { code: null, stdout: "", stderr: "", error: { message: "timed out" } },
+      // Node's message holds the command line: never passed on, it may carry a secret argument.
+      { code: null, stdout: "", stderr: "", error: { message: "Command failed: get-token --client-secret=s3cr3t" } },
       { code: 0, stdout: "Open https://login.example to sign in", stderr: "" },
       { code: 0, stdout: execCredential({ token: "ok" }), stderr: "" },
     ];
@@ -108,7 +109,8 @@ describe("credentials got with a command", () => {
     const source = credentials.source(docWith(exec()), "dev", "/k")!;
     await expect(source.get()).rejects.toThrow("get-token is not on the PATH of Paseo's daemon");
     await expect(source.get()).rejects.toThrow("get-token failed: line 1 error: the SSO session expired run: aws sso login");
-    await expect(source.get()).rejects.toThrow("get-token did not finish: timed out");
+    const timedOut = await source.get().catch((error: Error) => error.message);
+    expect(timedOut).toBe("get-token did not finish in time");
     await expect(source.get()).rejects.toThrow("get-token: it printed no ExecCredential (not JSON)");
     expect((await source.get()).authorization).toBe("Bearer ok");
     expect(runs).toBe(5);

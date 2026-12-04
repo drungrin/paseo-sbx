@@ -222,7 +222,8 @@ export class KubeCredentials {
     const args = Array.isArray(exec.args) ? (exec.args as unknown[]).map(String) : [];
     const result = await this.run(command, args, env, EXEC_TIMEOUT_MS);
     if (result.error?.code === "ENOENT") throw new Error(`${command} is not on the PATH of Paseo's daemon`);
-    if (result.error) throw new Error(`${command} did not finish: ${result.error.message}`);
+    // Not Node's message: it holds the whole command line, and a plugin's arguments may hold a secret.
+    if (result.error) throw new Error(`${command} did not finish${result.error.code ? ` (${result.error.code})` : " in time"}`);
     if (result.code !== 0) {
       const said = result.stderr.trim().split("\n").slice(-3).join(" ").slice(0, 400);
       throw new Error(`${command} failed${said ? `: ${said}` : ` (exit ${result.code})`}`);

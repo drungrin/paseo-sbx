@@ -220,6 +220,9 @@ function poolKey(upstream: Upstream, signed?: Signed): string {
   return JSON.stringify([upstream.url.href, hash(upstream.ca), upstream.servername, upstream.insecure, hash(signed?.cert ?? upstream.cert), hash(signed?.key ?? upstream.key)]);
 }
 
+/** A context's route as configured: the pools a refresh keeps, and those a renewed certificate replaces. */
+const routeKey = (upstream: Upstream) => JSON.stringify([upstream.context, poolKey(upstream)]);
+
 /** A cluster's own address and credential stay here: the Status says only that signing in failed. */
 function signInFailed(upstream: Upstream, error: unknown): string {
   return `cannot sign in to ${upstream.context} on this host: ${error instanceof Error ? error.message : String(error)}`;
@@ -319,7 +322,7 @@ export class KubeFront {
     this.config = config;
     this.notReady = why;
     // A refresh keeps the pools of the clusters it still serves: their requests go on.
-    const serving = new Set([...(config?.routes.values() ?? [])].map((upstream) => poolKey(upstream)));
+    const serving = new Set([...(config?.routes.values() ?? [])].map(routeKey));
     for (const [key, entry] of this.agents) {
       if (serving.has(entry.upstream)) continue;
       entry.agent.destroy();
@@ -332,8 +335,8 @@ export class KubeFront {
     const key = poolKey(upstream, signed);
     const found = this.agents.get(key);
     if (found) return found.agent;
-    const base = poolKey(upstream);
-    // The pool of a certificate that was replaced closes once its requests have had time to end.
+    const base = routeKey(upstream);
+    // The pool of this context's certificate that was replaced closes once its requests have had time to end.
     for (const [other, entry] of this.agents) {
       if (entry.upstream !== base || !signed.cert) continue;
       this.agents.delete(other);

@@ -5,7 +5,7 @@ import { Text, View } from "react-native";
 import { sandboxSettings } from "../shared/settings";
 import { errorMessage } from "./format";
 import { useKubeContexts } from "./host-queries";
-import { adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS } from "./kube-texts";
+import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS } from "./kube-texts";
 
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(sandboxSettings);
@@ -38,7 +38,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
   const [kubeContexts, setKubeContexts] = useState<string[]>(settings.values.kubernetes.contexts);
   // The contexts listed are those of the kubeconfig last read: typing a path does not run kubectl.
   const [readFrom, setReadFrom] = useState(settings.values.kubernetes.kubeconfig);
-  const contexts = useKubeContexts(readFrom);
+  const contexts = useKubeContexts(readFrom, kubeEnabled ? kubeContexts : []);
   const [error, setError] = useState<string | null>(null);
 
   async function save() {
@@ -56,7 +56,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
 
   const listed = contexts.data?.contexts ?? [];
   const names = [...new Set([...listed.map((context) => context.name), ...kubeContexts])];
-  const admins = kubeContexts.filter((name) => listed.find((context) => context.name === name)?.admin === true);
+  const { admins, unknown } = adminsOf(kubeEnabled ? kubeContexts : [], listed);
   const toggle = (name: string, on: boolean) => setKubeContexts((current) => (on ? [...new Set([...current, name])] : current.filter((item) => item !== name)));
   const muted = { color: theme.colors.foregroundMuted, fontSize: 12 } as const;
 
@@ -75,8 +75,8 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
       <SettingsSection title="Kubernetes">
         <SettingsCard>
           <SettingsSwitch
-            label="This host's Kubernetes in new sandbox hosts"
-            hint="Their VMs get kubectl and the chosen contexts, through a front on this host that keeps the credentials here. A repository can choose otherwise on its sandbox hosts' Kubernetes tab."
+            label="This host's Kubernetes in sandbox hosts"
+            hint="Their VMs get kubectl and the chosen contexts, through a front on this host that keeps the credentials here. A change reaches running sandbox hosts at once; one made without Kubernetes needs Recreate. A repository can choose otherwise on its sandbox hosts' Kubernetes tab."
             value={kubeEnabled}
             onValueChange={setKubeEnabled}
           />
@@ -116,7 +116,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
         </SettingsCard>
         {contexts.data?.error ? <Text style={{ color: theme.colors.statusDanger }}>{contexts.data.error}</Text> : null}
         {contexts.error ? <Text style={{ color: theme.colors.statusDanger }}>{errorMessage(contexts.error)}</Text> : null}
-        {adminWarning(admins) ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>{adminWarning(admins)}</Text> : null}
+        {adminWarning(admins, unknown) ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>{adminWarning(admins, unknown)}</Text> : null}
         <Text style={muted}>{KUBE_CROSSES}</Text>
         <Text style={muted}>{KUBE_REQUIREMENTS.map((line) => `• ${line}`).join("\n")}</Text>
       </SettingsSection>

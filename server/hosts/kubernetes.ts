@@ -231,7 +231,7 @@ export class KubeFronts {
       if (!current()) return;
       // Serving first: a kubectl that reads the new file finds its routes.
       entry.front.configure({ token, secrets, routes });
-      // A VM that did not get its kubeconfig keeps the one it has: the front still serves it.
+      // A VM that did not get its kubeconfig keeps the one it had (none, on a new or recreated host): the front still serves it.
       let unwritten: string | null = null;
       await sbxOk(
         this.deps.run,
@@ -310,7 +310,11 @@ async function isAdmin(upstream: Upstream): Promise<boolean> {
   return (JSON.parse(answer.body) as { status?: { allowed?: unknown } }).status?.allowed === true;
 }
 
-/** This host's kubeconfig contexts for the settings, each usable one asked whether it is an admin (kept a few minutes). */
+/**
+ * This host's kubeconfig contexts for the settings. Only those named in `ask` (the chosen ones) are
+ * asked whether they are admins, since asking runs a context's sign-in command; an answer is kept a
+ * few minutes.
+ */
 export class KubeContexts {
   private readonly admins = new Map<string, { at: number; admin: boolean | null; error: string | null }>();
 
@@ -321,7 +325,7 @@ export class KubeContexts {
     private readonly admin: (upstream: Upstream) => Promise<boolean> = isAdmin,
   ) {}
 
-  async list(setting: string): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[] }> {
+  async list(setting: string, ask: readonly string[] = []): Promise<{ file: string; error: string | null; current: string | null; contexts: KubeContextView[] }> {
     const file = hostKubeconfigPath(setting);
     let doc: KubeDoc;
     try {
@@ -331,7 +335,7 @@ export class KubeContexts {
     }
     const contexts = await Promise.all(
       hostContexts(doc).map(async (context): Promise<KubeContextView> => {
-        if (context.unsupported) return { ...context, admin: null, adminError: null };
+        if (context.unsupported || !ask.includes(context.name)) return { ...context, admin: null, adminError: null };
         return { ...context, ...(await this.adminOf(doc, context.name, file)) };
       }),
     );

@@ -568,6 +568,7 @@ describe("the front", () => {
       for (const [name, subject, ext] of [
         ["server", "/CN=kube", "subjectAltName=DNS:kube.test"],
         ["client", "/CN=admin", "extendedKeyUsage=clientAuth"],
+        ["client2", "/CN=other", "extendedKeyUsage=clientAuth"],
       ]) {
         ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", subject);
         writeFileSync(join(pki, `${name}.ext`), `${ext}\n`);
@@ -607,6 +608,28 @@ describe("the front", () => {
       expect(await upgrade(port, `/c/${id}/exec`, "websocket", "tls", /echo:tls/)).toMatch(/^HTTP\/1\.1 101 /);
       seen.length = 2;
 
+      // Two contexts of the same cluster whose commands give each its own certificate keep a pool each.
+      let handshakes = 0;
+      cluster.on("secureConnection", () => handshakes++);
+      const signer = (cert: string, key: string): CredentialSource => ({
+        get: async () => ({ authorization: null, cert: file(cert), key: file(key), expires: null }),
+        invalidate: () => undefined,
+      });
+      const other = routeId(TOKEN, "other");
+      front.configure({
+        token: TOKEN,
+        secrets: [TOKEN],
+        routes: new Map([
+          [id, { ...tlsUpstream, cert: null, key: null, credential: signer("client.crt", "client.key") }],
+          [other, { ...tlsUpstream, context: "other", cert: null, key: null, credential: signer("client2.crt", "client2.key") }],
+        ]),
+      });
+      const before = handshakes;
+      for (const route of [id, other, id, other]) expect((await ask(port, `/c/${route}/version`)).status).toBe(200);
+      expect(handshakes - before).toBeLessThanOrEqual(2);
+      expect((seen.at(-1)!.socket as import("node:tls").TLSSocket).getPeerCertificate().subject.CN).toBe("other");
+      seen.length = 2;
+
       // The wrong name: the certificate does not pass, and nothing reaches the cluster.
       front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, { ...tlsUpstream, servername: "other.test" }]]) });
       const wrong = await ask(port, `/c/${id}/version`);
@@ -618,7 +641,7 @@ describe("the front", () => {
 });
 
 describe("the contexts the settings show", () => {
-  it("lists the host's contexts and asks each usable one's cluster whether it is an admin, a few minutes at a time", async () => {
+  it("lists the host's contexts and asks each chosen usable one's cluster whether it is an admin, a few minutes at a time", async () => {
     const reviews: Array<{ authorization: string | undefined; body: string }> = [];
     let allowed = true;
     const cluster = http.createServer((req, res) => {
@@ -650,7 +673,11 @@ describe("the contexts the settings show", () => {
     let now = 0;
     const contexts = new KubeContexts(new KubeCredentials({ refresh: async () => local }), async () => local, () => now);
     try {
-      const listed = await contexts.list("/k/config");
+      const ask = ["admin", "stranger", "aws"];
+      // Not chosen: listed, never asked (asking would run its sign-in command).
+      expect((await contexts.list("/k/config")).contexts.map((context) => context.admin)).toEqual([null, null, null]);
+      expect(reviews).toEqual([]);
+      const listed = await contexts.list("/k/config", ask);
       expect(listed).toMatchObject({ file: "/k/config", error: null, current: "admin" });
       expect(listed.contexts).toEqual([
         { name: "admin", server: `http://127.0.0.1:${port}`, namespace: "ops", auth: "token", unsupported: null, admin: true, adminError: null },
@@ -659,11 +686,11 @@ describe("the contexts the settings show", () => {
       ]);
       expect(JSON.parse(reviews[0].body).spec).toEqual({ resourceAttributes: { verb: "*", group: "*", resource: "*" } });
       allowed = false;
-      await contexts.list("/k/config");
+      await contexts.list("/k/config", ask);
       // The admin's answer is kept; the failure is asked again.
       expect(reviews.map((review) => review.authorization).sort()).toEqual(["Bearer nobody", "Bearer nobody", "Bearer root-token"]);
       now += 5 * 60_000;
-      expect((await contexts.list("/k/config")).contexts[0].admin).toBe(false);
+      expect((await contexts.list("/k/config", ask)).contexts[0].admin).toBe(false);
       const unreadable = new KubeContexts(new KubeCredentials({ refresh: async () => local }), async () => {
         throw new Error("kubectl is not on the PATH of Paseo's daemon");
       });
@@ -864,6 +891,62 @@ describe("a host's front", () => {
     fronts.refreshAll();
     await fronts.settled(record.name);
     expect(fronts.view(record.name)).toMatchObject({ state: "ready", error: null });
+  });
+
+  it("serves a context that signs in with a command, and leaves out one that cannot run", async () => {
+    const seen: IncomingMessage[] = [];
+    const cluster = http.createServer();
+    echoServer(cluster, seen);
+    const clusterPort = await listen(cluster);
+    closing.push(() => {
+      cluster.closeAllConnections();
+      cluster.close();
+    });
+    const exec = { apiVersion: "client.authentication.k8s.io/v1", command: "get-token" };
+    const signed: KubeDoc = {
+      clusters: [{ name: "c", cluster: { server: `http://127.0.0.1:${clusterPort}` } }],
+      users: [
+        { name: "plugin", user: { exec } },
+        { name: "asks", user: { exec: { ...exec, interactiveMode: "Always" } } },
+      ],
+      contexts: [
+        { name: "eks", context: { cluster: "c", user: "plugin" } },
+        { name: "sso", context: { cluster: "c", user: "asks" } },
+      ],
+    };
+    const runs: string[] = [];
+    const credentials = new KubeCredentials({
+      run: async (command) => {
+        runs.push(command);
+        return { code: 0, stdout: JSON.stringify({ kind: "ExecCredential", status: { token: "from-plugin" } }), stderr: "" };
+      },
+      refresh: async () => signed,
+    });
+    choice = { ...choice, contexts: ["eks", "sso"] };
+    fronts = new KubeFronts(
+      {
+        paths,
+        run,
+        readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
+        kubeChoice: async () => choice,
+        readKubeconfig: async () => signed,
+        credentials,
+      },
+      (message) => logged.push(message),
+    );
+    closing.push(() => fronts.stopAll());
+    const record = await host();
+    fronts.start(record);
+    await fronts.settled(record.name);
+    const view = fronts.view(record.name)!;
+    expect(view.contexts.map((context) => context.name)).toEqual(["eks"]);
+    expect(view.skipped).toEqual([{ name: "sso", reason: expect.stringMatching(/always asks for input/) }]);
+    const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
+    const id = view.contexts[0].url.split("/c/")[1];
+    const got = await ask(record.kube!.port, `/c/${id}/version`, { host: `localhost:${record.kube!.port}`, "impersonate-user": token });
+    expect(got.status).toBe(200);
+    expect(seen[0].headers.authorization).toBe("Bearer from-plugin");
+    expect(runs).toEqual(["get-token"]);
   });
 
   it("tries the front's port again on each refresh while another process holds it", async () => {

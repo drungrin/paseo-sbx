@@ -1,5 +1,5 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   addHostMcpRpc,
   agentCredentialsRpc,
@@ -215,17 +215,20 @@ export function useRepositoryRules(repository: string | null) {
 }
 
 /**
- * This host's kubeconfig contexts, each usable one asked whether it is an admin. Asking runs a
- * context's sign-in command when it has one, so it is not polled.
+ * This host's kubeconfig contexts, those in `admin` (the chosen ones) asked whether they are admins.
+ * Asking runs a context's sign-in command, so it is not polled, and no other context is asked.
  */
-export function useKubeContexts(kubeconfig: string | null) {
+export function useKubeContexts(kubeconfig: string | null, admin: readonly string[]) {
   const get = useRpc(kubeContextsRpc);
+  const ask = [...new Set(admin)].sort();
   return useQuery({
-    queryKey: ["kube-contexts", kubeconfig],
-    queryFn: () => get({ kubeconfig: kubeconfig! }),
+    queryKey: ["kube-contexts", kubeconfig, ask],
+    queryFn: () => get({ kubeconfig: kubeconfig!, admin: ask }),
     enabled: kubeconfig !== null,
     staleTime: 60_000,
     retry: false,
+    // Choosing a context asks again: the list stays on screen meanwhile.
+    placeholderData: keepPreviousData,
   });
 }
 
