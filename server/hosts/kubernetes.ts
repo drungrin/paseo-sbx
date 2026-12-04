@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -72,30 +71,8 @@ export interface KubeDeps {
   /** A repository's Kubernetes choices (plugin settings), by repository key. */
   kubeChoice: (repository: string) => Promise<KubernetesChoice>;
   readKubeconfig?: (file: string) => Promise<KubeDoc>;
-  /** The credentials of contexts that sign in with a command or an auth provider, shared by every front. */
+  /** The credentials of contexts that sign in with an exec plugin, shared by every front. */
   credentials?: KubeCredentials;
-}
-
-/**
- * Has this host's kubectl sign a context in (an OIDC auth provider refreshes its token and writes
- * it back to the kubeconfig), with its stdin closed, then reads the kubeconfig again.
- */
-export function kubectlRefresh(read: (file: string) => Promise<KubeDoc> = (file) => readHostKubeconfig(file)) {
-  return async (context: string, file: string, matches: (doc: KubeDoc) => boolean): Promise<KubeDoc> => {
-    if (!matches(await read(file))) throw new Error("its OIDC identity or context changed on this host: reload the front");
-    return new Promise((resolve, reject) => {
-      const child = execFile(
-        "kubectl",
-        ["--context", context, "get", "--raw", "/version", "--request-timeout=20s"],
-        { env: { ...process.env, KUBECONFIG: file }, timeout: 30_000 },
-        (error) => {
-          if (error) reject(new Error("kubectl could not renew its OIDC token: sign in again on this host"));
-          else read(file).then(resolve, reject);
-        },
-      );
-      child.stdin?.end();
-    });
-  };
 }
 
 interface Running {
@@ -121,7 +98,7 @@ export class KubeFronts {
     private readonly deps: KubeDeps,
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
   ) {
-    this.credentials = deps.credentials ?? new KubeCredentials({ refresh: kubectlRefresh(deps.readKubeconfig) });
+    this.credentials = deps.credentials ?? new KubeCredentials();
   }
 
   /** Starts a host's front (nothing for a host made without Kubernetes, or one already running). */

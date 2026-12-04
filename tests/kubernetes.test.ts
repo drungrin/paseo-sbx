@@ -121,6 +121,21 @@ describe("the host kubeconfig", () => {
     expect(() => upstreamOf(doc, "aws")).toThrow(/exec plugin \(aws\) names no apiVersion/);
   });
 
+  it("leaves legacy OIDC contexts out even when they have credentials, and recommends an exec plugin", () => {
+    const claims = Buffer.from(JSON.stringify({ iss: "https://issuer.example", sub: "fixture", exp: 4102444800 })).toString("base64url");
+    const legacy: KubeDoc = {
+      clusters: [{ name: "local", cluster: { server: "https://cluster.example" } }],
+      users: [{ name: "legacy", user: { "auth-provider": { name: "oidc", config: { "id-token": `e30.${claims}.fixture`, "refresh-token": "fixture-refresh" } } } }],
+      contexts: [{ name: "legacy", context: { cluster: "local", user: "legacy" } }],
+    };
+    const guidance = /legacy oidc auth provider.*configure a non-interactive exec credential plugin/;
+    expect(hostContexts(legacy)).toMatchObject([{ name: "legacy", auth: "auth-provider", unsupported: expect.stringMatching(guidance) }]);
+    expect(() => upstreamOf(legacy, "legacy")).toThrow(guidance);
+    const guest = guestKubeconfig(legacy, { names: ["legacy"], port: 47001, token: TOKEN, placeholder: "fixture" });
+    expect(guest.contexts).toEqual([]);
+    expect(guest.skipped).toEqual([{ name: "legacy", reason: expect.stringMatching(guidance) }]);
+  });
+
   it("gives the VM the chosen contexts at the front, with the placeholder as as: and no credential", () => {
     const guest = guestKubeconfig(doc, {
       names: ["aws", "dev", "prod", "missing"],
@@ -774,7 +789,7 @@ describe("the contexts the settings show", () => {
     };
     let now = 0;
     let runs = 0;
-    const credentials = new KubeCredentials({ refresh: async () => local, run: async () => {
+    const credentials = new KubeCredentials({ run: async () => {
       runs++;
       return { code: 0, stdout: '{"kind":"ExecCredential","status":{"token":"fake"}}', stderr: "" };
     } });
@@ -810,7 +825,7 @@ describe("the contexts the settings show", () => {
       expect(runs).toBe(0);
       await contexts.list("/k/config", ["plugin"]);
       expect(runs).toBe(1);
-      const unreadable = new KubeContexts(new KubeCredentials({ refresh: async () => local }), async () => {
+      const unreadable = new KubeContexts(new KubeCredentials(), async () => {
         throw new Error("kubectl is not on the PATH of Paseo's daemon");
       });
       expect(await unreadable.list("")).toMatchObject({ error: /kubectl is not on the PATH/, contexts: [] });
@@ -830,7 +845,7 @@ it("does not reuse a negative admin decision after the contents of a token file 
       users: [{ name: "u", user: { tokenFile } }],
     };
     const tested: Array<string | null> = [];
-    const contexts = new KubeContexts(new KubeCredentials({ refresh: async () => doc }), async () => doc, () => 0, async (target) => {
+    const contexts = new KubeContexts(new KubeCredentials(), async () => doc, () => 0, async (target) => {
       tested.push(target.authorization);
       return target.authorization === "Bearer admin-fixture";
     });
@@ -851,7 +866,7 @@ it("rechecks permissions when the same certificate is configured with a differen
     users: [{ name: "u", user: { "client-certificate-data": "Y2VydA==", "client-key-data": "azE=" } }],
   };
   const checked: string[] = [];
-  const contexts = new KubeContexts(new KubeCredentials({ refresh: async () => doc }), async () => doc, () => 0, async (target) => {
+  const contexts = new KubeContexts(new KubeCredentials(), async () => doc, () => 0, async (target) => {
     checked.push(target.key!.toString());
     return true;
   });
@@ -1155,7 +1170,6 @@ describe("a host's front", () => {
         runs.push(command);
         return { code: 0, stdout: JSON.stringify({ kind: "ExecCredential", status: { token: "from-plugin" } }), stderr: "" };
       },
-      refresh: async () => signed,
     });
     choice = { ...choice, contexts: ["eks", "sso"] };
     fronts = new KubeFronts(

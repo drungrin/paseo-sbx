@@ -2,8 +2,7 @@ import { describe, expect, it } from "vitest";
 import { dynamicUnsupported, jwtExpiry, KubeCredentials, parseExecCredential, runCommand, type CommandRunner, type RunResult } from "../server/hosts/kube-credentials";
 import type { KubeDoc } from "../server/hosts/kubeconfig";
 
-const jwt = (exp: number, sub = "dev") => `h.${Buffer.from(JSON.stringify({ exp, iss: "https://idp.example", sub })).toString("base64url")}.s`;
-const oidcDoc = (token: string) => docWith({ "auth-provider": { name: "oidc", config: { "id-token": token, "refresh-token": "r", "idp-issuer-url": "https://idp.example" } } });
+const jwt = (exp: number) => `h.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.s`;
 const execCredential = (status: Record<string, unknown>) => JSON.stringify({ apiVersion: "client.authentication.k8s.io/v1", kind: "ExecCredential", status });
 
 function docWith(user: Record<string, unknown>): KubeDoc {
@@ -27,9 +26,7 @@ describe("credentials got with a command", () => {
     expect(dynamicUnsupported({ exec: { apiVersion: "client.authentication.k8s.io/v1" } })).toMatch(/names no command/);
     expect(dynamicUnsupported(exec({ interactiveMode: "Always" }))).toMatch(/always asks for input/);
     expect(dynamicUnsupported(exec({ interactiveMode: "IfAvailable" }))).toBeNull();
-    expect(dynamicUnsupported({ "auth-provider": { name: "gcp" } })).toMatch(/gcp auth provider, which kubectl no longer runs/);
-    expect(dynamicUnsupported({ "auth-provider": { name: "oidc", config: {} } })).toMatch(/no token yet/);
-    expect(dynamicUnsupported({ "auth-provider": { name: "oidc", config: { "refresh-token": "r" } } })).toBeNull();
+    expect(dynamicUnsupported({ "auth-provider": { name: "gcp" } })).toMatch(/legacy gcp auth provider.*non-interactive exec/);
     expect(dynamicUnsupported({ token: "t" })).toBeNull();
   });
 
@@ -59,7 +56,7 @@ describe("credentials got with a command", () => {
       runs.push({ command, args, env });
       return new Promise((resolve) => (release = resolve));
     };
-    const credentials = new KubeCredentials({ run, now: () => now, env: { PATH: "/bin" }, refresh: async () => ({}) });
+    const credentials = new KubeCredentials({ run, now: () => now, env: { PATH: "/bin" } });
     const doc = docWith(exec({ provideClusterInfo: true }));
     const source = credentials.source(doc, "dev", "/k")!;
     // Read again at a refresh, the same context keeps its source and what it holds.
@@ -113,7 +110,7 @@ describe("credentials got with a command", () => {
       { code: 0, stdout: execCredential({ token: "ok" }), stderr: "" },
     ];
     let runs = 0;
-    const credentials = new KubeCredentials({ run: async () => results[runs++], refresh: async () => ({}) });
+    const credentials = new KubeCredentials({ run: async () => results[runs++] });
     const source = credentials.source(docWith(exec()), "dev", "/k")!;
     await expect(source.get()).rejects.toThrow("get-token is not on the PATH of Paseo's daemon");
     expect(await source.get().catch((error: Error) => error.message)).toBe("get-token failed (exit 1): check its sign-in on this host");
@@ -136,7 +133,6 @@ describe("credentials got with a command", () => {
         seen.push(JSON.parse(env.KUBERNETES_EXEC_INFO!).spec.cluster["certificate-authority-data"]);
         return { code: 0, stdout: execCredential({ token: "ok" }), stderr: "" };
       },
-      refresh: async () => ({}),
     });
     const first = docWith(exec({ provideClusterInfo: true }));
     const second = structuredClone(first);
@@ -147,98 +143,8 @@ describe("credentials got with a command", () => {
   });
 
   it("has nothing to get for a credential in the kubeconfig, and refuses what cannot run", () => {
-    const credentials = new KubeCredentials({ run: async () => ({ code: 0, stdout: "", stderr: "" }), refresh: async () => ({}) });
+    const credentials = new KubeCredentials({ run: async () => ({ code: 0, stdout: "", stderr: "" }) });
     expect(credentials.source(docWith({ token: "t" }), "dev", "/k")).toBeNull();
     expect(() => credentials.source(docWith(exec({ interactiveMode: "Always" })), "dev", "/k")).toThrow(/always asks/);
-  });
-});
-
-describe("credentials of the OIDC auth provider", () => {
-  it("uses the new account after a reread, even while the previous account is renewing", async () => {
-    const now = 1_000_000;
-    const oldToken = jwt(now / 1000 + 20, "old");
-    const newToken = jwt(now / 1000 + 600, "new");
-    const oldDoc = oidcDoc(oldToken);
-    const newDoc = oidcDoc(newToken);
-    let finish!: (doc: KubeDoc) => void;
-    const credentials = new KubeCredentials({ now: () => now, refresh: async () => new Promise((resolve) => (finish = resolve)) });
-    const old = credentials.source(oldDoc, "dev", "/k")!;
-    const refused = await old.get();
-    expect(refused.authorization).toBe(`Bearer ${oldToken}`); // Still valid within the exec renewal margin.
-    old.invalidate(refused);
-    const pending = old.get();
-    const latest = credentials.source(newDoc, "dev", "/k")!;
-    expect((await latest.get()).authorization).toBe(`Bearer ${newToken}`);
-    finish(newDoc);
-    await expect(pending).rejects.toThrow(/identity changed/);
-    expect((await latest.get()).authorization).toBe(`Bearer ${newToken}`);
-  });
-
-  it("accepts only a usable renewal for the same destination and identity", async () => {
-    const now = 1_000_000;
-    const before = oidcDoc(jwt(now / 1000 + 120));
-    const after = oidcDoc(jwt(now / 1000 + 300));
-    const moved = structuredClone(after);
-    moved.clusters![0].cluster.server = "https://different.example";
-    const wrongProvider = structuredClone(after);
-    (wrongProvider.users![0].user["auth-provider"] as { config: Record<string, string> }).config["idp-issuer-url"] = "https://different.example";
-    const differentAccount = oidcDoc(jwt(now / 1000 + 200, "different-account"));
-    let disk = before;
-    let result = before;
-    const credentials = new KubeCredentials({
-      now: () => now,
-      refresh: async (_context, _file, matches) => {
-        if (!matches(disk)) throw new Error("changed before refresh");
-        return result;
-      },
-    });
-    const source = credentials.source(before, "dev", "/k")!;
-    source.invalidate(await source.get());
-    await expect(source.get()).rejects.toThrow(/could not refresh/); // Refused token has not expired yet.
-    disk = differentAccount;
-    await expect(source.get()).rejects.toThrow(/changed before refresh/);
-    disk = before;
-    for (const changed of [moved, wrongProvider]) {
-      result = changed;
-      await expect(source.get()).rejects.toThrow(/context changed/);
-    }
-    result = after;
-    expect((await source.get()).authorization).toBe(`Bearer ${jwt(now / 1000 + 300)}`);
-  });
-
-  it("uses its token while valid, then has kubectl refresh it and reads the kubeconfig again", async () => {
-    let now = 1_000_000_000;
-    const oidc = (token: string) => docWith({ "auth-provider": { name: "oidc", config: { "id-token": token, "refresh-token": "r", "idp-issuer-url": "https://idp.example" } } });
-    const refreshed: Array<[string, string]> = [];
-    let next = oidc(jwt(now / 1000 + 7200));
-    const credentials = new KubeCredentials({
-      run: async () => {
-        throw new Error("no command for OIDC");
-      },
-      now: () => now,
-      refresh: async (context, file) => {
-        refreshed.push([context, file]);
-        return next;
-      },
-    });
-    const first = jwt(now / 1000 + 3600);
-    const source = credentials.source(oidc(first), "dev", "/home/u/.kube/config")!;
-    expect((await source.get()).authorization).toBe(`Bearer ${first}`);
-    expect(refreshed).toEqual([]);
-
-    now += 3_600_000;
-    const second = (await source.get()).authorization;
-    expect(second).toBe(`Bearer ${jwt(1_000_000_000 / 1000 + 7200)}`);
-    expect(refreshed).toEqual([["dev", "/home/u/.kube/config"]]);
-    expect(credentials.source(next, "dev", "/home/u/.kube/config")).toBe(source);
-    expect(credentials.source(oidc(first), "dev", "/home/u/.kube/config")).not.toBe(source);
-
-    // kubectl could not refresh it: the token it left is still expired.
-    now += 7_200_000;
-    next = oidc(jwt(1));
-    await expect(source.get()).rejects.toThrow(/could not refresh its OIDC token: sign in again on this host/);
-    // No refresh token: nothing to try.
-    const lone = credentials.source(docWith({ "auth-provider": { name: "oidc", config: { "id-token": jwt(1), "idp-issuer-url": "https://other.example" } } }), "dev", "/k")!;
-    await expect(lone.get()).rejects.toThrow(/has no refresh token/);
   });
 });

@@ -6,7 +6,8 @@ export const KUBE_REQUIREMENTS = [
   "kubectl in the VM signs in with a placeholder in its kubeconfig's as: field, which the sandbox's proxy swaps for the front's token. A client that ignores as: (some SDKs, tools that build their own credentials) cannot sign in.",
   "The kubectl kit gives the VM kubectl 1.36. Another kubectl needs 1.30 or newer for exec and attach; port-forward needs kubectl and the cluster at 1.31 or newer. These go over WebSocket: SPDY does not pass the sandbox's proxy.",
   "Agents cannot impersonate: kubectl --as replaces the placeholder, so the front refuses the request (401), and --as-group or other Impersonate-* headers are dropped.",
-  "A context that signs in with a command (an exec plugin: EKS, GKE, kubelogin...) or OIDC signs in on this host with standard input closed. If it needs interaction, sign in on this host first.",
+  "An exec credential plugin (EKS, GKE, kubelogin…) runs on this host with standard input closed. If it needs interaction, sign in on this host first.",
+  "Legacy auth-provider entries, including oidc, are not supported. Configure a non-interactive exec credential plugin on this host.",
 ] as const;
 
 /** What crosses into a sandbox given a context. */
@@ -41,7 +42,7 @@ const AUTH_LABEL: Record<KubeContextView["auth"], string> = {
   "token-file": "token file",
   basic: "password",
   exec: "a command (exec plugin)",
-  "auth-provider": "an auth provider",
+  "auth-provider": "a legacy auth provider",
   none: "no credential",
 };
 

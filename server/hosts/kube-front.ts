@@ -201,7 +201,7 @@ function tlsOptions(upstream: Upstream, signed?: Signed): tls.ConnectionOptions 
   };
 }
 
-/** How the front signs in to a cluster for one request: the kubeconfig's credential, or the one a command or an auth provider gave. */
+/** How the front signs in to a cluster for one request: the kubeconfig's credential, or the one an exec plugin gave. */
 interface Signed {
   authorization: string | null;
   cert: Buffer | null;

@@ -29,7 +29,7 @@ Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to requests for the service's hosts. Your gateway's token is stored this way for each sandbox.
 - MCP servers, through sbx's MCP gateway on this host, which keeps their tokens and keys. Each sandbox has a fixed set: its agents cannot add servers.
 - Ports you publish, on `127.0.0.1` only.
-- Kubernetes, when its repository has it on: the API of the chosen contexts of this host's kubeconfig, through a front on this host that signs in with this host's credentials (certificate, token, or an exec plugin or OIDC run here, never interactively). The VM gets a placeholder useless outside its proxy, never a key; what crosses is the power of each context's identity while the sandbox exists, and the screens warn when a context is an admin. Set it in the plugin settings, and per repository in **Details → Kubernetes**.
+- Kubernetes, when its repository has it on: the API of the chosen contexts of this host's kubeconfig, through a front on this host that signs in with this host's credentials (certificate, token, or a non-interactive exec plugin run here). The VM gets a placeholder useless outside its proxy, never a key; what crosses is the power of each context's identity while the sandbox exists, and the screens warn when a context is an admin. Set it in the plugin settings, and per repository in **Details → Kubernetes**.
 
 The plugin's sbx instance is its own: its sandboxes, settings, network policy, secrets and Docker sign-in are apart from your own `sbx`, and it does not use your OS keyring, so your global sbx secrets do not reach sandbox hosts. Before any VM runs, the plugin turns off the instance's SSH agent forwarding and its opening of URLs in your browser.
 
@@ -46,7 +46,7 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 ## Limits
 
 - Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each through an API key, never a sign-in (Claude Code can use a Claude gateway instead); a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
-- Kubernetes: exec plugins run with standard input closed (sign in on this host first), clients that ignore kubectl's `as:` cannot sign in, `port-forward` needs kubectl and the cluster at 1.31 or newer, and `kubectl get -w` and `logs -f` stall behind sbx's proxy.
+- Kubernetes: legacy `auth-provider` entries, including `oidc`, are not supported; use a non-interactive exec credential plugin instead. Exec plugins run with standard input closed (sign in on this host first); clients that ignore kubectl's `as:` cannot sign in, `port-forward` needs kubectl and the cluster at 1.31 or newer, and `kubectl get -w` and `logs -f` stall behind sbx's proxy.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.
 

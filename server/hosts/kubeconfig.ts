@@ -48,7 +48,7 @@ export interface Upstream {
   key: Buffer | null;
   /** The `Authorization` value the front sets: `Bearer <token>` or `Basic <...>`. */
   authorization: string | null;
-  /** For a context that signs in with a command or an auth provider: its credential, got when needed. */
+  /** For a context that signs in with an exec plugin: its credential, got when needed. */
   credential: CredentialSource | null;
 }
 
@@ -60,8 +60,8 @@ function entries<Key extends "clusters" | "users" | "contexts">(doc: KubeDoc, ke
 
 export function authOf(user: Fields | undefined): KubeAuth {
   if (!user) return "none";
-  if (user.exec) return "exec";
   if (user["auth-provider"]) return "auth-provider";
+  if (user.exec) return "exec";
   if (string(user["client-certificate-data"])) return "client-certificate";
   if (string(user.token)) return "token";
   if (string(user.tokenFile)) return "token-file";
@@ -100,7 +100,7 @@ function unsupportedOf(found: NonNullable<ReturnType<typeof lookup>>): string | 
   if (userName && !user) return `its user ${userName} is not in the kubeconfig`;
   const dynamic = dynamicUnsupported(user);
   if (dynamic) return dynamic;
-  if (!user?.exec && !user?.["auth-provider"] && string(user?.["client-certificate-data"]) && !string(user?.["client-key-data"])) return "its client certificate has no key";
+  if (!user?.exec && string(user?.["client-certificate-data"]) && !string(user?.["client-key-data"])) return "its client certificate has no key";
   return null;
 }
 
@@ -123,7 +123,7 @@ const base64 = (value: unknown): Buffer | null => (string(value) ? Buffer.from(v
 /**
  * What the front needs to reach a usable context's cluster. A token file is read now, so a rotated
  * one is picked up at the next refresh; `readFile` is for tests. A context that signs in with a
- * command or an auth provider needs `credentials` (`KubeCredentials.source` for the kubeconfig's file).
+ * command needs `credentials` (`KubeCredentials.source` for the kubeconfig's file).
  */
 export function upstreamOf(
   doc: KubeDoc,
@@ -138,7 +138,7 @@ export function upstreamOf(
   const cluster = found.cluster!;
   const user = found.user ?? {};
   const credential = credentials?.(doc, name) ?? null;
-  if (!credential && (user.exec || user["auth-provider"])) throw new Error("it signs in with a command or an auth provider, which needs the front's credentials");
+  if (!credential && user.exec) throw new Error("it signs in with a command, which needs the front's credentials");
   let authorization: string | null = null;
   if (!credential) {
     const token = string(user.token) ?? (string(user.tokenFile) ? readFile(user.tokenFile as string).trim() : null);
