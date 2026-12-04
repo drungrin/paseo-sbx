@@ -648,7 +648,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         gatewayPlaceholder: null,
         gatewayBaseUrl: null,
         gatewayRule: null,
-        kube: null,
+        // Its front's port stays held while the VM is made again: no other host takes it meanwhile.
+        kube: kubeChoice.enabled ? record.kube : null,
         workload: WORKLOAD.ref,
         mix: mixRecord(mix),
         agents: [],

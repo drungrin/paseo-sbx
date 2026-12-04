@@ -14,6 +14,7 @@ import {
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
+  kubeContextsRpc,
   listHostsRpc,
   publishHostPortRpc,
   recreateHostRpc,
@@ -26,7 +27,8 @@ import {
   unpublishHostPortRpc,
 } from "../shared/hosts";
 import { getOperationRpc, type OperationView } from "../shared/operations";
-import { sandboxSettings, type SandboxSettings } from "../shared/settings";
+import { kubernetesChoice } from "../shared/kubernetes";
+import { sandboxSettings, type RepoKubernetes, type SandboxSettings } from "../shared/settings";
 
 /** Waits for an operation that came back as running, polling `operation.get`. */
 export function useAwaitOperation() {
@@ -210,6 +212,64 @@ export function useRepositoryRules(repository: string | null) {
     onSettled: () => client.invalidateQueries({ queryKey: ["host-network"] }),
   });
   return { ready: settings.status === "ready", rules, save };
+}
+
+/**
+ * This host's kubeconfig contexts, those in `admin` (the chosen ones) asked whether they are admins.
+ * Asking runs a context's sign-in command, so it is not polled, and no other context is asked.
+ */
+export function useKubeContexts(kubeconfig: string | null, admin: readonly string[], preview?: string) {
+  const get = useRpc(kubeContextsRpc);
+  const ask = [...new Set(admin)].sort();
+  return useQuery({
+    queryKey: ["kube-contexts", kubeconfig, ask, preview],
+    queryFn: () => get({ kubeconfig: kubeconfig!, admin: ask }),
+    enabled: kubeconfig !== null,
+    staleTime: 60_000,
+    retry: false,
+    // Choosing a context asks again: the list stays on screen meanwhile.
+    placeholderData: (previous, query) => query?.queryKey[1] === kubeconfig ? previous : undefined,
+  });
+}
+
+/** Drops unset fields and empty maps, so what follows the global settings is not stored. */
+function compactKubernetes(own: RepoKubernetes): RepoKubernetes {
+  const next: RepoKubernetes = {};
+  if (own.enabled !== undefined) next.enabled = own.enabled;
+  if (own.contexts && Object.keys(own.contexts).length > 0) next.contexts = own.contexts;
+  if (own.namespaces && Object.keys(own.namespaces).length > 0) next.namespaces = own.namespaces;
+  if (own.current) next.current = own.current;
+  if (own.noDefault) next.noDefault = true;
+  return next;
+}
+
+/**
+ * A repository's own Kubernetes choices (plugin settings, `hostKubernetes`), what they make with the
+ * global ones, and a save that replaces them. The server applies a change to the running fronts of
+ * the repository's sandbox hosts.
+ */
+export function useRepositoryKubernetes(repository: string | null) {
+  const settings = useSettings(sandboxSettings);
+  const client = useQueryClient();
+  const ready = settings.status === "ready" && repository !== null;
+  const own: RepoKubernetes = ready ? (settings.values.hostKubernetes[repository] ?? {}) : {};
+  const save = useMutation({
+    mutationFn: async (next: RepoKubernetes) => {
+      if (settings.status !== "ready" || !repository) throw new Error("settings or the repository are not known yet: try again");
+      const hostKubernetes = { ...settings.values.hostKubernetes, [repository]: compactKubernetes(next) };
+      if (Object.keys(hostKubernetes[repository]).length === 0) delete hostKubernetes[repository];
+      await saveSettings(settings, { ...settings.values, hostKubernetes });
+    },
+    // The fronts apply it right after the save; the host's next poll shows it.
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
+  });
+  return {
+    ready,
+    global: settings.status === "ready" ? settings.values.kubernetes : null,
+    own,
+    choice: ready ? kubernetesChoice(settings.values, repository) : null,
+    save,
+  };
 }
 
 /** The sandbox instance's Docker sign-in; polled fast while a sign-in waits for its code. */

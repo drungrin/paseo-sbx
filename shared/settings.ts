@@ -23,7 +23,7 @@ export const repoKubernetesSchema = z.object({
   namespaces: z.record(z.string(), z.string()).optional(),
   /** The context its sandboxes use by default; unset uses the host's current one. */
   current: z.string().optional(),
-  /** No default context: kubectl without --context fails instead of reaching a host cluster. */
+  /** No default context in the generated kubeconfig; the VM's own config is unchanged. */
   noDefault: z.boolean().optional(),
 });
 export type RepoKubernetes = z.infer<typeof repoKubernetesSchema>;

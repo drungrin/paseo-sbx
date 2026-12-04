@@ -1558,9 +1558,15 @@ describe("provisioning", () => {
       // Recreate keeps the port and makes a new token; Remove takes the token away.
       const before = readFileSync(token, "utf8");
       const base = deps.run;
-      deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+      let heldAtCreate: boolean | null = null;
+      deps.run = async (args, options) => {
+        if (args[0] === "create") heldAtCreate = reservedPorts(listRecords(paths)).has(41235);
+        return args[0] === "ls" ? ok("[]") : base(args, options);
+      };
       const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
       expect(after.kube).toEqual(kube);
+      // While the VM is made again, no other host can take the front's port.
+      expect(heldAtCreate).toBe(true);
       expect(readFileSync(token, "utf8")).not.toBe(before);
       kubeChoice = { ...kubeChoice, enabled: false };
       expect((await recreateHost(deps, hostsApi, name, { agents: ["claude"] })).kube).toBeNull();
@@ -2881,6 +2887,7 @@ exec "${realGit}" "$@"
       "hosts.stop",
       "hosts.recreate",
       "hosts.network",
+      "hosts.kube-contexts",
       "hosts.details",
       "hosts.port-publish",
       "hosts.port-unpublish",

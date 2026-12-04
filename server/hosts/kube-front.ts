@@ -3,6 +3,7 @@ import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerRespon
 import https from "node:https";
 import net, { type Socket } from "node:net";
 import tls from "node:tls";
+import type { Credential } from "./kube-credentials";
 import type { Upstream } from "./kubeconfig";
 
 /**
@@ -114,7 +115,7 @@ export interface FrontConfig {
   routes: ReadonlyMap<string, Upstream>;
 }
 
-type Gate = { status: number; reason: string } | { upstream: Upstream; path: string; headers: Record<string, string | string[]> };
+type Gate = { status: number; reason: string } | { route: string; upstream: Upstream; path: string; headers: Record<string, string | string[]> };
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value).digest();
@@ -182,21 +183,110 @@ export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number
   if (/\/\/|\/\.\.?(\/|$)|%|\\/.test(path)) return { status: 400, reason: "the path has .., //, a backslash or an encoded character" };
   const headers = forwardedHeaders(req.headers, config.secrets);
   if (typeof headers === "string") return { status: 403, reason: headers };
-  if (upstream.authorization) headers.authorization = upstream.authorization;
   const prefix = upstream.url.pathname.replace(/\/+$/, "");
-  return { upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
+  return { route: match[1], upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
 }
 
-function tlsOptions(upstream: Upstream): tls.ConnectionOptions {
+function tlsOptions(upstream: Upstream, signed?: Signed): tls.ConnectionOptions {
   const name = upstream.servername ?? upstream.url.hostname.replace(/^\[(.*)\]$/, "$1");
+  const cert = signed ? signed.cert : upstream.credential ? null : upstream.cert;
+  const key = signed ? signed.key : upstream.credential ? null : upstream.key;
   return {
     ...(upstream.ca ? { ca: upstream.ca } : {}),
-    ...(upstream.cert ? { cert: upstream.cert } : {}),
-    ...(upstream.key ? { key: upstream.key } : {}),
+    ...(cert ? { cert } : {}),
+    ...(key ? { key } : {}),
     // An address is no server name: the certificate is then checked against the address itself.
     ...(net.isIP(name) ? {} : { servername: name }),
     rejectUnauthorized: !upstream.insecure,
   };
+}
+
+/** How the front signs in to a cluster for one request: the kubeconfig's credential, or the one an exec plugin gave. */
+interface Signed {
+  authorization: string | null;
+  cert: Buffer | null;
+  key: Buffer | null;
+  credential?: Credential;
+}
+
+async function signIn(upstream: Upstream): Promise<Signed> {
+  if (!upstream.credential) return { authorization: upstream.authorization, cert: upstream.cert, key: upstream.key };
+  const credential = await upstream.credential.get();
+  return { authorization: credential.authorization, cert: credential.cert, key: credential.key, credential };
+}
+
+const hash = (value: Buffer | null) => (value ? createHash("sha256").update(value).digest("hex") : "");
+
+/** The transport identity a pool is keyed by within its route. */
+function poolKey(upstream: Upstream, signed?: Signed): string {
+  return JSON.stringify([upstream.url.href, hash(upstream.ca), upstream.servername, upstream.insecure, hash(signed ? signed.cert : upstream.credential ? null : upstream.cert), hash(signed ? signed.key : upstream.credential ? null : upstream.key)]);
+}
+
+/** A context's route as configured: the pools a refresh keeps, and those a renewed certificate replaces. */
+const routeKey = (upstream: Upstream) => JSON.stringify([upstream.context, poolKey(upstream)]);
+
+// Sign-in commands can put credentials and login URLs in their diagnostics. Never send them to the VM.
+const signInFailed = (upstream: Upstream) => `cannot sign in to ${upstream.context} on this host: check its credentials on the host`;
+const sendFailed = "could not prepare the request to the cluster";
+
+/** One bounded request to a context's cluster for the settings' permissions check. */
+export async function askCluster(upstream: Upstream, method: string, path: string, body: unknown, timeoutMs = 8000): Promise<{ status: number; body: string }> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("permission check timed out"));
+      controller.abort();
+    }, timeoutMs);
+  });
+  const request = async () => {
+    const signed = await signIn(upstream);
+    // Do not cancel a shared sign-in, but do not send a late admin review either.
+    if (controller.signal.aborted) throw new Error("permission check timed out");
+    const payload = JSON.stringify(body);
+    const send = upstream.url.protocol === "https:" ? https.request : http.request;
+    return new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const outgoing = send(
+        {
+          ...(upstream.url.protocol === "https:" ? tlsOptions(upstream, signed) : {}),
+          protocol: upstream.url.protocol,
+          hostname: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
+          port: portOf(upstream.url),
+          method,
+          path: `${upstream.url.pathname.replace(/\/+$/, "")}${path}`,
+          headers: {
+            accept: "application/json",
+            ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+            ...(signed.authorization ? { authorization: signed.authorization } : {}),
+          },
+          signal: controller.signal,
+          agent: false,
+        },
+        (incoming) => {
+          if (incoming.statusCode === 401 && signed.credential) upstream.credential?.invalidate(signed.credential);
+          const chunks: Buffer[] = [];
+          let size = 0;
+          incoming.on("data", (chunk: Buffer) => {
+            size += chunk.length;
+            if (size <= REFUSAL_LIMIT) chunks.push(chunk);
+            else {
+              reject(new Error("permission check response is too large"));
+              outgoing.destroy();
+            }
+          });
+          incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+          incoming.on("error", reject);
+        },
+      );
+      outgoing.on("error", reject);
+      outgoing.end(payload);
+    });
+  };
+  try {
+    return await Promise.race([request(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The cluster's response headers the VM gets: a redirect is not followed, nor handed to the VM (it would name the cluster's own address). */
@@ -223,8 +313,11 @@ export class KubeFront {
   private readonly server: http.Server;
   private config: FrontConfig | null = null;
   private notReady = "the front is starting";
-  private agents = new Map<Upstream, http.Agent>();
+  /** Connection pools by `poolKey`, kept across a refresh while a route still uses them. */
+  private agents = new Map<string, { agent: http.Agent; upstream: string }>();
   private readonly sockets = new Set<Socket>();
+  private readonly active = new Set<{ route: string; upstream: Upstream; abort(): void }>();
+  private readonly protectedSecrets = new Set<string>();
 
   constructor(readonly port: number) {
     this.server = http.createServer((req, res) => this.request(req, res));
@@ -246,19 +339,61 @@ export class KubeFront {
     });
   }
 
+  /** Filter both sides of a proxy-token rotation, including requests already in transit. */
+  protectSecret(secret: string): void {
+    if (this.protectedSecrets.has(secret)) return;
+    this.protectedSecrets.add(secret);
+    if (this.config) this.config = { ...this.config, secrets: [...this.protectedSecrets] };
+  }
+
   /** Routes and tokens, or none (the front then answers 503 with `why`). */
   configure(config: FrontConfig | null, why = "the front is starting"): void {
-    const before = this.agents;
-    this.config = config;
-    this.notReady = why;
-    this.agents = new Map();
-    for (const upstream of config?.routes.values() ?? []) {
-      this.agents.set(
-        upstream,
-        upstream.url.protocol === "https:" ? new https.Agent({ ...tlsOptions(upstream), keepAlive: true }) : new http.Agent({ keepAlive: true }),
-      );
+    const sameToken = this.config?.token === config?.token;
+    if (config) {
+      this.protectedSecrets.add(config.token);
+      for (const secret of config.secrets) this.protectedSecrets.add(secret);
     }
-    for (const agent of before.values()) agent.destroy();
+    this.config = config && { ...config, secrets: [...this.protectedSecrets] };
+    this.notReady = why;
+    for (const stream of this.active) {
+      const next = config?.routes.get(stream.route);
+      const previous = stream.upstream;
+      // Re-reading equivalent configuration need not break an ongoing stream. Removing the route
+      // or replacing its endpoint or identity must break it, even after an upgrade took over.
+      if (next && sameToken && routeKey(previous) === routeKey(next) && previous.authorization === next.authorization && previous.credential === next.credential) continue;
+      this.active.delete(stream);
+      stream.abort();
+    }
+    // A refresh keeps the pools of the clusters it still serves: their requests go on.
+    const serving = new Set([...(config?.routes.values() ?? [])].map(routeKey));
+    for (const [key, entry] of this.agents) {
+      if (serving.has(entry.upstream)) continue;
+      entry.agent.destroy();
+      this.agents.delete(key);
+    }
+  }
+
+  private track(route: string, upstream: Upstream, owner: ServerResponse | Socket, abort: () => void): void {
+    const stream = { route, upstream, abort };
+    this.active.add(stream);
+    owner.once("close", () => this.active.delete(stream));
+  }
+
+  /** The pool for a request; a credential command that gave a new client certificate gets a new one. */
+  private agentFor(upstream: Upstream, signed: Signed): http.Agent {
+    const base = routeKey(upstream);
+    const key = JSON.stringify([base, poolKey(upstream, signed)]);
+    const found = this.agents.get(key);
+    if (found) return found.agent;
+    // The pool of this context's certificate that was replaced closes once its requests have had time to end.
+    for (const [other, entry] of this.agents) {
+      if (entry.upstream !== base || !signed.cert) continue;
+      this.agents.delete(other);
+      setTimeout(() => entry.agent.destroy(), 60_000).unref();
+    }
+    const agent = upstream.url.protocol === "https:" ? new https.Agent({ ...tlsOptions(upstream, signed), keepAlive: true }) : new http.Agent({ keepAlive: true });
+    this.agents.set(key, { agent, upstream: base });
+    return agent;
   }
 
   close(): Promise<void> {
@@ -280,7 +415,22 @@ export class KubeFront {
       res.writeHead(400, { "content-type": "application/json" }).end(status(SPDY_REFUSED.replace(/^paseo-sbx: /, ""), 400));
       return;
     }
-    const { upstream, path, headers } = decided;
+    const { upstream } = decided;
+    const refuse = (code: number, reason: string) => {
+      if (res.destroyed) return;
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(code, { "content-type": "application/json", connection: "close" }).end(status(reason, code));
+    };
+    void signIn(upstream).then((signed) => {
+      const latest = gate(req, this.port, this.config, this.notReady);
+      if ("status" in latest) return refuse(latest.status, latest.reason);
+      if (latest.upstream !== upstream) return refuse(503, "the context changed while signing in; try again");
+      this.forward(req, res, latest.route, upstream, latest.path, latest.headers, signed);
+    }, () => refuse(502, signInFailed(upstream))).catch(() => refuse(502, sendFailed));
+  }
+
+  private forward(req: IncomingMessage, res: ServerResponse, route: string, upstream: Upstream, path: string, headers: Record<string, string | string[]>, signed: Signed): void {
+    if (res.destroyed) return;
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send(
       {
@@ -289,10 +439,12 @@ export class KubeFront {
         port: portOf(upstream.url),
         method: req.method,
         path,
-        headers: { ...headers, host: upstream.url.host },
-        agent: this.agents.get(upstream),
+        headers: { ...headers, ...(signed.authorization ? { authorization: signed.authorization } : {}), host: upstream.url.host },
+        agent: this.agentFor(upstream, signed),
       },
       (incoming) => {
+        // Refused: a credential a command gave is got again for the next request.
+        if (incoming.statusCode === 401 && signed.credential) upstream.credential?.invalidate(signed.credential);
         res.writeHead(incoming.statusCode ?? 502, responseHeaders(incoming));
         // At once, as the cluster sent them: a watch may wait long for its first event.
         res.flushHeaders();
@@ -301,8 +453,13 @@ export class KubeFront {
       },
     );
     outgoing.on("error", (error) => {
+      if (res.destroyed) return;
       if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(status(`cannot reach the cluster: ${error.message}`, 502));
       else res.destroy();
+    });
+    this.track(route, upstream, res, () => {
+      res.destroy();
+      outgoing.destroy();
     });
     res.on("close", () => outgoing.destroy());
     req.pipe(outgoing);
@@ -310,6 +467,7 @@ export class KubeFront {
 
   private upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
     const refuse = (code: number, reason: string) => {
+      if (socket.destroyed) return;
       const body = status(reason, code);
       socket.end(`HTTP/1.1 ${code} ${http.STATUS_CODES[code] ?? ""}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
     };
@@ -318,10 +476,31 @@ export class KubeFront {
     if ("status" in decided) return refuse(decided.status, decided.reason);
     const kind = String(req.headers.upgrade ?? "").toLowerCase();
     if (kind !== "websocket") return refuse(400, kind.startsWith("spdy") ? SPDY_REFUSED.replace(/^paseo-sbx: /, "") : `cannot upgrade to ${kind || "(none)"}`);
-    const { upstream, path, headers } = decided;
+    const { upstream } = decided;
+    void signIn(upstream).then((signed) => {
+      if (socket.destroyed) return;
+      const latest = gate(req, this.port, this.config, this.notReady);
+      if ("status" in latest) return refuse(latest.status, latest.reason);
+      if (latest.upstream !== upstream) return refuse(503, "the context changed while signing in; try again");
+      this.pipeUpgrade(req, socket, head, latest.route, upstream, latest.path, latest.headers, signed, refuse);
+    }, () => refuse(502, signInFailed(upstream))).catch(() => refuse(502, sendFailed));
+  }
+
+  private pipeUpgrade(
+    req: IncomingMessage,
+    socket: Socket,
+    head: Buffer,
+    route: string,
+    upstream: Upstream,
+    path: string,
+    headers: Record<string, string | string[]>,
+    signed: Signed,
+    refuse: (code: number, reason: string) => void,
+  ): void {
+    if (signed.authorization) headers = { ...headers, authorization: signed.authorization };
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send({
-      ...(upstream.url.protocol === "https:" ? tlsOptions(upstream) : {}),
+      ...(upstream.url.protocol === "https:" ? tlsOptions(upstream, signed) : {}),
       protocol: upstream.url.protocol,
       hostname: upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
       port: portOf(upstream.url),
@@ -336,9 +515,17 @@ export class KubeFront {
       if (!answered) refuse(502, `cannot reach the cluster: ${error.message}`);
       socket.destroy();
     });
+    let upgraded: Socket | undefined;
+    this.track(route, upstream, socket, () => {
+      socket.destroy();
+      outgoing.destroy();
+      upgraded?.destroy();
+    });
     socket.on("close", () => outgoing.destroy());
     outgoing.on("upgrade", (incoming: IncomingMessage, cluster: Socket, clusterHead: Buffer) => {
       answered = true;
+      if (socket.destroyed) return void cluster.destroy();
+      upgraded = cluster;
       outgoing.setTimeout(0);
       let response = `HTTP/1.1 101 ${incoming.statusMessage || "Switching Protocols"}\r\n`;
       for (let i = 0; i < incoming.rawHeaders.length; i += 2) response += `${incoming.rawHeaders[i]}: ${incoming.rawHeaders[i + 1]}\r\n`;
@@ -355,6 +542,7 @@ export class KubeFront {
     // Refused: the cluster's status and whole body, with the same headers as any response.
     outgoing.on("response", (incoming: IncomingMessage) => {
       answered = true;
+      if (incoming.statusCode === 401 && signed.credential) upstream.credential?.invalidate(signed.credential);
       const chunks: Buffer[] = [];
       let size = 0;
       incoming.on("data", (chunk: Buffer) => {
