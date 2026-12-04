@@ -48,6 +48,54 @@ const ROUTE = /^\/c\/([0-9a-f]{16})(\/[^?#]*)?(\?[^#]*)?$/;
 export const SPDY_REFUSED =
   "paseo-sbx: SPDY streams do not pass the sandbox's proxy. Use kubectl 1.30 or newer (WebSocket) for exec and attach, and kubectl and the cluster at 1.31 or newer for port-forward.";
 
+/**
+ * sbx's proxy sends a response to the VM in 4096-byte blocks, each only once it is full or the
+ * response ends (measured with sbx 0.54.0), headers included. A watch's last event then waits for
+ * more bytes, and Go's HTTP client, inside a chunk the proxy holds the end of, returns none of it:
+ * `kubectl wait`, `rollout status` and `run -i` would hang, and a watch with no event yet holds
+ * kubectl's exit until the next bookmark. An informer's watch (client-go asks for bookmarks) starts
+ * again from its last event when the response ends, so the front ends one shortly after its last
+ * event, or after a while with none; the end makes the proxy send what it holds. A watch shorter
+ * than a second with no event counts as an error to client-go, hence the longer idle wait. Drop
+ * this once sbx's proxy flushes.
+ */
+export const WATCH_QUIET_MS = 250;
+export const WATCH_IDLE_MS = 1500;
+
+/** A watch from client-go's informers, which resume on their own when the response ends. */
+function resumable(path: string, incoming: IncomingMessage): boolean {
+  const [pathname = "", query = ""] = path.split("?", 2);
+  const params = new URLSearchParams(query);
+  const watch = /\/watch\//.test(pathname) || ["true", "1"].includes(params.get("watch") ?? "");
+  return watch && params.get("allowWatchBookmarks") === "true" && incoming.statusCode === 200;
+}
+
+/** Pipes a resumable watch, and ends it `WATCH_QUIET_MS` after its last event, or `WATCH_IDLE_MS` with none. */
+function endWhenQuiet(incoming: IncomingMessage, res: ServerResponse): void {
+  let timer: NodeJS.Timeout | undefined;
+  const endIn = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      res.end();
+      incoming.destroy();
+    }, ms);
+  };
+  endIn(WATCH_IDLE_MS);
+  incoming.on("data", (chunk: Buffer) => {
+    res.write(chunk);
+    endIn(WATCH_QUIET_MS);
+  });
+  incoming.on("end", () => {
+    clearTimeout(timer);
+    res.end();
+  });
+  incoming.on("error", () => {
+    clearTimeout(timer);
+    res.destroy();
+  });
+  res.on("close", () => clearTimeout(timer));
+}
+
 export interface FrontConfig {
   /** The front's token, as the proxy writes it in for the placeholder. */
   token: string;
@@ -130,11 +178,13 @@ export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number
 }
 
 function tlsOptions(upstream: Upstream): tls.ConnectionOptions {
+  const name = upstream.servername ?? upstream.url.hostname.replace(/^\[(.*)\]$/, "$1");
   return {
     ...(upstream.ca ? { ca: upstream.ca } : {}),
     ...(upstream.cert ? { cert: upstream.cert } : {}),
     ...(upstream.key ? { key: upstream.key } : {}),
-    servername: upstream.servername ?? upstream.url.hostname.replace(/^\[(.*)\]$/, "$1"),
+    // An address is no server name: the certificate is then checked against the address itself.
+    ...(net.isIP(name) ? {} : { servername: name }),
     rejectUnauthorized: !upstream.insecure,
   };
 }
@@ -201,6 +251,13 @@ export class KubeFront {
       res.writeHead(decided.status, { "content-type": "application/json" }).end(status(decided.reason, decided.status));
       return;
     }
+    // An SPDY stream (old kubectl, or port-forward against a cluster before 1.31) reaches the front
+    // without its Upgrade header, which sbx's proxy drops: it would only get the cluster's
+    // "Upgrade request required".
+    if (req.headers["x-stream-protocol-version"] !== undefined) {
+      res.writeHead(400, { "content-type": "application/json" }).end(status(SPDY_REFUSED.replace(/^paseo-sbx: /, ""), 400));
+      return;
+    }
     const { upstream, path, headers } = decided;
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send(
@@ -220,7 +277,10 @@ export class KubeFront {
         // Not followed, and not handed to the VM: it would name the cluster's own address.
         if ((incoming.statusCode ?? 0) >= 300 && (incoming.statusCode ?? 0) < 400) delete response.location;
         res.writeHead(incoming.statusCode ?? 502, response);
-        incoming.pipe(res);
+        // At once, as the cluster sent them: a watch may wait long for its first event.
+        res.flushHeaders();
+        if (resumable(path, incoming)) endWhenQuiet(incoming, res);
+        else incoming.pipe(res);
       },
     );
     outgoing.on("error", (error) => {

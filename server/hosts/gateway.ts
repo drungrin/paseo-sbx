@@ -82,23 +82,37 @@ const PLACEHOLDER = /sbx-cs-[A-Za-z0-9]+/;
 /**
  * A custom secret scoped to one sandbox: sbx's proxy swaps its placeholder for `value` in requests to
  * `hosts`, and the VM only sees the placeholder (in `env`). The value goes to sbx over stdin; storing
- * it again replaces it. Returns the placeholder. `sbx rm` removes it with the sandbox (sbx 0.54).
+ * it again under its `placeholder` replaces the value and keeps the placeholder. Returns the
+ * placeholder. `sbx rm` removes it with the sandbox (sbx 0.54).
  */
-export async function setCustomSecret(run: SbxRunner, sandbox: string, hosts: readonly string[], env: string, value: string): Promise<string> {
+export async function setCustomSecret(
+  run: SbxRunner,
+  sandbox: string,
+  hosts: readonly string[],
+  env: string,
+  value: string,
+  placeholder?: string,
+): Promise<string> {
+  // A new one gets a placeholder from sbx. One that exists is replaced only under its own
+  // placeholder: without it, sbx 0.54 refuses a second secret for the same env.
+  const keep = placeholder ? ["--placeholder", placeholder] : [];
   const result = await run(
-    ["secret", "set-custom", "--sandbox", sandbox, ...hosts.flatMap((host) => ["--host", host]), "--env", env, "--value-stdin"],
+    ["secret", "set-custom", "--sandbox", sandbox, ...hosts.flatMap((host) => ["--host", host]), "--env", env, ...keep, "--value-stdin"],
     { input: value },
   );
   if (result.code !== 0) throw new HostSbxError("sbx secret set-custom", result);
   // sbx prints the generated placeholder on stdout or stderr depending on the terminal.
-  const placeholder = PLACEHOLDER.exec(`${result.stdout}\n${result.stderr}`)?.[0];
-  if (!placeholder) throw new Error(`sbx did not report the secret's placeholder: ${`${result.stdout} ${result.stderr}`.trim()}`);
-  return placeholder;
+  const reported = PLACEHOLDER.exec(`${result.stdout}\n${result.stderr}`)?.[0];
+  if (!reported) throw new Error(`sbx did not report the secret's placeholder: ${`${result.stdout} ${result.stderr}`.trim()}`);
+  return reported;
 }
 
-/** Stores the gateway's token for one sandbox (again, from the current Claude settings, before its Kubernetes front starts). */
-export function setGatewaySecret(run: SbxRunner, sandbox: string, gateway: Gateway & { token: string }): Promise<string> {
-  return setCustomSecret(run, sandbox, gateway.secretHosts, "ANTHROPIC_AUTH_TOKEN", gateway.token);
+/**
+ * Stores the gateway's token for one sandbox; given the placeholder it has, stores it again under it
+ * (from the current Claude settings, before its Kubernetes front starts).
+ */
+export function setGatewaySecret(run: SbxRunner, sandbox: string, gateway: Gateway & { token: string }, placeholder?: string): Promise<string> {
+  return setCustomSecret(run, sandbox, gateway.secretHosts, "ANTHROPIC_AUTH_TOKEN", gateway.token, placeholder);
 }
 
 /**

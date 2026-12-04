@@ -225,7 +225,7 @@ export class KubeFronts {
     if (!gateway?.token) {
       throw new Error("the host's Claude gateway has no token in the Claude settings now, so the front cannot tell it from a request: restore it, or Recreate the host");
     }
-    const placeholder = await setGatewaySecret(this.deps.run, record.name, { ...gateway, token: gateway.token });
+    const placeholder = await setGatewaySecret(this.deps.run, record.name, { ...gateway, token: gateway.token }, record.gatewayPlaceholder);
     if (placeholder !== record.gatewayPlaceholder) {
       throw new Error("sbx gave the Claude gateway's secret a new placeholder: Recreate the host");
     }

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord } from "../shared/hosts";
 import { kubernetesChoice, type KubernetesChoice } from "../shared/kubernetes";
-import { forwardedHeaders, gate, KubeFront, type FrontConfig } from "../server/hosts/kube-front";
+import { forwardedHeaders, gate, KubeFront, WATCH_IDLE_MS, WATCH_QUIET_MS, type FrontConfig } from "../server/hosts/kube-front";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
 import { guestKubeconfig, hostContexts, hostKubeconfigPath, routeId, upstreamOf, type KubeDoc, type Upstream } from "../server/hosts/kubeconfig";
 import { installKube, KubeFronts, removeKubeToken } from "../server/hosts/kubernetes";
@@ -322,6 +322,11 @@ describe("the front", () => {
     expect(redirect.status).toBe(302);
     expect(redirect.headers.location).toBeUndefined();
 
+    // SPDY, its Upgrade header dropped by the proxy, is told why rather than passed on.
+    const spdy = await ask(port, `/c/${id}/api/v1/namespaces/default/pods/p/exec`, { "x-stream-protocol-version": "v4.channel.k8s.io" }, "POST");
+    expect(spdy.status).toBe(400);
+    expect(JSON.parse(spdy.body).message).toMatch(/SPDY streams do not pass the sandbox's proxy/);
+
     const refused = await ask(port, `/c/${id}/api`, { "impersonate-user": "wrong" });
     expect(refused.status).toBe(401);
     expect(JSON.parse(refused.body)).toMatchObject({ kind: "Status", code: 401 });
@@ -331,6 +336,40 @@ describe("the front", () => {
     expect(down.status).toBe(503);
     expect(JSON.parse(down.body).message).toMatch(/kubectl is missing/);
     expect(seen).toHaveLength(2);
+  });
+
+  it("ends an informer's watch once its events stop, or after a while with none, so the proxy sends what it holds, and no other stream", async () => {
+    const event = '{"type":"MODIFIED","object":{}}\n';
+    const closed: string[] = [];
+    const cluster = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url?.includes("idle")) {
+        res.flushHeaders();
+        res.on("close", () => closed.push(req.url ?? ""));
+        return;
+      }
+      res.write(event);
+      const timers = [setTimeout(() => res.write(event), 100), setTimeout(() => res.write(event), WATCH_QUIET_MS + 300), setTimeout(() => res.end(), WATCH_QUIET_MS + 400)];
+      res.on("close", () => {
+        timers.forEach(clearTimeout);
+        if (!res.writableFinished) closed.push(req.url ?? "");
+      });
+    });
+    const clusterPort = await listen(cluster);
+    closing.push(() => new Promise<void>((resolve) => cluster.close(() => resolve())));
+    const { port, id } = await frontTo(upstream(`http://127.0.0.1:${clusterPort}`));
+
+    const informer = ["/api/v1/namespaces/default/pods?allowWatchBookmarks=true&fieldSelector=x&watch=true", "/api/v1/watch/pods?allowWatchBookmarks=true"];
+    for (const path of informer) expect((await ask(port, `/c/${id}${path}`)).body).toBe(`${event}${event}`);
+    // kubectl get -w asks for no bookmarks and stops when the watch ends: left open, as is any other stream.
+    expect((await ask(port, `/c/${id}/api/v1/pods?watch=true`)).body).toBe(`${event}${event}${event}`);
+    expect((await ask(port, `/c/${id}/api/v1/pods/p/log?follow=true`)).body).toBe(`${event}${event}${event}`);
+    // With no event at all, after a longer wait: kubectl waits for its watch to return before it exits.
+    const started = Date.now();
+    expect((await ask(port, `/c/${id}/api/v1/pods?allowWatchBookmarks=true&watch=true&idle`)).body).toBe("");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(WATCH_IDLE_MS - 50);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(closed).toEqual([...informer, "/api/v1/pods?allowWatchBookmarks=true&watch=true&idle"]);
   });
 
   it("pipes a WebSocket upgrade after the cluster's 101, and refuses SPDY", async () => {
@@ -535,7 +574,7 @@ describe("a host's front", () => {
     fronts.start(record);
     await fronts.settled(record.name);
     expect(calls[0].args).toEqual([
-      "secret", "set-custom", "--sandbox", record.name, "--host", "host.docker.internal", "--host", "localhost", "--env", "ANTHROPIC_AUTH_TOKEN", "--value-stdin",
+      "secret", "set-custom", "--sandbox", record.name, "--host", "host.docker.internal", "--host", "localhost", "--env", "ANTHROPIC_AUTH_TOKEN", "--placeholder", "sbx-cs-GW", "--value-stdin",
     ]);
     expect(calls[0].input).toBe(GATEWAY_TOKEN);
     const write = calls[1];
