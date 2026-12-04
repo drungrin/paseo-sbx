@@ -23,15 +23,15 @@ const WORKLOAD = { repo: "sbx/shell", tag: "1.1.0" };
 
 /**
  * The agents offered, each with its Paseo provider. `service` is the credential the plugin offers
- * for it, of those its mixin declares (Copilot's also declares `github`, which stays unbound), and
- * `credentialLabel` names what the user stores. Left out, for now: Cursor (its key is not
- * proxy-managed, so the real value would enter the VM), Kiro (it signs in inside the VM) and
- * OpenCode (one of seven providers to choose, and a ChatGPT sign-in file).
+ * for it, of those its mixin declares, and `credentialLabel` names what the user stores. Left out,
+ * for now: Cursor (its key is not proxy-managed, so the real value would enter the VM), Kiro (it
+ * signs in inside the VM), OpenCode (one of seven providers to choose, and a ChatGPT sign-in file)
+ * and Copilot (its CLI checks its token on api.github.com, which only the `github` credential is
+ * injected into: it needs two services bound with one token).
  */
 const AGENTS = [
   { id: "claude", repo: "sbx/claude-mixin", tag: "2.1.335", dhi: "claude", provider: "claude", service: "anthropic", credentialLabel: "Anthropic API key" },
   { id: "codex", repo: "sbx/codex-mixin", tag: "0.173.0", dhi: "codex", provider: "codex", service: "openai", credentialLabel: "OpenAI API key" },
-  { id: "copilot", repo: "sbx/copilot-mixin", tag: "1.0.120", dhi: "copilot", provider: "copilot", service: "copilot", credentialLabel: "GitHub token with Copilot access" },
   { id: "pi", repo: "sbx/pi-mixin", tag: "1.8.0", dhi: "pi", provider: "pi", service: "anthropic", credentialLabel: "Anthropic API key" },
   { id: "antigravity", repo: "sbx/antigravity-mixin", tag: "1.5.23", dhi: "antigravity", provider: "antigravity", service: "google", credentialLabel: "Gemini API key" },
 ] as const;

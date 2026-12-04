@@ -15,7 +15,7 @@ const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
 describe("the catalog this release ships", () => {
   it("pins every kit by tag and digest, and maps each agent to its own provider", () => {
     expect(WORKLOAD.ref).toMatch(PIN);
-    expect(CATALOG.map((agent) => agent.id)).toEqual(["claude", "codex", "copilot", "pi", "antigravity"]);
+    expect(CATALOG.map((agent) => agent.id)).toEqual(["claude", "codex", "pi", "antigravity"]);
     for (const agent of CATALOG) {
       expect(agent.ref).toMatch(PIN);
       expect(agent.ref).toContain(`:${agent.version}@`);
@@ -26,7 +26,6 @@ describe("the catalog this release ships", () => {
     expect(CATALOG.map((agent) => [agent.id, agent.credential?.service])).toEqual([
       ["claude", "anthropic"],
       ["codex", "openai"],
-      ["copilot", "copilot"],
       ["pi", "anthropic"],
       ["antigravity", "google"],
     ]);
@@ -118,9 +117,9 @@ describe("agents of a host", () => {
     // With the gateway, Claude needs no key; Pi still does.
     expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([{ service: "anthropic", domains: ["api.anthropic.com"] }]);
     expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
-    expect(servicesOf(mixOf(["claude", "pi", "copilot", "antigravity"]), false)).toEqual(["anthropic", "copilot", "google"]);
+    expect(servicesOf(mixOf(["claude", "pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
     expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
-    expect(() => checkSecrets(mixOf(["copilot"]), false, [{ service: "github", value: "k" }])).toThrow(/No agent of this sandbox uses a github secret/);
+    expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
   });
 
   it("turns on each agent that shares a service with the key sbx gave", () => {
