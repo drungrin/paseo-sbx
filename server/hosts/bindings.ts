@@ -9,7 +9,8 @@ import type { HostPaths } from "./paths";
  * never asks.
  *
  * PROVISIONAL: choosing an agent on New sandbox workspace is the approval of the domains the
- * catalog lists for its credential's service (those of every catalog agent of it). A later change to how approvals are asked replaces this.
+ * catalog lists for its credential's service (those of every catalog agent of it). A later
+ * change to how approvals are asked replaces this.
  */
 export function bindingsFile(paths: Pick<HostPaths, "sbxConfig">): string {
   return join(paths.sbxConfig, "sbx", "credentials.yaml");
