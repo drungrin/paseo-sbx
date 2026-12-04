@@ -11,7 +11,7 @@ const COMMON = ["github", "openai", "anthropic"] as const;
 
 /** The services whose global key this host's agents use (`openai` for a host from before the catalog). */
 function globalServices(record: HostRecord): string[] {
-  const services = record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []);
+  const services = [...new Set(record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []))];
   return services.length > 0 ? services : ["openai"];
 }
 

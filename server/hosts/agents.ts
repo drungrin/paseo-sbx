@@ -21,19 +21,30 @@ function usesGateway(agent: CatalogAgent, gateway: boolean): boolean {
   return agent.provider === "claude" && gateway;
 }
 
-/** The credentials a mix needs from sbx: its agents' services, except Claude's with a gateway. */
-export function credentialsOf(mix: readonly CatalogAgent[], gateway: boolean): NonNullable<CatalogAgent["credential"]>[] {
-  return mix.flatMap((agent) => (agent.credential && !usesGateway(agent, gateway) ? [agent.credential] : []));
+/**
+ * The bindings a mix needs from sbx (`approveApiKeys`): one per service its agents use (except
+ * Claude's with a gateway), with the domains of every agent that uses it (Claude and Pi share
+ * `anthropic`).
+ */
+export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
+  const domains = new Map<string, Set<string>>();
+  for (const agent of mix) {
+    if (!agent.credential || usesGateway(agent, gateway)) continue;
+    const service = domains.get(agent.credential.service) ?? new Set<string>();
+    for (const domain of agent.credential.apiKeyDomains) service.add(domain);
+    domains.set(agent.credential.service, service);
+  }
+  return [...domains].map(([service, set]) => ({ service, domains: [...set] }));
 }
 
-/** The bindings a mix needs (`approveApiKeys`). */
-export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
-  return credentialsOf(mix, gateway).map((credential) => ({ service: credential.service, domains: credential.apiKeyDomains }));
+/** The services a mix needs a credential for, each once. */
+export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): string[] {
+  return approvalsOf(mix, gateway).map((approval) => approval.service);
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */
 export function checkSecrets(mix: readonly CatalogAgent[], gateway: boolean, secrets: readonly { service: string; value: string }[]): void {
-  const services = new Set(credentialsOf(mix, gateway).map((credential) => credential.service));
+  const services = new Set(servicesOf(mix, gateway));
   const seen = new Set<string>();
   for (const { service, value } of secrets) {
     if (!services.has(service)) throw new Error(`No agent of this sandbox uses a ${service} secret`);

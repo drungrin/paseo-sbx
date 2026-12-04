@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
-import { agentStates, approvalsOf, checkSecrets, credentialModes, credentialsOf, guestProviders, mixOf } from "./agents";
+import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
 import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, type Gateway } from "./gateway";
@@ -300,7 +300,7 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
 
   step("Starting Paseo in the VM");
   // An agent whose credential sbx did not give at create stays off: it would offer a sign-in in the VM.
-  const services = credentialsOf(mix, gateway !== null).map((credential) => credential.service);
+  const services = servicesOf(mix, gateway !== null);
   const agents = agentStates(mix, await credentialModes(deps.run, name, services), gateway !== null);
   const record = updateRecord(deps.paths, name, { agents });
   await prepareGuest(deps.run, name, guestProviders(mix, agents));
@@ -522,7 +522,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     }
     await removeSandbox(deps.run, name);
     // Keys typed for it on New sandbox workspace, if its VM never came to exist.
-    const services = record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []);
+    const services = [...new Set(record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []))];
     if (!record.serverId) await removeSandboxSecrets(deps.run, name, services);
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).

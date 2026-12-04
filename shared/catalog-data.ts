@@ -65,6 +65,99 @@ export const CATALOG_DATA = {
       },
       "capabilitiesDigest": "sha256:e428a77e818aaeecc8fb109a61ce18ed4b584a5666d96eda769dc8bc5befd76b",
       "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"96\" viewBox=\"0 0 96 96\" fill=\"none\">\n  <rect width=\"96\" height=\"96\" fill=\"white\"/>\n  <svg x=\"4\" y=\"4\" width=\"88\" height=\"88\" viewBox=\"0 0 512 509.639\">\n    <path fill=\"#000000\" fill-rule=\"nonzero\" d=\"M412.037 221.764a90.834 90.834 0 004.648-28.67 90.79 90.79 0 00-12.443-45.87c-16.37-28.496-46.738-46.089-79.605-46.089-6.466 0-12.943.683-19.264 2.04a90.765 90.765 0 00-67.881-30.515h-.576c-.059.002-.149.002-.216.002-39.807 0-75.108 25.686-87.346 63.554-25.626 5.239-47.748 21.31-60.682 44.03a91.873 91.873 0 00-12.407 46.077 91.833 91.833 0 0023.694 61.553 90.802 90.802 0 00-4.649 28.67 90.804 90.804 0 0012.442 45.87c16.369 28.504 46.74 46.087 79.61 46.087a91.81 91.81 0 0019.253-2.04 90.783 90.783 0 0067.887 30.516h.576l.234-.001c39.829 0 75.119-25.686 87.357-63.588 25.626-5.242 47.748-21.312 60.682-44.033a91.718 91.718 0 0012.383-46.035 91.83 91.83 0 00-23.693-61.553l-.004-.005zM275.102 413.161h-.094a68.146 68.146 0 01-43.611-15.8 56.936 56.936 0 002.155-1.221l72.54-41.901a11.799 11.799 0 005.962-10.251V241.651l30.661 17.704c.326.163.55.479.596.84v84.693c-.042 37.653-30.554 68.198-68.21 68.273h.001zm-146.689-62.649a68.128 68.128 0 01-9.152-34.085c0-3.904.341-7.817 1.005-11.663.539.323 1.48.897 2.155 1.285l72.54 41.901a11.832 11.832 0 0011.918-.002l88.563-51.137v35.408a1.1 1.1 0 01-.438.94l-73.33 42.339a68.43 68.43 0 01-34.11 9.12 68.359 68.359 0 01-59.15-34.11l-.001.004zm-19.083-158.36a68.044 68.044 0 0135.538-29.934c0 .625-.036 1.731-.036 2.5v83.801l-.001.07a11.79 11.79 0 005.954 10.242l88.564 51.13-30.661 17.704a1.096 1.096 0 01-1.034.093l-73.337-42.375a68.36 68.36 0 01-34.095-59.143 68.412 68.412 0 019.112-34.085l-.004-.003zm251.907 58.621l-88.563-51.137 30.661-17.697a1.097 1.097 0 011.034-.094l73.337 42.339c21.109 12.195 34.132 34.746 34.132 59.132 0 28.604-17.849 54.199-44.686 64.078v-86.308c.004-.032.004-.065.004-.096 0-4.219-2.261-8.119-5.919-10.217zm30.518-45.93c-.539-.331-1.48-.898-2.155-1.286l-72.54-41.901a11.842 11.842 0 00-5.958-1.611c-2.092 0-4.15.558-5.957 1.611l-88.564 51.137v-35.408l-.001-.061a1.1 1.1 0 01.44-.88l73.33-42.303a68.301 68.301 0 0134.108-9.129c37.704 0 68.281 30.577 68.281 68.281a68.69 68.69 0 01-.984 11.545v.005zm-191.843 63.109l-30.668-17.704a1.09 1.09 0 01-.596-.84v-84.692c.016-37.685 30.593-68.236 68.281-68.236a68.332 68.332 0 0143.689 15.804 63.09 63.09 0 00-2.155 1.222l-72.54 41.9a11.794 11.794 0 00-5.961 10.248v.068l-.05 102.23zm16.655-35.91l39.445-22.782 39.444 22.767v45.55l-39.444 22.767-39.445-22.767v-45.535z\"/>\n  </svg>\n</svg>"
+    },
+    {
+      "id": "copilot",
+      "displayName": "GitHub Copilot",
+      "shortDescription": "GitHub Copilot on Docker Hardened Images for Docker Sandboxes",
+      "homeUrl": "https://github.com/github/copilot-cli",
+      "ref": "docker.io/sbx/copilot-mixin:1.0.120@sha256:e817775102fc9741eb6b8f7be898a232af97163b5010c301c3b74351d63b3bfe",
+      "version": "1.0.120",
+      "provider": "copilot",
+      "hosts": [
+        "api.business.githubcopilot.com:443",
+        "api.enterprise.githubcopilot.com:443",
+        "api.github.com:443",
+        "api.githubcopilot.com:443",
+        "api.individual.githubcopilot.com:443",
+        "copilot.github.com:443",
+        "github.com:443",
+        "release-assets.githubusercontent.com:443"
+      ],
+      "credential": {
+        "service": "copilot",
+        "apiKeyDomains": [
+          "api.business.githubcopilot.com",
+          "api.enterprise.githubcopilot.com",
+          "api.githubcopilot.com",
+          "api.individual.githubcopilot.com",
+          "copilot.github.com"
+        ],
+        "label": "GitHub token with Copilot access"
+      },
+      "capabilitiesDigest": "sha256:4a4a126cd1db3207a07d7ffbd0167ff7b86e24766ececab165bd5088f2816778",
+      "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"96\" viewBox=\"0 0 96 96\"><rect width=\"96\" height=\"96\" fill=\"white\"/><svg x=\"4\" y=\"4\" xmlns=\"http://www.w3.org/2000/svg\" width=\"88\" height=\"88\" viewBox=\"0 0 24 24\"><path d=\"M23.922 16.992c-.861 1.495-5.859 5.023-11.922 5.023-6.063 0-11.061-3.528-11.922-5.023A.641.641 0 0 1 0 16.736v-2.869a.841.841 0 0 1 .053-.22c.372-.935 1.347-2.292 2.605-2.656.167-.429.414-1.055.644-1.517a10.195 10.195 0 0 1-.052-1.086c0-1.331.282-2.499 1.132-3.368.397-.406.89-.717 1.474-.952 1.399-1.136 3.392-2.093 6.122-2.093 2.731 0 4.767.957 6.166 2.093.584.235 1.077.546 1.474.952.85.869 1.132 2.037 1.132 3.368 0 .368-.014.733-.052 1.086.23.462.477 1.088.644 1.517 1.258.364 2.233 1.721 2.605 2.656a.832.832 0 0 1 .053.22v2.869a.641.641 0 0 1-.078.256ZM12.172 11h-.344a4.323 4.323 0 0 1-.355.508C10.703 12.455 9.555 13 7.965 13c-1.725 0-2.989-.359-3.782-1.259a2.005 2.005 0 0 1-.085-.104L4 11.741v6.585c1.435.779 4.514 2.179 8 2.179 3.486 0 6.565-1.4 8-2.179v-6.585l-.098-.104s-.033.045-.085.104c-.793.9-2.057 1.259-3.782 1.259-1.59 0-2.738-.545-3.508-1.492a4.323 4.323 0 0 1-.355-.508h-.016.016Zm.641-2.935c.136 1.057.403 1.913.878 2.497.442.544 1.134.938 2.344.938 1.573 0 2.292-.337 2.657-.751.384-.435.558-1.15.558-2.361 0-1.14-.243-1.847-.705-2.319-.477-.488-1.319-.862-2.824-1.025-1.487-.161-2.192.138-2.533.529-.269.307-.437.808-.438 1.578v.021c0 .265.021.562.063.893Zm-1.626 0c.042-.331.063-.628.063-.894v-.02c-.001-.77-.169-1.271-.438-1.578-.341-.391-1.046-.69-2.533-.529-1.505.163-2.347.537-2.824 1.025-.462.472-.705 1.179-.705 2.319 0 1.211.175 1.926.558 2.361.365.414 1.084.751 2.657.751 1.21 0 1.902-.394 2.344-.938.475-.584.742-1.44.878-2.497Z\"/><path d=\"M14.5 14.25a1 1 0 0 1 1 1v2a1 1 0 0 1-2 0v-2a1 1 0 0 1 1-1Zm-5 0a1 1 0 0 1 1 1v2a1 1 0 0 1-2 0v-2a1 1 0 0 1 1-1Z\"/></svg></svg>"
+    },
+    {
+      "id": "pi",
+      "displayName": "Pi",
+      "shortDescription": "Earendil Works pi coding agent on Docker Hardened Images for Docker Sandboxes",
+      "homeUrl": "https://pi.dev",
+      "ref": "docker.io/sbx/pi-mixin:1.8.0@sha256:9d2be1f8537fe07878614d33c90d1df8b2e27e10c8a91a808d5480fcbec0d3af",
+      "version": "1.8.0",
+      "provider": "pi",
+      "hosts": [
+        "api.anthropic.com:443",
+        "platform.claude.com:443",
+        "registry.npmjs.org:443",
+        "pi.dev:443"
+      ],
+      "credential": {
+        "service": "anthropic",
+        "apiKeyDomains": [
+          "api.anthropic.com"
+        ],
+        "label": "Anthropic API key"
+      },
+      "capabilitiesDigest": "sha256:bf444b7ca49f4fc6367b74a18dfdbe5eb02dd35c1e8dad5571122c16232123b2",
+      "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"96\" viewBox=\"0 0 96 96\" fill=\"none\">\n  <rect width=\"96\" height=\"96\" fill=\"white\"/>\n  <svg x=\"4\" y=\"4\" width=\"88\" height=\"88\" viewBox=\"165.29 165.29 469.43 469.43\">\n    <path fill=\"#F09082\" d=\"M165.29 165.29H517.36V400H400V282.65H165.29Z\"/>\n    <path fill=\"#4D9ABF\" d=\"M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z\"/>\n    <path fill=\"#F1BE58\" d=\"M517.36 400H634.72V634.72H517.36Z\"/>\n  </svg>\n</svg>"
+    },
+    {
+      "id": "antigravity",
+      "displayName": "Google Antigravity",
+      "shortDescription": "Google Antigravity coding agent for Docker Sandboxes",
+      "homeUrl": "https://antigravity.google",
+      "ref": "docker.io/sbx/antigravity-mixin:1.5.23@sha256:a09669c3647a12574b3bbe2f99613ca15fde4cd337d48379f5fc29ed4d874960",
+      "version": "1.5.23",
+      "provider": "antigravity",
+      "hosts": [
+        "accounts.google.com:443",
+        "oauth2.googleapis.com:443",
+        "www.googleapis.com:443",
+        "lh3.googleusercontent.com:443",
+        "aicode.googleapis.com:443",
+        "cloudcode-pa.googleapis.com:443",
+        "daily-cloudcode-pa.googleapis.com:443",
+        "generativelanguage.googleapis.com:443",
+        "antigravity.google:443",
+        "antigravity.google.com:443",
+        "antigravity-unleash.goog:443",
+        "play.googleapis.com:443",
+        "safebrowsing.googleapis.com:443",
+        "www.gstatic.com:443",
+        "antigravity-cli-auto-updater-974169037036.us-central1.run.app:443",
+        "storage.googleapis.com:443",
+        "raw.githubusercontent.com:443"
+      ],
+      "credential": {
+        "service": "google",
+        "apiKeyDomains": [
+          "generativelanguage.googleapis.com"
+        ],
+        "label": "Gemini API key"
+      },
+      "capabilitiesDigest": "sha256:b7a089b509b58364d91455e4d774c5235cbe81bd04322427246bd59f63989789",
+      "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"96\" viewBox=\"0 0 96 96\">\n  <rect width=\"96\" height=\"96\" fill=\"white\"/>\n<svg fill=\"currentColor\" fill-rule=\"evenodd\" height=\"96\" style=\"flex:none;line-height:1\" viewBox=\"0 0 24 24\" width=\"96\" xmlns=\"http://www.w3.org/2000/svg\"><title>Antigravity</title><path d=\"M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z\"></path></svg>\n</svg>"
     }
   ]
 } as const;

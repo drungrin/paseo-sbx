@@ -18,12 +18,12 @@ function credentialLine(agent: CatalogAgent, credentials: AgentCredentials | und
   const approval = `Choosing it lets the sandbox use that key on ${hostsOf(agent)}.`;
   if (typed) return { text: `Uses the ${agent.credential.label} below, for this sandbox only. ${approval}`, tone: "success" };
   if (credentials === "failed" || credentials.global === null) {
-    return { text: `Stored keys could not be checked: type a ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
+    return { text: `Stored keys could not be checked: type its ${agent.credential.label} below, or ${agent.displayName} may start turned off.`, tone: "warning" };
   }
   if (credentials.global.includes(agent.credential.service)) {
     // sbx lists a secret's name, not whether it is a key or a sign-in, which leaves the agent off.
     return {
-      text: `Uses your stored ${agent.credential.service} credential (global) if it is an ${agent.credential.label}; a sign-in leaves ${agent.displayName} off for now, so type a key below to be sure. ${approval}`,
+      text: `Uses your stored ${agent.credential.service} credential (global) if it is the ${agent.credential.label}; a sign-in leaves ${agent.displayName} off for now, so type a key below to be sure. ${approval}`,
       tone: "success",
     };
   }

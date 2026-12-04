@@ -22,12 +22,18 @@ const DHI_COMMIT = "2d3f12273b90e5bc6894c5010aba2d71246d4cb0";
 const WORKLOAD = { repo: "sbx/shell", tag: "1.1.0" };
 
 /**
- * The agents offered, each with its Paseo provider. `credentialLabel` names what the user stores;
- * a mixin without a credential needs none.
+ * The agents offered, each with its Paseo provider. `service` is the credential the plugin offers
+ * for it, of those its mixin declares (Copilot's also declares `github`, which stays unbound), and
+ * `credentialLabel` names what the user stores. Left out, for now: Cursor (its key is not
+ * proxy-managed, so the real value would enter the VM), Kiro (it signs in inside the VM) and
+ * OpenCode (one of seven providers to choose, and a ChatGPT sign-in file).
  */
 const AGENTS = [
-  { id: "claude", repo: "sbx/claude-mixin", tag: "2.1.335", dhi: "claude", provider: "claude", credentialLabel: "Anthropic API key" },
-  { id: "codex", repo: "sbx/codex-mixin", tag: "0.173.0", dhi: "codex", provider: "codex", credentialLabel: "OpenAI API key" },
+  { id: "claude", repo: "sbx/claude-mixin", tag: "2.1.335", dhi: "claude", provider: "claude", service: "anthropic", credentialLabel: "Anthropic API key" },
+  { id: "codex", repo: "sbx/codex-mixin", tag: "0.173.0", dhi: "codex", provider: "codex", service: "openai", credentialLabel: "OpenAI API key" },
+  { id: "copilot", repo: "sbx/copilot-mixin", tag: "1.0.120", dhi: "copilot", provider: "copilot", service: "copilot", credentialLabel: "GitHub token with Copilot access" },
+  { id: "pi", repo: "sbx/pi-mixin", tag: "1.8.0", dhi: "pi", provider: "pi", service: "anthropic", credentialLabel: "Anthropic API key" },
+  { id: "antigravity", repo: "sbx/antigravity-mixin", tag: "1.5.23", dhi: "antigravity", provider: "antigravity", service: "google", credentialLabel: "Gemini API key" },
 ] as const;
 
 const PREFIX = "com.docker.sandbox/";
@@ -64,8 +70,8 @@ export interface CheckedKit {
   version: string;
   /** The runtime network allow list. */
   hosts: string[];
-  /** The credential's service and the domains its API key is injected into, if it declares one. */
-  credential: { service: string; apiKeyDomains: string[] } | null;
+  /** Each credential's service and the domains its API key is injected into. */
+  credentials: { service: string; apiKeyDomains: string[] }[];
   /** sha256 of the capabilities, so a version that changes any of them shows in the diff. */
   capabilitiesDigest: string;
 }
@@ -103,7 +109,7 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
   if (!Array.isArray(capabilities)) fail("capabilities is not a list");
   const allowed: readonly string[] = ALLOWED[kind];
   let hosts: string[] = [];
-  let credential: CheckedKit["credential"] = null;
+  const credentials: CheckedKit["credentials"] = [];
   for (const capability of capabilities) {
     const type = typeof capability.type === "string" && capability.type.startsWith(PREFIX) ? capability.type.slice(PREFIX.length) : null;
     if (!type || !allowed.includes(type)) fail(`capability ${String(capability.type)} is not allowed`);
@@ -113,8 +119,8 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
       hosts = [...hosts, ...strings(record(config.runtime).allow ?? [], "network policy runtime.allow")];
     }
     if (type === "credential@1") {
-      if (credential) fail("more than one credential");
       if (typeof config.service !== "string" || config.service === "") fail("credential without a service");
+      if (credentials.some((credential) => credential.service === config.service)) fail(`two ${String(config.service)} credentials`);
       // The plugin offers an agent through its API key only (OAuth comes later): one without is refused.
       if (config.apiKey === undefined) fail("credential without an API key");
       const apiKey = record(config.apiKey);
@@ -127,20 +133,20 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
         const domain = record(entry).domain;
         return typeof domain === "string" && domain !== "" ? domain : fail("API key inject entry without a domain");
       });
-      credential = { service: config.service as string, apiKeyDomains: [...new Set(domains)] };
+      credentials.push({ service: config.service as string, apiKeyDomains: [...new Set(domains)] });
     }
     if (type === "agent-skills@1" && config.mode !== undefined && config.mode !== "off" && config.mode !== "readonly") {
       fail(`agent skills mode ${String(config.mode)} is not allowed (readonly at most)`);
     }
   }
   const allowedHosts = new Set(hosts.map((host) => host.replace(/:\d+$/, "")));
-  for (const domain of credential?.apiKeyDomains ?? []) {
+  for (const domain of credentials.flatMap((credential) => credential.apiKeyDomains)) {
     if (!allowedHosts.has(domain)) fail(`credential domain ${domain} is not in its network policy`);
   }
   return {
     version: descriptor.version as string,
     hosts: [...new Set(hosts)],
-    credential,
+    credentials,
     capabilitiesDigest: `sha256:${createHash("sha256").update(canonical(capabilities)).digest("hex")}`,
   };
 }
@@ -200,6 +206,8 @@ async function main(dhi: string): Promise<void> {
     const kit = await fetchKit(agent.repo, agent.tag);
     const checked = checkDescriptor(agent.repo, "mixin", kit.descriptor);
     if (checked.version !== agent.tag) throw new Error(`${agent.repo}:${agent.tag} says it is version ${checked.version}`);
+    const credential = checked.credentials.find((entry) => entry.service === agent.service);
+    if (!credential) throw new Error(`${agent.repo}:${agent.tag} declares no ${agent.service} credential`);
     const info = readFileSync(join(dhi, "image", agent.dhi, "info.yaml"), "utf8");
     agents.push({
       id: agent.id,
@@ -210,7 +218,7 @@ async function main(dhi: string): Promise<void> {
       version: checked.version,
       provider: agent.provider,
       hosts: checked.hosts,
-      credential: checked.credential ? { ...checked.credential, label: agent.credentialLabel } : null,
+      credential: { ...credential, label: agent.credentialLabel },
       capabilitiesDigest: checked.capabilitiesDigest,
       logoSvg: checkLogo(agent.repo, readFileSync(join(dhi, "image", agent.dhi, "logo.svg"), "utf8").trim()),
     });
