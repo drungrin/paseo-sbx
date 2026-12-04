@@ -22,7 +22,7 @@ describe("the catalog this release ships", () => {
     }
     expect(new Set(CATALOG.map((agent) => agent.provider)).size).toBe(CATALOG.length);
     expect(catalogAgent("codex")?.credential).toEqual({ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], label: "OpenAI API key" });
-    // Every agent offered gets its key from the proxy: none needs a sign-in inside the VM.
+    // Each agent is offered with one credential service, and its key's domains are in its network allow list.
     expect(CATALOG.map((agent) => [agent.id, agent.credential?.service])).toEqual([
       ["claude", "anthropic"],
       ["codex", "openai"],
@@ -107,15 +107,14 @@ describe("the catalog script's checks", () => {
 });
 
 describe("agents of a host", () => {
-  it("binds a service once, with the domains of every agent that uses it", () => {
+  it("binds a service once, with the domains of every catalog agent that uses it", () => {
     const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] };
     expect(approvalsOf(mixOf(["claude", "pi"]), false)).toEqual([anthropic]);
-    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([
-      { service: "anthropic", domains: ["api.anthropic.com"] },
-      { service: "openai", domains: ["api.openai.com", "openai.com"] },
-    ]);
+    // The binding holds for the instance: Pi alone writes the same one as Claude, so it takes nothing from a Claude sandbox.
+    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([anthropic, { service: "openai", domains: ["api.openai.com", "openai.com"] }]);
     // With the gateway, Claude needs no key; Pi still does.
-    expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([{ service: "anthropic", domains: ["api.anthropic.com"] }]);
+    expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([anthropic]);
+    expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
     expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
     expect(servicesOf(mixOf(["claude", "pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
     expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();

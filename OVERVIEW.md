@@ -4,7 +4,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 ## How it works
 
-**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (Claude Code, Codex, or both), and memory and CPUs. It then:
+**New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (any of Claude Code, Codex, Pi and Google Antigravity), and memory and CPUs. It then:
 
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
 2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
@@ -44,7 +44,7 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 
 ## Limits
 
-- Sandbox hosts run Claude Code and Codex; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
+- Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each with an API key; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
 - Kubernetes contexts are not available in sandbox hosts yet.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.

@@ -120,20 +120,21 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
     }
     if (type === "credential@1") {
       if (typeof config.service !== "string" || config.service === "") fail("credential without a service");
-      if (credentials.some((credential) => credential.service === config.service)) fail(`two ${String(config.service)} credentials`);
+      const service = config.service as string;
+      if (credentials.some((credential) => credential.service === service)) fail(`two ${service} credentials`);
       // The plugin offers an agent through its API key only (OAuth comes later): one without is refused.
-      if (config.apiKey === undefined) fail("credential without an API key");
+      if (config.apiKey === undefined) fail(`${service} credential without an API key`);
       const apiKey = record(config.apiKey);
       // A named variable without proxyManaged would carry the real key into the VM.
-      if (apiKey.name !== undefined && apiKey.proxyManaged !== true) fail("API key credential is not proxy-managed");
+      if (apiKey.name !== undefined && apiKey.proxyManaged !== true) fail(`${service} API key credential is not proxy-managed`);
       const oauth = config.oauth === undefined ? null : record(config.oauth);
-      if (oauth && oauth.passthrough === true) fail("OAuth credential passes the real token through");
-      const inject = Array.isArray(apiKey.inject) && apiKey.inject.length > 0 ? apiKey.inject : fail("API key credential injects nowhere");
+      if (oauth && oauth.passthrough === true) fail(`${service} OAuth credential passes the real token through`);
+      const inject = Array.isArray(apiKey.inject) && apiKey.inject.length > 0 ? apiKey.inject : fail(`${service} API key credential injects nowhere`);
       const domains = inject.map((entry) => {
         const domain = record(entry).domain;
-        return typeof domain === "string" && domain !== "" ? domain : fail("API key inject entry without a domain");
+        return typeof domain === "string" && domain !== "" ? domain : fail(`${service} API key inject entry without a domain`);
       });
-      credentials.push({ service: config.service as string, apiKeyDomains: [...new Set(domains)] });
+      credentials.push({ service, apiKeyDomains: [...new Set(domains)] });
     }
     if (type === "agent-skills@1" && config.mode !== undefined && config.mode !== "off" && config.mode !== "readonly") {
       fail(`agent skills mode ${String(config.mode)} is not allowed (readonly at most)`);

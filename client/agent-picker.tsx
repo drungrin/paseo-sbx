@@ -51,6 +51,7 @@ function AgentCard({
   credentials,
   keyValue,
   onKey,
+  sharedWith,
   theme,
 }: {
   agent: CatalogAgent;
@@ -59,6 +60,8 @@ function AgentCard({
   credentials: AgentCredentials | undefined;
   keyValue: string;
   onKey(value: string): void;
+  /** The other chosen agents whose card asks for the same key: one value serves them all. */
+  sharedWith: string[];
   theme: Theme;
 }) {
   const accent = toneColor(theme, "accent");
@@ -112,7 +115,7 @@ function AgentCard({
         // In a row: a Field grows along its parent's main axis.
         <View style={{ flexDirection: "row" }}>
           <Field
-            label={`${agent.credential!.label} for this sandbox only (optional)`}
+            label={`${agent.credential!.label} for this sandbox only${sharedWith.length > 0 ? `, shared with ${sharedWith.join(" and ")}` : ""} (optional)`}
             hint="Stored with sbx before the VM is created, removed with the sandbox; never shown again."
             secure
             value={keyValue}
@@ -153,6 +156,10 @@ export function AgentPicker({
       {CATALOG.map((agent) => {
         const selected = mix.includes(agent.id);
         const service = agent.credential?.service;
+        // Agents whose card shows the same key field (same service, chosen, no gateway in the way).
+        const sharedWith = CATALOG.filter(
+          (other) => other !== agent && service && other.credential?.service === service && mix.includes(other.id) && !hasGateway(other, credentials) && !claudeBlocked([other.id], credentials),
+        ).map((other) => other.displayName);
         return (
           <AgentCard
             key={agent.id}
@@ -162,6 +169,7 @@ export function AgentPicker({
             credentials={credentials}
             keyValue={service ? (keys[service] ?? "") : ""}
             onKey={(value) => service && onKeys({ ...keys, [service]: value })}
+            sharedWith={sharedWith}
             theme={theme}
           />
         );

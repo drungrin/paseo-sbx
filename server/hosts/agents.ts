@@ -1,4 +1,4 @@
-import { catalogAgent, DEFAULT_MIX, type CatalogAgent } from "../../shared/catalog";
+import { CATALOG, catalogAgent, DEFAULT_MIX, type CatalogAgent } from "../../shared/catalog";
 import type { HostRecord } from "../../shared/hosts";
 import type { ApiKeyApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
@@ -21,25 +21,23 @@ function usesGateway(agent: CatalogAgent, gateway: boolean): boolean {
   return agent.provider === "claude" && gateway;
 }
 
-/**
- * The bindings a mix needs from sbx (`approveApiKeys`): one per service its agents use (except
- * Claude's with a gateway), with the domains of every agent that uses it (Claude and Pi share
- * `anthropic`).
- */
-export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
-  const domains = new Map<string, Set<string>>();
-  for (const agent of mix) {
-    if (!agent.credential || usesGateway(agent, gateway)) continue;
-    const service = domains.get(agent.credential.service) ?? new Set<string>();
-    for (const domain of agent.credential.apiKeyDomains) service.add(domain);
-    domains.set(agent.credential.service, service);
-  }
-  return [...domains].map(([service, set]) => ({ service, domains: [...set] }));
+/** The services a mix needs a credential for, each once: its agents', except Claude's with a gateway. */
+export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): string[] {
+  return [...new Set(mix.flatMap((agent) => (agent.credential && !usesGateway(agent, gateway) ? [agent.credential.service] : [])))];
 }
 
-/** The services a mix needs a credential for, each once. */
-export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): string[] {
-  return approvalsOf(mix, gateway).map((approval) => approval.service);
+/**
+ * The bindings a mix needs from sbx (`approveApiKeys`): one per service it uses, with the domains
+ * of every catalog agent of that service, not just the mix's. A binding holds for the whole
+ * instance and each creation rewrites it, so a sandbox with Pi alone must not take
+ * `mcp-proxy.anthropic.com` away from an existing one with Claude. An agent only reaches what its
+ * kit's network policy allows, so this widens no sandbox's reach.
+ */
+export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
+  return servicesOf(mix, gateway).map((service) => ({
+    service,
+    domains: [...new Set(CATALOG.flatMap((agent) => (agent.credential?.service === service ? agent.credential.apiKeyDomains : [])))],
+  }));
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */

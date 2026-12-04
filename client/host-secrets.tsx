@@ -7,7 +7,7 @@ import { Actions, Button, Code, ConfirmButton, Field, ListRow, Note, Section, To
 import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-queries";
 
 type Service = (typeof SECRET_SERVICES)[number];
-const COMMON = ["github", "openai", "anthropic"] as const;
+const COMMON = ["github", "openai", "anthropic", "google"] as const;
 
 /** The services whose global key this host's agents use (`openai` for a host from before the catalog). */
 function globalServices(record: HostRecord): string[] {
