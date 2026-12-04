@@ -1,3 +1,4 @@
+import { parchmentThemes } from "@drungrin/paseo-ui-kit";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { DOCKER_ICON } from "./client/docker-icon";
@@ -47,6 +48,8 @@ function SandboxHostsItem({ currentScreen, openScreen }: PluginSidebarItemProps)
 }
 
 export default function contribute(client: PluginClientContext) {
+  client.addTheme(parchmentThemes.light);
+  client.addTheme(parchmentThemes.dark);
   client.addScreen({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxScreen });
   client.addSidebarHeaderItem({ id: "new-sandbox", title: "New sandbox workspace", Component: NewSandboxItem });
   client.addScreen({ id: "sandbox-hosts", title: "Sandbox hosts", Component: SandboxHostsScreen });

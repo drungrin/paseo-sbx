@@ -1,28 +1,28 @@
+import { Alert, Button, Card, Dialog, Disclosure, useKitTokens } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
-import { Text } from "react-native";
+import { Text, View } from "react-native";
 import type { HostRecord } from "../shared/hosts";
 import { badKey, claudeBlocked, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
-import { baseName, errorMessage, recreatable, startingMix } from "./format";
-import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
+import { errorMessage, recreatable, startingMix } from "./format";
+import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
-import { Actions, Button, ConfirmButton, Note, Section, text, type Theme } from "./kit";
+import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 
-/** How to keep a host's own secrets through Recreate: an agent's key on its card, the others in Secrets after. */
 function ownAdvice(own: readonly string[], mix: readonly string[], known: AgentCredentials | undefined): string {
   const { onCards, others } = ownSecretsAdvice(own, mix, known);
   return [
-    onCards.length > 0 ? ` Type ${onCards.join(" and ")} again on its agent's card to keep it.` : "",
-    others.length > 0 ? ` Store ${others.join(", ")} again in Secrets once it is recreated.` : "",
+    onCards.length > 0 ? ` Enter ${onCards.join(" and ")} again on its agent card to keep it.` : "",
+    others.length > 0 ? ` Store ${others.join(", ")} again in Secrets after recreating.` : "",
   ].join("");
 }
 
 /**
- * A sandbox host's agents, to change with Recreate: the same cards as New sandbox workspace, keys
- * for this sandbox, and what Recreate loses. It also takes the catalog's newer versions, and moves an
- * old-base host to the `shell` workload.
+ * A sandbox host's agents & recreate flow: pick agents, optional per-sandbox keys and Kubernetes
+ * context, then confirm Recreate in a clear dialog showing what is preserved vs. discarded.
  */
-export function HostAgentsSection({ record, theme, onClose }: { record: HostRecord; theme: Theme; onClose(): void }) {
+export function HostAgentsSection({ record }: { record: HostRecord }) {
+  const tokens = useKitTokens();
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
   const secrets = useHostSecrets(record.name);
@@ -30,12 +30,20 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
   const kubernetes = useSandboxKubernetes(record.name, record.kubeAccess);
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
-  const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && recreatable(record) && kubernetes.ready;
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const ready =
+    mix.length > 0 &&
+    !claudeBlocked(mix, known) &&
+    !badKey(mix, known, keys) &&
+    recreatable(record) &&
+    kubernetes.ready;
   const own = secrets.data?.sandbox ?? [];
 
   function submit() {
     if (!ready || recreate.isPending) return;
     const typed = typedSecrets(mix, known, keys);
+    setConfirmOpen(false);
     recreate.mutate(
       { name: record.name, agents: mix, kubeAccess: kubernetes.grant, ...(typed.length > 0 ? { secrets: typed } : {}) },
       { onSuccess: () => setKeys({}) },
@@ -43,55 +51,91 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
   }
 
   return (
-    <Section
-      title={`Agents · ${baseName(record.source)}/${record.branch}`}
-      aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-      theme={theme}
-    >
-      <Note theme={theme}>
-        A host's agents are fixed when its VM is made. Recreate makes the VM again with the agents chosen here, at this release's
-        versions, keeping the host's name, port, branch and staging clone. Your repository's choice for new sandboxes does not
-        change.
-      </Note>
-      <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={known} theme={theme} />
+    <Card>
+      <HelperText>
+        Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions while keeping this host's name, port, branch and staging clone.
+      </HelperText>
+
+      <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={known} />
+
       {kubernetes.available ? (
-        <Section title="Kubernetes after Recreate" theme={theme}>
-          <KubernetesPicker selection={kubernetes} theme={theme} />
-        </Section>
+        <Disclosure
+          title="Kubernetes after Recreate"
+          summary={kubernetes.selected ? `Context: ${kubernetes.selected}` : "Off"}
+          defaultOpen={Boolean(record.kubeAccess)}
+        >
+          <KubernetesPicker selection={kubernetes} />
+        </Disclosure>
       ) : record.kubeAccess ? (
-        <Note tone="warning" theme={theme}>Kubernetes is off in the plugin settings. Recreate now removes this sandbox's Kubernetes selection.</Note>
+        <Alert
+          tone="warning"
+          title="Kubernetes is disabled in settings"
+          description="Recreating now will remove this sandbox's Kubernetes selection."
+        />
       ) : null}
-      <Text style={text(theme, 13, "600")}>Recreate loses</Text>
-      <Note theme={theme}>
-        {[
-          "• Uncommitted work in the VM. Its commits come into the staging clone first; if a branch there moved apart from the VM's, nothing changes.",
-          "• B's agents and their history.",
-          own.length > 0
-            ? `• This host's own secrets: ${own.join(", ")}.${ownAdvice(own, mix, known)}`
-            : secrets.data
-              ? "• This host's own secrets: it has none."
-              : "• This host's own secrets, if it has any.",
-        ].join("\n")}
-      </Note>
-      <Note theme={theme}>
-        Made again for the new VM: the Claude gateway (with Claude), the repository's MCP servers and network rules, and the ports
-        published on this host.
-      </Note>
+
       {record.state === "failed" && !record.recreating ? (
-        <Note tone="warning" theme={theme}>This host failed while being created or removed: Remove it, then create it again.</Note>
+        <Alert
+          tone="warning"
+          title="Cannot recreate this host"
+          description="This host failed while being created or removed. Remove it first, then create a new one."
+        />
       ) : null}
-      {secrets.error ? <Note tone="warning" theme={theme}>{`This host's secrets could not be listed: ${errorMessage(secrets.error)}`}</Note> : null}
+
+      {secrets.error ? (
+        <Alert tone="warning" title="Could not list sandbox secrets" description={errorMessage(secrets.error)} />
+      ) : null}
+
+      {recreate.error ? (
+        <Alert tone="destructive" title="Recreate failed" description={errorMessage(recreate.error)} />
+      ) : null}
+
+      <Divider />
       <Actions>
-        <ConfirmButton
-          label="Recreate"
-          confirmLabel="Recreate: lose the above"
+        <Button
+          label="Recreate VM…"
+          busyLabel="Recreating…"
+          variant="primary"
           disabled={!ready}
           busy={recreate.isPending}
-          onConfirm={submit}
-          theme={theme}
+          onPress={() => setConfirmOpen(true)}
         />
       </Actions>
-      {recreate.error ? <Note tone="danger" theme={theme}>{errorMessage(recreate.error)}</Note> : null}
-    </Section>
+
+      <Dialog
+        visible={confirmOpen}
+        title="Recreate sandbox VM?"
+        onClose={() => setConfirmOpen(false)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setConfirmOpen(false)} />
+            <Button label="Recreate VM" variant="danger" onPress={submit} />
+          </>
+        }
+      >
+        <View style={{ gap: 10 }}>
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: tokens.tones.destructive.text, fontSize: 13, fontWeight: "600" }}>What will be lost</Text>
+            <HelperText>
+              {[
+                "• Uncommitted changes inside the VM (existing commits are captured into the staging clone first).",
+                "• Agents and chat history inside this sandbox.",
+                own.length > 0
+                  ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, known)}`
+                  : secrets.data
+                    ? "• Sandbox-only secrets (none stored)."
+                    : "• Any sandbox-only secrets.",
+              ].join("\n")}
+            </HelperText>
+          </View>
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
+            <HelperText>
+              Committed work in the staging clone, published loopback ports, repository MCP servers, network rules, and the Claude gateway (when Claude is selected).
+            </HelperText>
+          </View>
+        </View>
+      </Dialog>
+    </Card>
   );
 }

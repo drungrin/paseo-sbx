@@ -1,20 +1,32 @@
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  ChoiceCard,
+  Disclosure,
+  Field,
+  Input,
+  Section,
+  Select,
+  Skeleton,
+  useKitTokens,
+} from "@drungrin/paseo-ui-kit";
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
-import { View } from "react-native";
-import { DEFAULT_MIX, knownMix } from "../shared/catalog";
+import { Text, View } from "react-native";
+import { catalogAgent, DEFAULT_MIX, knownMix } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
-import { baseName, errorMessage } from "./format";
-import { Frame } from "./frame";
-import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
-import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
 import { DockerSignInSection } from "./docker-signin";
-import { InProgressSection } from "./hosts-screen";
+import { baseName, errorMessage } from "./format";
+import { Actions, Divider, Frame, HelperText, ResponsiveRow } from "./frame";
+import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { saveSettings, useAgentCredentials, useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
+import { InProgressSection } from "./hosts-screen";
 
-/** A whole number of at least `min`, or null for an empty field (sbx's default). */
 function parseCount(value: string, min: number): number | null | "invalid" {
   const trimmed = value.trim();
   if (trimmed === "") return null;
@@ -23,26 +35,22 @@ function parseCount(value: string, min: number): number | null | "invalid" {
   return parsed >= min ? parsed : "invalid";
 }
 
-function ProjectChoice({ project, selected, onPick, theme }: { project: ProjectRef; selected: string | null; onPick(path: string): void; theme: Theme }) {
+function ProjectChoice({ project, selected, onPick }: { project: ProjectRef; selected: string | null; onPick(path: string): void }) {
   const snapshot = useProject(project);
   if (!snapshot) return null;
   return (
-    <Choice
+    <ChoiceCard
+      mode="radio"
       title={snapshot.displayName}
-      detail={snapshot.rootPath}
+      description={snapshot.rootPath}
       selected={selected === snapshot.rootPath}
       onPress={() => onPick(snapshot.rootPath)}
-      theme={theme}
     />
   );
 }
 
 /**
- * "New sandbox workspace": picks a repository on this host and a branch, creates a sandbox host
- * for it (a VM with its own Paseo), and opens the new workspace there. Creations run on the
- * server, so their steps survive leaving this screen; the new workspace opens by itself only while
- * the screen stays open (otherwise Open on the Sandbox hosts screen), so a creation never pulls the user
- * away from what they went on to do.
+ * "New sandbox workspace": streamlined creation flow for an isolated Docker Sandboxes VM.
  */
 export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScreenProps) {
   const projects = useProjects({ hosts: [host.id], where: (project) => project.kind === "git", orderBy: "displayName" });
@@ -52,11 +60,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [newBranch, setNewBranch] = useState("");
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
-  /** The agents chosen; null until the repository's last choice is known. */
   const [mix, setMix] = useState<string[] | null>(null);
-  /** Keys typed for this sandbox only, by service; cleared once the creation succeeds. */
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [remembered, setRemembered] = useState<string | null>(null);
+
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
@@ -64,13 +71,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
-  // Without its own Docker sign-in, the sandbox instance refuses to create anything.
   const docker = useDockerStatus();
 
-  // A newly chosen repository starts from its current branch; a refetch never undoes the user's pick.
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
-  // ... and from the agents last chosen for it (else for any repository); a settings change never
-  // undoes the user's pick either.
+
   const repository = branches.data?.repository ?? null;
   const settingsReady = settings.status === "ready";
   useEffect(() => {
@@ -83,13 +87,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const memoryGiB = parseCount(memory, 1);
   const cpuCount = parseCount(cpus, 1);
   const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
-  // A typed path that is not the chosen repository yet: Create would use the old one.
   const pendingPath = otherPath.trim() !== "" && otherPath.trim() !== source;
   const ready =
     docker.data?.signedIn !== false &&
     source !== null &&
     !pendingPath &&
-    branches.data &&
+    Boolean(branches.data) &&
     base !== null &&
     !sameAsBase &&
     mix !== null &&
@@ -106,16 +109,19 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     }
   }
 
-  /** The agents chosen become the repository's (and any new repository's) starting choice. */
   async function remember(agents: string[]) {
     if (!repository || settings.status !== "ready") return;
     const values = settings.values;
     if (values.hostAgents[repository]?.join() === agents.join() && values.hostAgentsDefault.join() === agents.join()) return;
     try {
-      await saveSettings(settings, { ...values, hostAgents: { ...values.hostAgents, [repository]: agents }, hostAgentsDefault: agents });
+      await saveSettings(settings, {
+        ...values,
+        hostAgents: { ...values.hostAgents, [repository]: agents },
+        hostAgentsDefault: agents,
+      });
       setRemembered(null);
     } catch (error) {
-      setRemembered(`The agents were not kept as this repository's choice: ${errorMessage(error)}`);
+      setRemembered(`Could not save agents as this repository's default: ${errorMessage(error)}`);
     }
   }
 
@@ -134,7 +140,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
       },
       {
-        // Kept on a failure, so they need not be typed again.
         onSuccess: (created) => {
           setKeys({});
           kubernetes.reset();
@@ -146,167 +151,285 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   }
 
   const hosts = records.data?.hosts ?? [];
+  const branchOptions = (branches.data?.branches ?? []).map((branch) => ({
+    value: branch,
+    label: branch,
+    description: branch === branches.data?.current ? "Checked out on this host" : undefined,
+  }));
+
+  const advancedSummary = [
+    typeof memoryGiB === "number" ? `${memoryGiB} GiB RAM` : null,
+    typeof cpuCount === "number" ? `${cpuCount} ${cpuCount === 1 ? "CPU" : "CPUs"}` : null,
+    kubernetes.available ? (kubernetes.selected ? `K8s: ${kubernetes.selected}` : "K8s off") : null,
+  ]
+    .filter(Boolean)
+    .join(" · ") || "Default VM resources";
+
+  const selectedAgentNames = (mix ?? []).map((id) => catalogAgent(id)?.displayName ?? id);
 
   return (
     <Frame
       title="New sandbox workspace"
-      description="A workspace in its own Docker Sandboxes VM, served by a Paseo inside it. The VM gets a clone of the repository's committed files; your working copy is not touched."
+      description="Spin up an isolated Docker Sandboxes microVM with a clone of committed files. Your local working copy stays untouched."
       notes={[
-        "The VM clones the branch you pick from this host's repository: untracked files (such as .env) and uncommitted changes stay out.",
-        "A new branch is created in the VM's clone only. Commits made in the VM stay there until you fetch them: run `git fetch sandbox-<sandbox>` in the staging clone (shown in the host's Details on the Sandbox hosts screen), then fetch from that clone in your repository. Remove deletes the VM and the staging clone.",
-        "Network is closed except for the hosts each chosen agent's kit reaches (Reaches, on its card) and, with Claude, the Claude gateway of your host Claude settings. Each sandbox shows up as its own host in the sidebar.",
-        "An agent's credential is decided when the VM is created: one without a key then stays off in that sandbox. Agent logos are their owners' trademarks.",
+        "The VM clones the selected branch's latest commit; untracked files (such as .env) and uncommitted changes stay out.",
+        "Commits made inside the VM can be fetched back via `git fetch sandbox-<sandbox>` in the staging clone (see Sandbox hosts → Manage → Technical details).",
+        "Network access is denied by default except for the chosen agents' allowed hosts and your host Claude gateway.",
+        "Agent credentials are decided at creation time; an agent without a key starts turned off. Agent logos are their owners' trademarks.",
       ]}
       compact={layout.compact}
       theme={theme}
     >
-      <DockerSignInSection theme={theme} />
-      <Section title="Repository" theme={theme}>
-        {projects.length === 0 ? <Note theme={theme}>No git project on this host yet: type a path below.</Note> : null}
-        <View role="radiogroup" accessibilityLabel="Repository" style={{ gap: 6 }}>
-          {projects.map((project) => (
-            <ProjectChoice
-              key={`${project.hostId}:${project.id}`}
-              project={project}
-              selected={source}
-              onPick={(path) => {
-                setSource(path);
-                setOtherPath("");
-              }}
-              theme={theme}
-            />
-          ))}
-        </View>
-        <Field
-          label="Other repository or worktree"
-          hint="An absolute path on this host."
-          value={otherPath}
-          onChangeText={setOtherPath}
-          onSubmit={() => otherPath.trim() && setSource(otherPath.trim())}
-          placeholder="/home/you/projects/app"
-          monospace
-          theme={theme}
-        />
-        {otherPath.trim() && otherPath.trim() !== source ? (
-          <Actions>
-            <Button label="Use this path" onPress={() => setSource(otherPath.trim())} theme={theme} small />
-          </Actions>
-        ) : null}
-        {branches.error ? <Note tone="danger" theme={theme}>{errorMessage(branches.error)}</Note> : null}
-      </Section>
+      <DockerSignInSection />
 
-      {branches.data ? (
-        <Section title="Branch" overline={baseName(branches.data.root)} theme={theme}>
-          <View role="radiogroup" accessibilityLabel="Base branch" style={{ gap: 6 }}>
-            {branches.data.branches.map((branch) => (
-              <Choice
-                key={branch}
-                title={branch}
-                detail={branch === branches.data?.current ? "Checked out on this host" : null}
-                selected={base === branch}
-                onPress={() => setBase(branch)}
-                theme={theme}
-              />
-            ))}
-          </View>
-          <Field
-            label="New branch (optional)"
-            hint={`Cut from ${base ?? "the base branch"} in the sandbox's clone.`}
-            error={sameAsBase ? "That is the base branch: pick another name, or leave it empty." : null}
-            value={newBranch}
-            onChangeText={setNewBranch}
-            placeholder="feat/my-change"
-            monospace
-            theme={theme}
-          />
-          {branches.data.uncommitted > 0 ? (
-            <Note tone="warning" theme={theme}>
-              {branches.data.uncommitted === 1 ? "1 tracked file has" : `${branches.data.uncommitted} tracked files have`} uncommitted
-              changes here: the sandbox starts from the last commit.
-            </Note>
-          ) : null}
-        </Section>
-      ) : null}
-
-      {branches.data ? (
-        <Section title="Agents" overline={baseName(branches.data.root)} theme={theme}>
-          {mix === null ? (
-            settings.status === "loading" || settings.status === "ready" ? null : (
-              <Note tone="danger" theme={theme}>{`The plugin settings cannot be read: ${settings.error}`}</Note>
-            )
+      <Section title="1 · Repository & branch">
+        <Card>
+          {projects.length === 0 ? (
+            <HelperText>No git projects registered on this host yet. Enter an absolute repository path below.</HelperText>
           ) : (
-            <AgentPicker
-              mix={mix}
-              onMix={setMix}
-              keys={keys}
-              onKeys={setKeys}
-              credentials={known}
-              theme={theme}
-            />
+            <View role="radiogroup" accessibilityLabel="Repository" style={{ gap: 8 }}>
+              {projects.map((project) => (
+                <ProjectChoice
+                  key={`${project.hostId}:${project.id}`}
+                  project={project}
+                  selected={source}
+                  onPick={(path) => {
+                    setSource(path);
+                    setOtherPath("");
+                  }}
+                />
+              ))}
+            </View>
           )}
-          {mix !== null && mix.length === 0 ? <Note tone="warning" theme={theme}>Choose at least one agent.</Note> : null}
-          {credentials.error || credentials.data?.globalError ? (
-            <Note tone="warning" theme={theme}>
-              {`Stored secrets could not be listed: ${credentials.error ? errorMessage(credentials.error) : credentials.data?.globalError}`}
-            </Note>
+
+          <Disclosure
+            title="Use another repository or worktree path"
+            summary={otherPath.trim() ? otherPath.trim() : "Custom absolute path"}
+            defaultOpen={projects.length === 0}
+          >
+            <View style={{ gap: 8 }}>
+              <Field label="Repository path" hint="Absolute path to a git repository on this host.">
+                <Input
+                  value={otherPath}
+                  onChangeText={setOtherPath}
+                  accessibilityLabel="Other repository or worktree path"
+                  placeholder="/home/you/projects/app"
+                  monospace
+                  onSubmitEditing={() => otherPath.trim() && setSource(otherPath.trim())}
+                />
+              </Field>
+              {pendingPath ? (
+                <Actions>
+                  <Button label="Load repository" size="sm" variant="secondary" onPress={() => setSource(otherPath.trim())} />
+                </Actions>
+              ) : null}
+            </View>
+          </Disclosure>
+
+          {branches.isFetching && !branches.data ? <Skeleton lines={2} height={16} /> : null}
+          {branches.error ? (
+            <Alert tone="destructive" title="Could not read repository" description={errorMessage(branches.error)} />
           ) : null}
-          <Note theme={theme}>Each sandbox host keeps the agents it was created with; this choice is kept for this repository's next one.</Note>
-        </Section>
-      ) : null}
 
-      {kubernetes.available ? (
-        <Section title="Kubernetes" theme={theme}>
-          <KubernetesPicker selection={kubernetes} theme={theme} />
-        </Section>
-      ) : null}
+          {branches.data ? (
+            <>
+              <Divider />
+              <ResponsiveRow compact={layout.compact}>
+                <View style={{ flex: 1 }}>
+                  <Field label="Base branch" hint={`From ${baseName(branches.data.root)}`}>
+                    <Select<string>
+                      value={base}
+                      options={branchOptions}
+                      onChange={setBase}
+                      accessibilityLabel="Base branch"
+                      placeholder="Select a branch"
+                    />
+                  </Field>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label="New branch (optional)"
+                    hint={`Created inside the VM from ${base ?? "base"}.`}
+                    error={sameAsBase ? "Must differ from the base branch." : null}
+                  >
+                    <Input
+                      value={newBranch}
+                      onChangeText={setNewBranch}
+                      accessibilityLabel="New branch name"
+                      placeholder="feat/my-change"
+                      monospace
+                      invalid={sameAsBase}
+                    />
+                  </Field>
+                </View>
+              </ResponsiveRow>
 
-      <Section title="Resources" theme={theme}>
-        <Field
-          label="Memory (GiB)"
-          hint="Empty: sbx's default."
-          error={memoryGiB === "invalid" ? "A whole number, 1 or more." : null}
-          value={memory}
-          onChangeText={setMemory}
-          width={120}
-          theme={theme}
-        />
-        <Field
-          label="CPUs"
-          hint="Empty: sbx's default."
-          error={cpuCount === "invalid" ? "A whole number, 1 or more." : null}
-          value={cpus}
-          onChangeText={setCpus}
-          width={120}
-          theme={theme}
-        />
+              {branches.data.uncommitted > 0 ? (
+                <Alert
+                  tone="warning"
+                  title={`${branches.data.uncommitted} tracked ${branches.data.uncommitted === 1 ? "file has" : "files have"} uncommitted changes`}
+                  description="The sandbox starts from the latest commit on the selected branch."
+                />
+              ) : null}
+            </>
+          ) : null}
+        </Card>
       </Section>
 
-      <Actions>
-        <Button
-          label={create.isPending ? "Creating" : "Create sandbox workspace"}
-          kind="primary"
-          busy={create.isPending}
-          disabled={!ready}
-          onPress={submit}
-          theme={theme}
-        />
-      </Actions>
-      {create.error ? (
-        // A clean Cancel is not a failure.
-        <Note tone={errorMessage(create.error).startsWith("Cancelled: everything") ? undefined : "danger"} theme={theme}>
-          {errorMessage(create.error)}
-        </Note>
-      ) : null}
-      {remembered ? <Note tone="warning" theme={theme}>{remembered}</Note> : null}
-      {create.data && create.data.uncommitted > 0 ? (
-        <Note theme={theme}>Created from the last commit: uncommitted changes stayed on this host.</Note>
+      {branches.data ? (
+        <Section title="2 · Agents">
+          <Card>
+            {mix === null ? (
+              settings.status === "loading" || settings.status === "ready" ? (
+                <Skeleton lines={3} height={20} />
+              ) : (
+                <Alert tone="destructive" title="Could not read plugin settings" description={settings.error} />
+              )
+            ) : (
+              <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={known} />
+            )}
+
+            {mix !== null && mix.length === 0 ? (
+              <Alert tone="warning" title="Select at least one agent" description="Choose one or more agents to install in this VM." />
+            ) : null}
+
+            {credentials.error || credentials.data?.globalError ? (
+              <Alert
+                tone="warning"
+                title="Stored secrets could not be listed"
+                description={credentials.error ? errorMessage(credentials.error) : (credentials.data?.globalError ?? undefined)}
+              />
+            ) : null}
+
+            <HelperText>Your agent selection is remembered as the starting choice for this repository.</HelperText>
+          </Card>
+        </Section>
       ) : null}
 
-      <InProgressSection hosts={hosts} theme={theme} />
-      <Note theme={theme}>
-        Your sandbox hosts, with Start, Stop, Remove, their ports, network, MCP servers, secrets and disk, are on the Sandbox
-        hosts screen (sidebar).
-      </Note>
+      <Section title="3 · Resources & access">
+        <Card>
+          <Disclosure title="Advanced VM options" summary={advancedSummary}>
+            <View style={{ gap: 14 }}>
+              <ResponsiveRow compact={layout.compact}>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label="Memory (GiB)"
+                    hint="Leave empty for sbx default."
+                    error={memoryGiB === "invalid" ? "Whole number, 1 or more." : null}
+                  >
+                    <Input
+                      value={memory}
+                      onChangeText={setMemory}
+                      accessibilityLabel="Memory in GiB"
+                      placeholder="Default"
+                      monospace
+                      invalid={memoryGiB === "invalid"}
+                    />
+                  </Field>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label="CPUs"
+                    hint="Leave empty for sbx default."
+                    error={cpuCount === "invalid" ? "Whole number, 1 or more." : null}
+                  >
+                    <Input
+                      value={cpus}
+                      onChangeText={setCpus}
+                      accessibilityLabel="CPU count"
+                      placeholder="Default"
+                      monospace
+                      invalid={cpuCount === "invalid"}
+                    />
+                  </Field>
+                </View>
+              </ResponsiveRow>
+
+              {kubernetes.available ? (
+                <>
+                  <Divider />
+                  <KubernetesPicker selection={kubernetes} />
+                </>
+              ) : null}
+            </View>
+          </Disclosure>
+        </Card>
+      </Section>
+
+      <SummaryFooter
+        source={branches.data ? baseName(branches.data.root) : null}
+        branch={newBranch.trim() ? `${newBranch.trim()} (from ${base ?? "—"})` : base}
+        agents={selectedAgentNames}
+        advancedSummary={advancedSummary}
+        ready={ready}
+        pending={create.isPending}
+        onSubmit={submit}
+      />
+
+      {create.error ? (
+        <Alert
+          tone={errorMessage(create.error).startsWith("Cancelled: everything") ? "neutral" : "destructive"}
+          title={errorMessage(create.error).startsWith("Cancelled: everything") ? "Creation cancelled" : "Creation failed"}
+          description={errorMessage(create.error)}
+        />
+      ) : null}
+      {remembered ? <Alert tone="warning" title="Default agents not saved" description={remembered} /> : null}
+      {create.data && create.data.uncommitted > 0 ? (
+        <Alert
+          tone="neutral"
+          title="Created from latest commit"
+          description="Uncommitted changes stayed on this host."
+        />
+      ) : null}
+
+      <InProgressSection hosts={hosts} />
     </Frame>
+  );
+}
+
+function SummaryFooter({
+  source,
+  branch,
+  agents,
+  advancedSummary,
+  ready,
+  pending,
+  onSubmit,
+}: {
+  source: string | null;
+  branch: string | null;
+  agents: readonly string[];
+  advancedSummary: string;
+  ready: boolean;
+  pending: boolean;
+  onSubmit(): void;
+}) {
+  const tokens = useKitTokens();
+  return (
+    <Card elevated>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+        <View style={{ flex: 1, minWidth: 200, gap: 4 }}>
+          <Text style={{ color: tokens.foreground, fontSize: 14, fontWeight: "600" }}>
+            {source ? `${source}${branch ? ` / ${branch}` : ""}` : "Select a repository to continue"}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+            {agents.length > 0 ? (
+              agents.map((name) => <Badge key={name} label={name} tone="primary" />)
+            ) : (
+              <HelperText>No agents selected</HelperText>
+            )}
+            <Badge label={advancedSummary} tone="neutral" />
+          </View>
+        </View>
+        <Button
+          label="Create sandbox workspace"
+          busyLabel="Creating…"
+          variant="primary"
+          busy={pending}
+          disabled={!ready}
+          onPress={onSubmit}
+        />
+      </View>
+    </Card>
   );
 }

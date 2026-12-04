@@ -1,146 +1,229 @@
+import { Alert, Badge, Button, Card, Disclosure, Empty, Field, Input, Section } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
-import { Text } from "react-native";
+import { View } from "react-native";
 import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { NETWORK_RULE as RULE } from "../shared/settings";
-import { baseName, errorMessage } from "./format";
-import { Actions, Button, Field, ListRow, Note, Section, text, type Theme } from "./kit";
+import { errorMessage } from "./format";
+import { Actions, Divider, HelperText, ItemRow } from "./frame";
 import { useCheckHostAccess, useHostNetwork, useRepositoryRules } from "./host-queries";
 
-const SOURCE_LABEL = { kit: "Agent kit", gateway: "Claude gateway", kubernetes: "Kubernetes front", repository: "Repository" } as const;
+const SOURCE_LABEL = {
+  kit: "Agent kit",
+  gateway: "Claude gateway",
+  kubernetes: "Kubernetes front",
+  repository: "Repository",
+} as const;
 
 /**
- * A sandbox host's network: what it may reach (the kit's rules, the Claude gateway, the rules of
- * its repository, which are edited here and reach every sandbox host of that repository), a check
- * of one destination, and what it tried to reach and was refused, each with Allow.
+ * A sandbox host's network policy: allowed destinations (kit + repository), blocked attempts with
+ * one-click Allow, and a destination access tester.
  */
-export function HostNetworkSection({ record, theme, onClose }: { record: ListedHost; theme: Theme; onClose(): void }) {
+export function HostNetworkSection({ record }: { record: ListedHost }) {
   const network = useHostNetwork(record.name);
   const repository = useRepositoryRules(record.repository);
   const check = useCheckHostAccess();
   const [newRule, setNewRule] = useState("");
   const [target, setTarget] = useState("");
+
   const rules = repository.rules;
   const pending = repository.save.isPending;
+  const applyError = network.data?.applyError ?? null;
+  const applied = new Set((network.data?.rules ?? []).map((rule) => rule.resource));
+  const systemRules = (network.data?.rules ?? []).filter((rule) => rule.source !== "repository");
+  const leftover = (network.data?.rules ?? []).filter((rule) => rule.source === "repository" && !rules.includes(rule.resource));
+  const blocked = network.data?.blocked ?? [];
 
-  // Only an add from the field clears it: Allow on a blocked destination leaves what is typed.
   const add = (rule: string, fromField: boolean) => {
     const trimmed = rule.trim();
     if (!RULE.test(trimmed) || rules.includes(trimmed)) return;
-    repository.save.mutate([...rules, trimmed], { onSuccess: fromField ? () => setNewRule("") : undefined, onSettled: () => check.reset() });
+    repository.save.mutate([...rules, trimmed], {
+      onSuccess: fromField ? () => setNewRule("") : undefined,
+      onSettled: () => check.reset(),
+    });
   };
-  const applyError = network.data?.applyError ?? null;
-  const remove = (rule: string) => repository.save.mutate(rules.filter((item) => item !== rule), { onSettled: () => check.reset() });
-  const applied = new Set((network.data?.rules ?? []).map((rule) => rule.resource));
-  // Removed from the repository but still in the sandbox: until it is gone there, it still lets traffic out.
-  const leftover = (network.data?.rules ?? []).filter((rule) => rule.source === "repository" && !rules.includes(rule.resource));
+  const remove = (rule: string) =>
+    repository.save.mutate(
+      rules.filter((item) => item !== rule),
+      { onSettled: () => check.reset() },
+    );
+
+  const newRuleError = newRule.trim() !== "" && !RULE.test(newRule.trim()) ? "No spaces, commas, or leading '-'." : null;
 
   return (
-    <Section
-      title={`Network · ${baseName(record.source)}/${record.branch}`}
-      aside={<Button label="Close" small kind="quiet" onPress={onClose} theme={theme} />}
-      theme={theme}
-    >
-      <Note theme={theme}>
-        Everything is blocked except the rules below. Repository rules apply to every sandbox host of{" "}
-        {record.repository ? repositoryRoot(record.repository) : record.source}, from any of its worktrees.
-      </Note>
-
+    <View style={{ gap: 16 }}>
       {applyError ? (
-        <Note tone="danger" theme={theme}>
-          The repository's rules could not be applied to this sandbox: {applyError}. They are tried again with the next change.
-        </Note>
+        <Alert
+          tone="destructive"
+          title="Repository rules could not be applied"
+          description={`${applyError}. They will be retried on the next change.`}
+        />
+      ) : null}
+      {repository.save.error ? (
+        <Alert tone="destructive" title="Could not save rule" description={errorMessage(repository.save.error)} />
+      ) : null}
+      {network.error ? (
+        <Alert tone="destructive" title="Could not load network policy" description={errorMessage(network.error)} />
       ) : null}
 
-      {(network.data?.rules ?? [])
-        .filter((rule) => rule.source !== "repository")
-        .map((rule, index) => (
-          <ListRow key={`${rule.source}:${rule.resource}`} first={index === 0} title={rule.resource} detail={SOURCE_LABEL[rule.source]} monospace theme={theme} />
-        ))}
-      {rules.map((rule) => (
-        <ListRow
-          key={`repository:${rule}`}
-          title={rule}
-          detail={applied.has(rule) ? "Repository" : applyError ? `Repository · not applied: ${applyError}` : "Repository · applying…"}
-          monospace
-          aside={<Button label="Remove" small busy={pending} onPress={() => remove(rule)} theme={theme} />}
-          theme={theme}
-        />
-      ))}
-      {leftover.map((rule) => (
-        <ListRow
-          key={`leftover:${rule.resource}`}
-          title={rule.resource}
-          detail={applyError ? "Repository · removed, still allowed" : "Repository · removing…"}
-          monospace
-          theme={theme}
-        />
-      ))}
-      <Field
-        label="Allow a destination"
-        hint="host, host:port or a pattern such as *.npmjs.org"
-        error={newRule.trim() !== "" && !RULE.test(newRule.trim()) ? "No spaces or commas, and no leading -." : null}
-        value={newRule}
-        onChangeText={setNewRule}
-        onSubmit={() => add(newRule, true)}
-        placeholder="registry.npmjs.org:443"
-        monospace
-        theme={theme}
-      />
-      <Actions>
-        <Button label="Allow" small busy={pending} disabled={!RULE.test(newRule.trim())} onPress={() => add(newRule, true)} theme={theme} />
-      </Actions>
-      {repository.save.error ? <Note tone="danger" theme={theme}>{errorMessage(repository.save.error)}</Note> : null}
+      <Section title="Allowed destinations">
+        <Card>
+          <HelperText>
+            Outbound traffic is blocked by default. Repository rules apply to every sandbox of{" "}
+            {record.repository ? repositoryRoot(record.repository) : record.source}.
+          </HelperText>
 
-      <Field
-        label="Test access"
-        hint="A host, host:port or URL, as the sandbox would reach it."
-        value={target}
-        onChangeText={(value) => {
-          setTarget(value);
-          check.reset();
-        }}
-        onSubmit={() => RULE.test(target.trim()) && check.mutate({ name: record.name, target: target.trim() })}
-        placeholder="example.com:443"
-        monospace
-        theme={theme}
-      />
-      <Actions>
-        <Button
-          label="Check"
-          small
-          busy={check.isPending}
-          disabled={!RULE.test(target.trim())}
-          onPress={() => check.mutate({ name: record.name, target: target.trim() })}
-          theme={theme}
-        />
-      </Actions>
-      {check.data ? (
-        <Note tone={check.data.allowed ? "success" : "danger"} theme={theme}>
-          {check.data.target}: {check.data.allowed ? "allowed" : `blocked (${check.data.reason})`}
-        </Note>
-      ) : null}
-      {check.error ? <Note tone="danger" theme={theme}>{errorMessage(check.error)}</Note> : null}
+          <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, flexWrap: "wrap" }}>
+            <View style={{ flex: 1, minWidth: 220 }}>
+              <Field
+                label="Allow a destination"
+                hint="host, host:port, or wildcard such as *.npmjs.org"
+                error={newRuleError}
+              >
+                <Input
+                  value={newRule}
+                  onChangeText={setNewRule}
+                  accessibilityLabel="Allow a destination"
+                  placeholder="registry.npmjs.org:443"
+                  monospace
+                  invalid={Boolean(newRuleError)}
+                  onSubmitEditing={() => add(newRule, true)}
+                />
+              </Field>
+            </View>
+            <Button
+              label="Allow"
+              busyLabel="Saving…"
+              variant="primary"
+              busy={pending}
+              disabled={!RULE.test(newRule.trim())}
+              onPress={() => add(newRule, true)}
+            />
+          </View>
 
-      <Text style={text(theme, 13, "600")}>Blocked</Text>
-      {network.data && network.data.blocked.length === 0 ? <Note theme={theme}>Nothing blocked so far.</Note> : null}
-      {(network.data?.blocked ?? []).map((entry, index) => (
-        <ListRow
-          key={entry.host}
-          first={index === 0}
-          title={entry.host}
-          detail={`${entry.count} ${entry.count === 1 ? "attempt" : "attempts"}${entry.lastSeen ? ` · last ${new Date(entry.lastSeen).toLocaleString()}` : ""}`}
-          monospace
-          aside={
-            rules.includes(entry.host) || applied.has(entry.host) ? (
-              <Note theme={theme}>Allowed now</Note>
-            ) : (
-              <Button label="Allow" small busy={pending} onPress={() => add(entry.host, false)} theme={theme} />
-            )
-          }
-          theme={theme}
-        />
-      ))}
-      {network.error ? <Note tone="danger" theme={theme}>{errorMessage(network.error)}</Note> : null}
-    </Section>
+          {rules.length > 0 || leftover.length > 0 || systemRules.length > 0 ? <Divider /> : null}
+
+          <View role="list" accessibilityLabel="Allowed network rules" style={{ gap: 12 }}>
+            {rules.map((rule, index) => (
+              <ItemRow
+                key={`repository:${rule}`}
+                first={index === 0}
+                title={rule}
+                monospace
+                badge={
+                  <Badge
+                    label={applied.has(rule) ? "Repository" : applyError ? "Not applied" : "Applying…"}
+                    tone={applied.has(rule) ? "primary" : applyError ? "destructive" : "warning"}
+                  />
+                }
+                aside={
+                  <Button
+                    label="Remove"
+                    size="sm"
+                    variant="secondary"
+                    busy={pending}
+                    onPress={() => remove(rule)}
+                  />
+                }
+              />
+            ))}
+            {leftover.map((rule, index) => (
+              <ItemRow
+                key={`leftover:${rule.resource}`}
+                first={rules.length === 0 && index === 0}
+                title={rule.resource}
+                monospace
+                badge={<Badge label={applyError ? "Still allowed" : "Removing…"} tone="warning" />}
+              />
+            ))}
+            {systemRules.map((rule, index) => (
+              <ItemRow
+                key={`${rule.source}:${rule.resource}`}
+                first={rules.length === 0 && leftover.length === 0 && index === 0}
+                title={rule.resource}
+                monospace
+                badge={<Badge label={SOURCE_LABEL[rule.source]} tone="neutral" />}
+              />
+            ))}
+          </View>
+        </Card>
+      </Section>
+
+      <Section title={`Blocked attempts${blocked.length > 0 ? ` (${blocked.length})` : ""}`}>
+        <Card>
+          {network.data && blocked.length === 0 ? (
+            <Empty title="Nothing blocked" description="No outbound connections have been refused for this sandbox." />
+          ) : (
+            <View role="list" accessibilityLabel="Blocked destinations" style={{ gap: 12 }}>
+              {blocked.map((entry, index) => {
+                const alreadyAllowed = rules.includes(entry.host) || applied.has(entry.host);
+                return (
+                  <ItemRow
+                    key={entry.host}
+                    first={index === 0}
+                    title={entry.host}
+                    monospace
+                    detail={`${entry.count} ${entry.count === 1 ? "attempt" : "attempts"}${entry.lastSeen ? ` · last ${new Date(entry.lastSeen).toLocaleString()}` : ""}`}
+                    aside={
+                      alreadyAllowed ? (
+                        <Badge label="Allowed" tone="success" />
+                      ) : (
+                        <Button
+                          label="Allow"
+                          size="sm"
+                          variant="secondary"
+                          busy={pending}
+                          onPress={() => add(entry.host, false)}
+                        />
+                      )
+                    }
+                  />
+                );
+              })}
+            </View>
+          )}
+        </Card>
+      </Section>
+
+      <Card>
+        <Disclosure title="Test destination access" summary="Check if a host or URL is allowed">
+          <View style={{ gap: 10 }}>
+            <Field label="Destination" hint="A host, host:port, or URL as the sandbox would reach it.">
+              <Input
+                value={target}
+                onChangeText={(value) => {
+                  setTarget(value);
+                  check.reset();
+                }}
+                accessibilityLabel="Destination to test"
+                placeholder="example.com:443"
+                monospace
+                onSubmitEditing={() => RULE.test(target.trim()) && check.mutate({ name: record.name, target: target.trim() })}
+              />
+            </Field>
+            <Actions>
+              <Button
+                label="Check access"
+                busyLabel="Checking…"
+                size="sm"
+                variant="secondary"
+                busy={check.isPending}
+                disabled={!RULE.test(target.trim())}
+                onPress={() => check.mutate({ name: record.name, target: target.trim() })}
+              />
+            </Actions>
+            {check.data ? (
+              <Alert
+                tone={check.data.allowed ? "success" : "destructive"}
+                title={check.data.allowed ? `Allowed: ${check.data.target}` : `Blocked: ${check.data.target}`}
+                description={check.data.allowed ? undefined : check.data.reason}
+              />
+            ) : null}
+            {check.error ? (
+              <Alert tone="destructive" title="Check failed" description={errorMessage(check.error)} />
+            ) : null}
+          </View>
+        </Disclosure>
+      </Card>
+    </View>
   );
 }
