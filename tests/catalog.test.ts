@@ -7,7 +7,7 @@ import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
 import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
-import { CATALOG, catalogAgent, knownMix, logoUri, serviceDomains, WORKLOAD } from "../shared/catalog";
+import { CATALOG, catalogAgent, knownMix, logoUri, mixCredentialConflict, serviceDomains, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
 const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
@@ -33,6 +33,15 @@ describe("the catalog this release ships", () => {
       const hosts = new Set(agent.hosts.map((host) => host.replace(/:\d+$/, "")));
       for (const domain of agent.credential?.apiKeyDomains ?? []) expect(hosts.has(domain)).toBe(true);
     }
+  });
+
+  it("finds credential collisions independently of credential availability or selection order", () => {
+    for (const agents of [["claude", "pi"], ["pi", "codex", "claude"]]) {
+      expect(mixCredentialConflict(agents)).toMatch(/Claude Code and Pi.*anthropic/);
+      expect(() => mixOf(agents)).toThrow(/Claude Code and Pi.*anthropic/);
+    }
+    expect(mixCredentialConflict(["claude", "claude", "codex", "antigravity"])).toBeNull();
+    expect(mixCredentialConflict(["pi", "codex"])).toBeNull();
   });
 
   it("ships logos that cannot run anything, shown as image data", () => {
@@ -109,23 +118,22 @@ describe("the catalog script's checks", () => {
 describe("agents of a host", () => {
   it("binds a service once, with the domains of every catalog agent that uses it", () => {
     const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] };
-    expect(approvalsOf(mixOf(["claude", "pi"]), false)).toEqual([anthropic]);
+    expect(approvalsOf(mixOf(["claude"]), false)).toEqual([anthropic]);
     // The binding holds for the instance: Pi alone writes the same one as Claude, so it takes nothing from a Claude sandbox.
     expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([anthropic, { service: "openai", domains: ["api.openai.com", "openai.com"] }]);
-    // With the gateway, Claude needs no key; Pi still does.
-    expect(approvalsOf(mixOf(["claude", "pi"]), true)).toEqual([anthropic]);
+    // Only Claude uses the gateway; a separate Pi sandbox still needs its key.
+    expect(approvalsOf(mixOf(["pi"]), true)).toEqual([anthropic]);
     expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
     // What the cards say a choice approves is what it binds.
     expect(serviceDomains("anthropic")).toEqual(anthropic.domains);
     expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
-    expect(servicesOf(mixOf(["claude", "pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
-    expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
-    expect(() => checkSecrets(mixOf(["claude", "pi"]), false, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
+    expect(servicesOf(mixOf(["pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
+    expect(() => checkSecrets(mixOf(["pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
+    expect(() => checkSecrets(mixOf(["pi"]), false, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
   });
 
-  it("turns on each agent that shares a service with the key sbx gave", () => {
-    expect(agentStates(mixOf(["claude", "pi", "antigravity"]), { anthropic: "apikey", google: "none" }, false)).toEqual([
-      { id: "claude", enabled: true, reason: null },
+  it("turns on agents whose kits received keys and leaves the others off", () => {
+    expect(agentStates(mixOf(["pi", "antigravity"]), { anthropic: "apikey", google: "none" }, false)).toEqual([
       { id: "pi", enabled: true, reason: null },
       { id: "antigravity", enabled: false, reason: "no Gemini API key when it was created" },
     ]);
@@ -284,9 +292,8 @@ describe("the agent cards' credential rules", () => {
       [listed(false), both, ["anthropic", "openai"]],
       [listed(true), ["claude"], []],
       [listed(false), ["codex"], ["openai"]],
-      // Claude and Pi share one Anthropic key; with the gateway, Pi still asks for it.
-      [listed(false), ["claude", "pi"], ["anthropic"]],
-      [listed(true), ["claude", "pi", "antigravity"], ["anthropic", "google"]],
+      [listed(false), ["pi"], ["anthropic"]],
+      [listed(true), ["pi", "antigravity"], ["anthropic", "google"]],
     ];
     for (const [credentials, mix, services] of rows) expect(keyServices(mix, credentials)).toEqual(services);
   });
@@ -299,12 +306,20 @@ describe("the agent cards' credential rules", () => {
     expect(claudeBlocked(both, undefined)).toBe(false);
   });
 
+  it("does not carry a typed key from one agent card to another that uses the same service", () => {
+    const keys = { claude: "test-claude" };
+    expect(typedSecrets(["claude"], listed(false), keys)).toEqual([{ service: "anthropic", value: "test-claude" }]);
+    expect(typedSecrets(["pi"], listed(false), keys)).toEqual([]);
+    expect(badKey(["pi"], listed(false), { claude: "test-claude\nmore" })).toBe(false);
+    expect(typedSecrets(["pi"], listed(false), { ...keys, pi: "test-pi" })).toEqual([{ service: "anthropic", value: "test-pi" }]);
+  });
+
   it("sends the chosen agents' typed keys only, and holds a key with a line break", () => {
-    const keys = { openai: " sk-o \n", anthropic: "sk-a", github: "x" };
+    const keys = { codex: " test-o \n", claude: "test-a", pi: "other" };
     expect(typedSecrets(["claude"], listed(true), keys)).toEqual([]);
-    expect(typedSecrets(both, listed(false), { openai: " sk-o ", anthropic: "" })).toEqual([{ service: "openai", value: "sk-o" }]);
-    expect(badKey(both, listed(false), { openai: "sk-o\nmore" })).toBe(true);
-    expect(badKey(["claude"], listed(false), { openai: "sk-o\nmore" })).toBe(false);
+    expect(typedSecrets(both, listed(false), { codex: " test-o ", claude: "" })).toEqual([{ service: "openai", value: "test-o" }]);
+    expect(badKey(both, listed(false), { codex: "test-o\nmore" })).toBe(true);
+    expect(badKey(["claude"], listed(false), { codex: "test-o\nmore" })).toBe(false);
     expect(badKey(both, listed(false), keys)).toBe(false);
   });
 });

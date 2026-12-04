@@ -220,6 +220,7 @@ async function main(dhi: string): Promise<void> {
       provider: agent.provider,
       hosts: checked.hosts,
       credential: { ...credential, label: agent.credentialLabel },
+      credentialServices: checked.credentials.map((entry) => entry.service),
       capabilitiesDigest: checked.capabilitiesDigest,
       logoSvg: checkLogo(agent.repo, readFileSync(join(dhi, "image", agent.dhi, "logo.svg"), "utf8").trim()),
     });

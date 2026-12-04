@@ -1662,6 +1662,16 @@ describe("provisioning", () => {
       expect(created.record.agents).toEqual([{ id: "claude", enabled: false, reason: "no Anthropic API key when it was created" }]);
     });
 
+    it("refuses conflicting kits on Create before reading the gateway or provisioning", async () => {
+      const readGateway = vi.fn(deps.readGateway);
+      deps.readGateway = readGateway;
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude", "pi"] })).rejects.toThrow(/Claude Code and Pi.*anthropic/);
+      expect(readGateway).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+      expect(listRecords(paths)).toEqual([]);
+      expect(existsSync(bindingsFile(paths))).toBe(false);
+    });
+
     it("refuses no agent, an unknown one, and a secret none of its agents uses, before creating anything", async () => {
       await expect(createHost(deps, hostsApi, { source: repo, agents: [] })).rejects.toThrow(/at least one agent/);
       await expect(createHost(deps, hostsApi, { source: repo, agents: ["muse"] })).rejects.toThrow(/not an agent/);
@@ -2207,6 +2217,18 @@ exec "${realGit}" "$@"
       daemons.start.mockClear();
       return created.record;
     }
+
+    it("refuses conflicting kits before stopping or changing an active host", async () => {
+      const before = await hostWithWork();
+      const refs = gitRun(before.staging, "show-ref");
+      daemons.stop.mockClear();
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "pi"] })).rejects.toThrow(/Claude Code and Pi.*anthropic/);
+      expect(calls).toEqual([]);
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(hostsApi.removed).toEqual([]);
+      expect(readRecord(paths, before.name)).toEqual(before);
+      expect(gitRun(before.staging, "show-ref")).toBe(refs);
+    });
 
     it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
       const before = await hostWithWork();

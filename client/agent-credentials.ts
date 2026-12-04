@@ -17,27 +17,29 @@ export function claudeBlocked(mix: readonly string[], credentials: AgentCredenti
   return typeof credentials === "object" && credentials.gatewayError !== null && CATALOG.some((agent) => agent.provider === "claude" && mix.includes(agent.id));
 }
 
-/**
- * The services whose key a sandbox with these agents may be given, each once (Claude and Pi share
- * `anthropic`, and one key serves both), Claude's only without a gateway.
- */
-export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
-  const services = CATALOG.filter((agent) => mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials)).map(
-    (agent) => agent.credential!.service,
+function keyChoices(mix: readonly string[], credentials: AgentCredentials | undefined) {
+  return CATALOG.flatMap((agent) =>
+    mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials)
+      ? [{ id: agent.id, service: agent.credential.service }]
+      : [],
   );
-  return [...new Set(services)];
+}
+
+/** Distinct services eligible for typed keys; excludes Claude when it uses a gateway. */
+export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
+  return [...new Set(keyChoices(mix, credentials).map(({ service }) => service))];
 }
 
 /** The keys typed on the cards that go with a creation or Recreate: the chosen agents' only, trimmed. */
 export function typedSecrets(mix: readonly string[], credentials: AgentCredentials | undefined, keys: Record<string, string>) {
-  return keyServices(mix, credentials)
-    .map((service) => ({ service, value: (keys[service] ?? "").trim() }))
+  return keyChoices(mix, credentials)
+    .map(({ id, service }) => ({ service, value: (keys[id] ?? "").trim() }))
     .filter((secret) => secret.value !== "");
 }
 
 /** A typed key with a line break: Create (or Recreate) waits, and its card says why. */
 export function badKey(mix: readonly string[], credentials: AgentCredentials | undefined, keys: Record<string, string>): boolean {
-  return keyServices(mix, credentials).some((service) => /[\r\n]/.test((keys[service] ?? "").trim()));
+  return keyChoices(mix, credentials).some(({ id }) => /[\r\n]/.test((keys[id] ?? "").trim()));
 }
 
 /**

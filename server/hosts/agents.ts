@@ -1,9 +1,9 @@
-import { catalogAgent, DEFAULT_MIX, serviceDomains, type CatalogAgent } from "../../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, mixCredentialConflict, serviceDomains, type CatalogAgent } from "../../shared/catalog";
 import type { HostRecord } from "../../shared/hosts";
 import type { ApiKeyApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
 
-/** The catalog agents a creation asked for, checked: at least one, each known, each once. */
+/** Returns a non-empty, deduplicated list of known, compatible agents for Create or Recreate. */
 export function mixOf(ids: readonly string[] | undefined): CatalogAgent[] {
   const wanted = ids ?? DEFAULT_MIX;
   if (wanted.length === 0) throw new Error("Choose at least one agent: B would have none to run");
@@ -13,6 +13,8 @@ export function mixOf(ids: readonly string[] | undefined): CatalogAgent[] {
     if (!agent) throw new Error(`${id} is not an agent this plugin offers`);
     if (!mix.includes(agent)) mix.push(agent);
   }
+  const conflict = mixCredentialConflict(wanted);
+  if (conflict) throw new Error(conflict);
   return mix;
 }
 
