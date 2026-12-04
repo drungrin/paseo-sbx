@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord } from "../shared/hosts";
-import { kubernetesChoice, type KubernetesChoice } from "../shared/kubernetes";
+import type { KubernetesSettings } from "../shared/settings";
 import { askCluster, forwardedHeaders, gate, KubeFront, WATCH_IDLE_MS, WATCH_QUIET_MS, type FrontConfig } from "../server/hosts/kube-front";
 import { KubeCredentials, type Credential, type CredentialSource } from "../server/hosts/kube-credentials";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
@@ -35,8 +35,8 @@ function freePort(): Promise<number> {
 }
 
 it("requires a completed preview of an edited kubeconfig to save access, but always allows turning access off", () => {
-  const saved = { enabled: true, kubeconfig: "/existing", contexts: ["existing"] };
-  const draft = { enabled: true, kubeconfig: "/candidate", contexts: ["new"] };
+  const saved = { enabled: true, kubeconfig: "/existing" };
+  const draft = { enabled: true, kubeconfig: "/candidate" };
   expect(kubernetesSave(saved, draft, "/existing", true)).toBeNull();
   expect(kubernetesSave(saved, draft, "/candidate", false)).toBeNull();
   expect(kubernetesSave(saved, draft, "/candidate", true)).toEqual(draft);
@@ -44,29 +44,7 @@ it("requires a completed preview of an edited kubeconfig to save access, but alw
   expect(kubernetesSave(saved, { ...draft, enabled: false }, "/existing", true)).toEqual({ ...saved, enabled: false });
 });
 
-describe("Kubernetes choices", () => {
-  const settings = {
-    kubernetes: { enabled: true, kubeconfig: "", contexts: ["dev", "prod"] },
-    hostKubernetes: {
-      "git:/a/.git": { contexts: { prod: false, lab: true }, namespaces: { dev: "team" }, current: "dev" },
-      "git:/b/.git": { enabled: false },
-    },
-  };
-
-  it("takes a repository's own choice over the global one, context by context", () => {
-    expect(kubernetesChoice(settings, "git:/a/.git")).toEqual({
-      enabled: true,
-      contexts: ["dev", "lab"],
-      namespaces: { dev: "team" },
-      current: "dev",
-      noDefault: false,
-      kubeconfig: "",
-    });
-    expect(kubernetesChoice(settings, "git:/other/.git").contexts).toEqual(["dev", "prod"]);
-    expect(kubernetesChoice(settings, "git:/b/.git")).toMatchObject({ enabled: false, contexts: [] });
-    expect(kubernetesChoice({ ...settings, kubernetes: { ...settings.kubernetes, enabled: false } }, "git:/other/.git").contexts).toEqual([]);
-  });
-
+describe("Host kubeconfig", () => {
   it("finds the kubeconfig: the setting, else KUBECONFIG, else ~/.kube/config", () => {
     expect(hostKubeconfigPath("~/k", {}, "/home/u")).toBe("/home/u/k");
     expect(hostKubeconfigPath("", { KUBECONFIG: "/x" }, "/home/u")).toBe("/x");
@@ -926,7 +904,7 @@ describe("a host's front", () => {
   let paths: HostPaths;
   let calls: Array<{ args: string[]; input?: string }>;
   let placeholders: Record<string, string>;
-  let choice: KubernetesChoice;
+  let choice: KubernetesSettings;
   let fronts: KubeFronts;
   let gatewayToken: string | null;
   let gatewayBase: string;
@@ -947,7 +925,7 @@ describe("a host's front", () => {
     paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: root }, join(root, "home"));
     calls = [];
     placeholders = { PASEO_SBX_KUBE_TOKEN: "sbx-cs-KUBE", ANTHROPIC_AUTH_TOKEN: "sbx-cs-GW" };
-    choice = { enabled: true, contexts: ["dev", "aws"], namespaces: {}, current: null, noDefault: false, kubeconfig: "" };
+    choice = { enabled: true, kubeconfig: "/fixture" };
     gatewayToken = GATEWAY_TOKEN;
     gatewayBase = "http://host.docker.internal:8317/";
     logged = [];
@@ -956,7 +934,7 @@ describe("a host's front", () => {
         paths,
         run,
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
+        kubeSettings: async () => choice,
         readKubeconfig: async () => doc,
       },
       (message) => logged.push(message),
@@ -989,6 +967,7 @@ describe("a host's front", () => {
       memoryMiB: null,
       cpus: null,
       kube,
+      kubeAccess: { context: "dev", file: "/fixture" },
       mcp: [],
       ports: [],
       state: "active",
@@ -1034,7 +1013,7 @@ describe("a host's front", () => {
     expect(write.input).not.toContain(GATEWAY_TOKEN);
     expect(write.input).not.toContain(readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim());
     const view = fronts.view(record.name)!;
-    expect(view).toMatchObject({ state: "ready", port: record.kube!.port, skipped: [{ name: "aws", reason: expect.stringMatching(/aws/) }], error: null });
+    expect(view).toMatchObject({ state: "ready", port: record.kube!.port, skipped: [], error: null });
     expect(view.contexts).toEqual([{ name: "dev", namespace: "default", url: expect.stringMatching(new RegExp(`^http://host.docker.internal:${record.kube!.port}/c/[0-9a-f]{16}$`)) }]);
 
     // It answers on its port: the gateway token in a forwarded header is refused before any cluster.
@@ -1070,7 +1049,7 @@ describe("a host's front", () => {
         return run(args, options);
       },
       readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-      kubeChoice: async () => ({ ...choice, contexts: ["dev"] }),
+      kubeSettings: async () => choice,
       readKubeconfig: async () => local,
     });
     closing.push(() => fronts.stopAll());
@@ -1095,16 +1074,38 @@ describe("a host's front", () => {
     expect((await call("kubectl/fixture")).status).toBe(200);
   });
 
-  it("applies changed settings to a running front", async () => {
+  it("revokes immediately, resumes a stored grant, and never rebinds it to another kubeconfig", async () => {
     const record = await host();
     fronts.start(record);
     await fronts.settled(record.name);
-    choice = { ...choice, enabled: false, contexts: [] };
+    const port = record.kube!.port;
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    choice = { ...choice, enabled: false };
     calls = [];
-    fronts.refreshAll();
+    fronts.refreshAll(true);
+    expect(fronts.view(record.name)?.contexts).toEqual([]);
+    expect((await ask(port, "/c/old/api")).status).toBe(503);
     await fronts.settled(record.name);
     expect(JSON.parse(calls.at(-1)!.input!).contexts).toEqual([]);
-    expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off for this host's repository/) });
+    expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/off in the plugin settings/) });
+    choice = { ...choice, enabled: true };
+    fronts.refreshAll();
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)?.contexts.map(({ name }) => name)).toEqual(["dev"]);
+    choice = { ...choice, kubeconfig: "/other" };
+    fronts.refreshAll(true);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toMatchObject({ contexts: [], error: expect.stringMatching(/kubeconfig changed/) });
+  });
+
+  it("does not start a front or advertise a VM kubeconfig for a previously inherited grant", async () => {
+    const record = await host({ kubeAccess: null });
+    calls = [];
+    fronts.start(record);
+    await fronts.settled(record.name);
+    expect(fronts.view(record.name)).toBeNull();
+    expect(calls).toEqual([]);
+    expect(daemonArgs(record, "/l").at(-1)).not.toContain("KUBECONFIG");
   });
 
   it("keeps serving when the VM's kubeconfig cannot be written, and says so", async () => {
@@ -1122,7 +1123,7 @@ describe("a host's front", () => {
           return base(args, options);
         },
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
+        kubeSettings: async () => choice,
         readKubeconfig: async () => doc,
       },
       (message) => logged.push(message),
@@ -1134,12 +1135,12 @@ describe("a host's front", () => {
     expect(view).toMatchObject({ state: "ready", error: null });
     const id = view.contexts[0].url.split("/c/")[1];
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
-    choice = { ...choice, contexts: [] };
+    choice = { ...choice, enabled: false };
     failExec = true;
     fronts.refreshAll();
     await fronts.settled(record.name);
     expect(fronts.view(record.name)).toMatchObject({ state: "ready", contexts: [], error: expect.stringMatching(/^the VM's kubeconfig was not written: .*sandbox is not running/) });
-    expect((await ask(record.kube!.port, `/c/${id}/x`, { "impersonate-user": token })).status).toBe(404);
+    expect((await ask(record.kube!.port, `/c/${id}/x`, { "impersonate-user": token })).status).toBe(503);
     expect(logged).toEqual([expect.stringMatching(/kubeconfig was not written/)]);
   });
 
@@ -1171,25 +1172,25 @@ describe("a host's front", () => {
         return { code: 0, stdout: JSON.stringify({ kind: "ExecCredential", status: { token: "from-plugin" } }), stderr: "" };
       },
     });
-    choice = { ...choice, contexts: ["eks", "sso"] };
     fronts = new KubeFronts(
       {
         paths,
         run,
         readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
-        kubeChoice: async () => choice,
+        kubeSettings: async () => choice,
         readKubeconfig: async () => signed,
         credentials,
       },
       (message) => logged.push(message),
     );
     closing.push(() => fronts.stopAll());
-    const record = await host();
+    await expect(fronts.validateAccess({ context: "sso", file: "/fixture" })).rejects.toThrow(/always asks for input/);
+    const record = await host({ kubeAccess: { context: "eks", file: "/fixture" } });
     fronts.start(record);
     await fronts.settled(record.name);
     const view = fronts.view(record.name)!;
     expect(view.contexts.map((context) => context.name)).toEqual(["eks"]);
-    expect(view.skipped).toEqual([{ name: "sso", reason: expect.stringMatching(/always asks for input/) }]);
+    expect(view.skipped).toEqual([]);
     const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
     const id = view.contexts[0].url.split("/c/")[1];
     const got = await ask(record.kube!.port, `/c/${id}/version`, { host: `localhost:${record.kube!.port}`, "impersonate-user": token });

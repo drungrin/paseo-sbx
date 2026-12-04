@@ -10,7 +10,6 @@ import { changedKeys } from "./server/hosts/network";
 import { reconcileMcp } from "./server/hosts/mcp";
 import { HostObserver } from "./server/hosts/observer";
 import { KubeFronts } from "./server/hosts/kubernetes";
-import { kubernetesChoice } from "./shared/kubernetes";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
@@ -40,9 +39,9 @@ export default function contribute(server: PluginServerContext) {
   // Sandbox hosts: each VM runs its own Paseo daemon, registered here as a connected host.
   const hosts = hostPaths();
   const run = sbxRunner(hosts);
-  const kubeChoice = async (repository: string) => kubernetesChoice(await readSettings(), repository);
+  const kubeSettings = async () => (await readSettings()).kubernetes;
   // Each host's Kubernetes front runs while its B does.
-  const fronts = new KubeFronts({ paths: hosts, run, readGateway: () => readGateway(), kubeChoice });
+  const fronts = new KubeFronts({ paths: hosts, run, readGateway: () => readGateway(), kubeSettings });
   const hostDeps: HostDeps = {
     paths: hosts,
     run,
@@ -50,7 +49,6 @@ export default function contribute(server: PluginServerContext) {
     daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime, undefined, instanceSecured, fronts),
     paseoInstall: () => findPaseoInstall(),
     readGateway: () => readGateway(),
-    kubeChoice,
     fronts,
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
@@ -95,10 +93,12 @@ export default function contribute(server: PluginServerContext) {
   }
 
   // Changed Kubernetes settings reach the running fronts (and their VMs' kubeconfigs) at once.
-  let kubernetes: string | null = null;
+  let kubernetes: SandboxSettings["kubernetes"] | null = null;
   function applyKubernetes(values: SandboxSettings) {
-    const next = JSON.stringify([values.kubernetes, values.hostKubernetes]);
-    if (kubernetes !== null && kubernetes !== next) fronts.refreshAll();
+    const next = values.kubernetes;
+    if (kubernetes && (kubernetes.enabled !== next.enabled || kubernetes.kubeconfig !== next.kubeconfig)) {
+      fronts.refreshAll(!next.enabled || kubernetes.kubeconfig !== next.kubeconfig);
+    }
     kubernetes = next;
   }
 

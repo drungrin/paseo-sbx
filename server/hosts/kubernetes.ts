@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HostRecord, KubeContextView, KubernetesView } from "../../shared/hosts";
-import type { KubernetesChoice } from "../../shared/kubernetes";
+import type { HostRecord, KubeAccess, KubeContextView, KubernetesView } from "../../shared/hosts";
+import type { KubernetesSettings } from "../../shared/settings";
 import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
 import { setCustomSecret, setGatewaySecret, type Gateway } from "./gateway";
 import { KubeCredentials } from "./kube-credentials";
@@ -10,7 +10,6 @@ import { askCluster, KubeFront } from "./kube-front";
 import { guestKubeconfig, hostContexts, hostKubeconfigPath, readHostKubeconfig, upstreamOf, type KubeDoc, type Upstream } from "./kubeconfig";
 import type { HostPaths } from "./paths";
 import { readRecord } from "./records";
-import { repositoryOf } from "./repository";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /**
@@ -68,8 +67,7 @@ export interface KubeDeps {
   paths: HostPaths;
   run: SbxRunner;
   readGateway: () => Gateway | null;
-  /** A repository's Kubernetes choices (plugin settings), by repository key. */
-  kubeChoice: (repository: string) => Promise<KubernetesChoice>;
+  kubeSettings: () => Promise<KubernetesSettings>;
   readKubeconfig?: (file: string) => Promise<KubeDoc>;
   /** The credentials of contexts that sign in with an exec plugin, shared by every front. */
   credentials?: KubeCredentials;
@@ -101,9 +99,26 @@ export class KubeFronts {
     this.credentials = deps.credentials ?? new KubeCredentials();
   }
 
+  private read(file: string): Promise<KubeDoc> {
+    return (this.deps.readKubeconfig ?? readHostKubeconfig)(file);
+  }
+
+  /** Validate the user's selection before any change to a VM, without signing in to the cluster. */
+  async validateAccess(access: KubeAccess): Promise<void> {
+    const settings = await this.deps.kubeSettings();
+    if (!settings.enabled) throw new Error("Kubernetes is disabled in the plugin settings");
+    const file = hostKubeconfigPath(settings.kubeconfig);
+    if (file !== access.file) throw new Error("the plugin's kubeconfig changed: choose a Kubernetes context again");
+    const doc = await this.read(file);
+    const info = hostContexts(doc).find(({ name }) => name === access.context);
+    if (!info) throw new Error(`Kubernetes context ${access.context} is not in the host kubeconfig`);
+    if (info.unsupported) throw new Error(`Kubernetes context ${access.context} cannot be used: ${info.unsupported}`);
+    upstreamOf(doc, access.context, undefined, (from, name) => this.credentials.source(from, name, file));
+  }
+
   /** Starts a host's front (nothing for a host made without Kubernetes, or one already running). */
   start(record: HostRecord): void {
-    if (!record.kube || this.running.has(record.name)) return;
+    if (!record.kube || !record.kubeAccess || this.running.has(record.name)) return;
     const front = new KubeFront(record.kube.port);
     const entry: Running = {
       front,
@@ -130,9 +145,14 @@ export class KubeFronts {
   }
 
   /** The running fronts read their settings and this host's kubeconfig again. */
-  refreshAll(): void {
+  refreshAll(revoke = false): void {
     for (const [name, entry] of this.running) {
-      entry.queue = entry.queue.then(() => this.refresh(name, entry));
+      // Revoke now, even if a previous refresh is waiting on a guest or the host kubeconfig.
+      const generation = ++entry.generation;
+      if (revoke) this.fail(entry, "Kubernetes settings changed; checking access again");
+      entry.queue = entry.queue.then(() => {
+        if (this.running.get(name) === entry && entry.generation === generation) return this.refresh(name, entry);
+      });
     }
   }
 
@@ -167,24 +187,20 @@ export class KubeFronts {
         }
       }
       const record = readRecord(this.deps.paths, name);
-      if (!record?.kube) throw new Error("the host has no Kubernetes front any more");
+      if (!record?.kube || !record.kubeAccess) throw new Error("this sandbox has no Kubernetes selection");
+      const settings = await this.deps.kubeSettings();
+      const file = hostKubeconfigPath(settings.kubeconfig);
+      const disabled = !settings.enabled
+        ? "Kubernetes is off in the plugin settings"
+        : record.kubeAccess.file !== file ? "the plugin's kubeconfig changed; choose a context in Recreate" : null;
+      if (!current()) return;
       const token = readToken(this.deps.paths, name);
-      const secrets = [token, ...(await this.gatewayToken(record, entry.front))];
-      const choice = await this.deps.kubeChoice(await repositoryOf(this.deps.paths, record));
-      let doc: KubeDoc = {};
-      const file = hostKubeconfigPath(choice.kubeconfig);
-      if (choice.contexts.length > 0) {
-        const read = this.deps.readKubeconfig ?? ((path: string) => readHostKubeconfig(path));
-        doc = await read(file);
-      }
+      const doc = disabled ? {} : await this.read(file);
       const guest = guestKubeconfig(doc, {
-        names: choice.contexts,
+        names: disabled ? [] : [record.kubeAccess.context],
         port: record.kube.port,
         token,
         placeholder: record.kube.placeholder,
-        namespaces: choice.namespaces,
-        current: choice.current,
-        noDefault: choice.noDefault,
       });
       const routes = new Map<string, Upstream>();
       const skipped = [...guest.skipped];
@@ -208,8 +224,14 @@ export class KubeFronts {
         if (config["current-context"] && !kept.has(config["current-context"])) delete config["current-context"];
       }
       if (!current()) return;
-      // Serving first: a kubectl that reads the new file finds its routes.
-      entry.front.configure({ token, secrets, routes });
+      if (routes.size > 0) {
+        const secrets = [token, ...(await this.gatewayToken(record, entry.front))];
+        if (!current()) return;
+        // Serving first: a kubectl that reads the new file finds its route.
+        entry.front.configure({ token, secrets, routes });
+      } else {
+        entry.front.configure(null, disabled ?? skipped[0]?.reason ?? "no usable context");
+      }
       // Keep the new routes active even if the VM file could not be updated. An old file may point to a removed route.
       let unwritten: string | null = null;
       await sbxOk(
@@ -231,7 +253,7 @@ export class KubeFronts {
           url: `http://host.docker.internal:${entry.port}/c/${context.id}`,
         })),
         skipped,
-        error: unwritten ?? (choice.enabled ? null : "Kubernetes is off for this host's repository: its VM gets no context"),
+        error: unwritten ?? disabled,
       };
     } catch (error) {
       if (!current()) return;

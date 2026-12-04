@@ -169,10 +169,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });

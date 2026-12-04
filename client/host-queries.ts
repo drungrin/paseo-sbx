@@ -27,8 +27,7 @@ import {
   unpublishHostPortRpc,
 } from "../shared/hosts";
 import { getOperationRpc, type OperationView } from "../shared/operations";
-import { kubernetesChoice } from "../shared/kubernetes";
-import { sandboxSettings, type RepoKubernetes, type SandboxSettings } from "../shared/settings";
+import { sandboxSettings, type SandboxSettings } from "../shared/settings";
 
 /** Waits for an operation that came back as running, polling `operation.get`. */
 export function useAwaitOperation() {
@@ -230,46 +229,6 @@ export function useKubeContexts(kubeconfig: string | null, admin: readonly strin
     // Choosing a context asks again: the list stays on screen meanwhile.
     placeholderData: (previous, query) => query?.queryKey[1] === kubeconfig ? previous : undefined,
   });
-}
-
-/** Drops unset fields and empty maps, so what follows the global settings is not stored. */
-function compactKubernetes(own: RepoKubernetes): RepoKubernetes {
-  const next: RepoKubernetes = {};
-  if (own.enabled !== undefined) next.enabled = own.enabled;
-  if (own.contexts && Object.keys(own.contexts).length > 0) next.contexts = own.contexts;
-  if (own.namespaces && Object.keys(own.namespaces).length > 0) next.namespaces = own.namespaces;
-  if (own.current) next.current = own.current;
-  if (own.noDefault) next.noDefault = true;
-  return next;
-}
-
-/**
- * A repository's own Kubernetes choices (plugin settings, `hostKubernetes`), what they make with the
- * global ones, and a save that replaces them. The server applies a change to the running fronts of
- * the repository's sandbox hosts.
- */
-export function useRepositoryKubernetes(repository: string | null) {
-  const settings = useSettings(sandboxSettings);
-  const client = useQueryClient();
-  const ready = settings.status === "ready" && repository !== null;
-  const own: RepoKubernetes = ready ? (settings.values.hostKubernetes[repository] ?? {}) : {};
-  const save = useMutation({
-    mutationFn: async (next: RepoKubernetes) => {
-      if (settings.status !== "ready" || !repository) throw new Error("settings or the repository are not known yet: try again");
-      const hostKubernetes = { ...settings.values.hostKubernetes, [repository]: compactKubernetes(next) };
-      if (Object.keys(hostKubernetes[repository]).length === 0) delete hostKubernetes[repository];
-      await saveSettings(settings, { ...settings.values, hostKubernetes });
-    },
-    // The fronts apply it right after the save; the host's next poll shows it.
-    onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
-  });
-  return {
-    ready,
-    global: settings.status === "ready" ? settings.values.kubernetes : null,
-    own,
-    choice: ready ? kubernetesChoice(settings.values, repository) : null,
-    save,
-  };
 }
 
 /** The sandbox instance's Docker sign-in; polled fast while a sign-in waits for its code. */

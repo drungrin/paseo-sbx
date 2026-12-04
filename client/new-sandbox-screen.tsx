@@ -8,6 +8,7 @@ import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
+import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
 import { DockerSignInSection } from "./docker-signin";
 import { InProgressSection } from "./hosts-screen";
@@ -60,6 +61,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
   const create = useCreateHost();
+  const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source);
   // Without its own Docker sign-in, the sandbox instance refuses to create anything.
@@ -94,6 +96,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     mix.length > 0 &&
     !claudeBlocked(mix, known) &&
     !badKey(mix, known, keys) &&
+    kubernetes.ready &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
 
@@ -124,6 +127,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         source,
         branch: base,
         agents: mix,
+        ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
         ...(secrets.length > 0 ? { secrets } : {}),
         ...(newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
         ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
@@ -133,6 +137,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         // Kept on a failure, so they need not be typed again.
         onSuccess: (created) => {
           setKeys({});
+          kubernetes.reset();
           open(created);
         },
       },
@@ -246,6 +251,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             </Note>
           ) : null}
           <Note theme={theme}>Each sandbox host keeps the agents it was created with; this choice is kept for this repository's next one.</Note>
+        </Section>
+      ) : null}
+
+      {kubernetes.available ? (
+        <Section title="Kubernetes" theme={theme}>
+          <KubernetesPicker selection={kubernetes} theme={theme} />
         </Section>
       ) : null}
 

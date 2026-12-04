@@ -13,6 +13,10 @@ export const CAPTURING_COMMITS = "Bringing in the VM's commits";
 /** The step a cancelled creation shows while it undoes what it did. */
 export const CANCELLING = "Cancelling: removing what was created";
 
+/** A context explicitly selected in the named kubeconfig (a path or KUBECONFIG path list). */
+const kubeAccessSchema = z.object({ context: z.string().min(1), file: z.string().min(1) });
+export type KubeAccess = z.infer<typeof kubeAccessSchema>;
+
 export const hostRecordSchema = z.object({
   /** sbx sandbox name. */
   name: z.string(),
@@ -66,6 +70,8 @@ export const hostRecordSchema = z.object({
    * keeps the port and makes a new token.
    */
   kube: z.object({ port: z.number().int(), placeholder: z.string(), rule: z.string() }).nullable().default(null),
+  /** Explicit grant for this sandbox; old unscoped records have none, even if they have a front. */
+  kubeAccess: kubeAccessSchema.nullable().default(null),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
@@ -131,6 +137,8 @@ export const createHostRpc = defineRpc({
     cpus: z.number().int().min(0).optional(),
     /** Catalog ids of the agents it gets (`shared/catalog.ts`); at least one. Omitted: Claude. */
     agents: z.array(z.string().regex(AGENT_ID)).min(1).optional(),
+    /** One context selected for this sandbox; omitted means no Kubernetes. */
+    kubeAccess: kubeAccessSchema.optional(),
     /**
      * Secrets for this sandbox only, stored before the VM is created so its agents start with them.
      * Only the services of its agents' credentials; the values go to sbx through stdin.
@@ -208,6 +216,8 @@ export const recreateHostRpc = defineRpc({
   input: z.object({
     name: z.string(),
     agents: z.array(z.string().regex(AGENT_ID)).min(1),
+    /** Chosen context; null explicitly removes access, omission keeps the existing choice. */
+    kubeAccess: kubeAccessSchema.nullable().optional(),
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
   }),
   output: operationViewSchema,

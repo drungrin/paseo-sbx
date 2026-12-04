@@ -5,6 +5,7 @@ import { badKey, claudeBlocked, ownSecretsAdvice, typedSecrets, type AgentCreden
 import { AgentPicker } from "./agent-picker";
 import { baseName, errorMessage, recreatable, startingMix } from "./format";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
+import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { Actions, Button, ConfirmButton, Note, Section, text, type Theme } from "./kit";
 
 /** How to keep a host's own secrets through Recreate: an agent's key on its card, the others in Secrets after. */
@@ -26,16 +27,17 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
   const known = credentials.isError ? "failed" : credentials.data;
   const secrets = useHostSecrets(record.name);
   const recreate = useRecreateHost();
+  const kubernetes = useSandboxKubernetes(record.kubeAccess);
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
-  const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && recreatable(record);
+  const ready = mix.length > 0 && !claudeBlocked(mix, known) && !badKey(mix, known, keys) && recreatable(record) && kubernetes.ready;
   const own = secrets.data?.sandbox ?? [];
 
   function submit() {
     if (!ready || recreate.isPending) return;
     const typed = typedSecrets(mix, known, keys);
     recreate.mutate(
-      { name: record.name, agents: mix, ...(typed.length > 0 ? { secrets: typed } : {}) },
+      { name: record.name, agents: mix, kubeAccess: kubernetes.grant, ...(typed.length > 0 ? { secrets: typed } : {}) },
       { onSuccess: () => setKeys({}) },
     );
   }
@@ -52,6 +54,13 @@ export function HostAgentsSection({ record, theme, onClose }: { record: HostReco
         change.
       </Note>
       <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={known} theme={theme} />
+      {kubernetes.available ? (
+        <Section title="Kubernetes after Recreate" theme={theme}>
+          <KubernetesPicker selection={kubernetes} theme={theme} />
+        </Section>
+      ) : record.kubeAccess ? (
+        <Note tone="warning" theme={theme}>Kubernetes is off in the plugin settings. Recreate now removes this sandbox's Kubernetes selection.</Note>
+      ) : null}
       <Text style={text(theme, 13, "600")}>Recreate loses</Text>
       <Note theme={theme}>
         {[
