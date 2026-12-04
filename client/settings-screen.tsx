@@ -1,11 +1,11 @@
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Text, View } from "react-native";
 import { sandboxSettings } from "../shared/settings";
 import { errorMessage } from "./format";
 import { useKubeContexts } from "./host-queries";
-import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS } from "./kube-texts";
+import { adminsOf, adminWarning, contextLine, contextProblem, KUBE_CROSSES, KUBE_REQUIREMENTS, kubernetesSave } from "./kube-texts";
 
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(sandboxSettings);
@@ -37,24 +37,24 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
   const [kubeconfig, setKubeconfig] = useState(settings.values.kubernetes.kubeconfig);
   const [kubeContexts, setKubeContexts] = useState<string[]>(settings.values.kubernetes.contexts);
   // The contexts listed are those of the kubeconfig last read: typing a path does not run kubectl.
-  const [readFrom, setReadFrom] = useState(settings.values.kubernetes.kubeconfig);
-  const contexts = useKubeContexts(readFrom, kubeEnabled ? kubeContexts : []);
+  const previewId = useId();
+  const [preview, setPreview] = useState({ path: settings.values.kubernetes.kubeconfig, attempt: 0 });
+  const contexts = useKubeContexts(preview.path, kubeEnabled ? kubeContexts : [], `${previewId}:${preview.attempt}`);
   const [error, setError] = useState<string | null>(null);
 
-  const pathChanged = kubeconfig.trim() !== settings.values.kubernetes.kubeconfig;
-  const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData;
-  const needsRead = kubeconfig.trim() !== readFrom || (pathChanged && !readOk);
+  const readOk = !!contexts.data && !contexts.data.error && !contexts.error && !contexts.isPlaceholderData && !contexts.isFetching;
+  const draft = { enabled: kubeEnabled, kubeconfig: kubeconfig.trim(), contexts: [...kubeContexts].sort() };
+  const update = kubernetesSave(settings.values.kubernetes, draft, preview.path, readOk);
 
   async function save() {
-    if (needsRead) return;
+    if (!update) return;
     const minutes = Number(keepAlive);
     if (!(keepAlive.trim() !== "" && Number.isInteger(minutes) && minutes >= 0)) {
       setError("Minutes must be a whole number, 0 or more (0 = keep running).");
       return;
     }
     setError(null);
-    const kubernetes = { enabled: kubeEnabled, kubeconfig: kubeconfig.trim(), contexts: [...kubeContexts].sort() };
-    if (!(await settings.save({ ...settings.values, hostKeepAliveMinutes: minutes, kubernetes }, settings.revision))) {
+    if (!(await settings.save({ ...settings.values, hostKeepAliveMinutes: minutes, kubernetes: update }, settings.revision))) {
       setError("The settings were not saved: they changed elsewhere. Reload and try again.");
     }
   }
@@ -96,10 +96,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
             label={contexts.isFetching ? "Reading the kubeconfig…" : (contexts.data?.file ?? "Contexts of the kubeconfig")}
             actionLabel="Read again"
             disabled={contexts.isFetching}
-            onPress={() => {
-              if (kubeconfig.trim() === readFrom) void contexts.refetch();
-              else setReadFrom(kubeconfig.trim());
-            }}
+            onPress={() => setPreview((previous) => ({ path: kubeconfig.trim(), attempt: previous.attempt + 1 }))}
           />
           {names.map((name) => {
             const context = listed.find((item) => item.name === name);
@@ -127,9 +124,9 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
       </SettingsSection>
       <SettingsCard>
         <SettingsAction
-          label={needsRead ? "Read the new kubeconfig before saving" : (error ?? settings.saveError ?? "Save settings")}
+          label={!update ? "Read the kubeconfig before saving" : (error ?? settings.saveError ?? (update !== draft ? "Save with Kubernetes off; pending Kubernetes edits are not saved" : "Save settings"))}
           actionLabel={settings.saving ? "Saving…" : "Save"}
-          disabled={settings.saving || needsRead}
+          disabled={settings.saving || !update}
           onPress={() => void save()}
         />
       </SettingsCard>

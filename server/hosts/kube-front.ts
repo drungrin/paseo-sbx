@@ -115,7 +115,7 @@ export interface FrontConfig {
   routes: ReadonlyMap<string, Upstream>;
 }
 
-type Gate = { status: number; reason: string } | { upstream: Upstream; path: string; headers: Record<string, string | string[]> };
+type Gate = { status: number; reason: string } | { route: string; upstream: Upstream; path: string; headers: Record<string, string | string[]> };
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value).digest();
@@ -184,7 +184,7 @@ export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number
   const headers = forwardedHeaders(req.headers, config.secrets);
   if (typeof headers === "string") return { status: 403, reason: headers };
   const prefix = upstream.url.pathname.replace(/\/+$/, "");
-  return { upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
+  return { route: match[1], upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
 }
 
 function tlsOptions(upstream: Upstream, signed?: Signed): tls.ConnectionOptions {
@@ -316,6 +316,8 @@ export class KubeFront {
   /** Connection pools by `poolKey`, kept across a refresh while a route still uses them. */
   private agents = new Map<string, { agent: http.Agent; upstream: string }>();
   private readonly sockets = new Set<Socket>();
+  private readonly active = new Set<{ route: string; upstream: Upstream; abort(): void }>();
+  private readonly protectedSecrets = new Set<string>();
 
   constructor(readonly port: number) {
     this.server = http.createServer((req, res) => this.request(req, res));
@@ -337,10 +339,31 @@ export class KubeFront {
     });
   }
 
+  /** Filter both sides of a proxy-token rotation, including requests already in transit. */
+  protectSecret(secret: string): void {
+    if (this.protectedSecrets.has(secret)) return;
+    this.protectedSecrets.add(secret);
+    if (this.config) this.config = { ...this.config, secrets: [...this.protectedSecrets] };
+  }
+
   /** Routes and tokens, or none (the front then answers 503 with `why`). */
   configure(config: FrontConfig | null, why = "the front is starting"): void {
-    this.config = config;
+    const sameToken = this.config?.token === config?.token;
+    if (config) {
+      this.protectedSecrets.add(config.token);
+      for (const secret of config.secrets) this.protectedSecrets.add(secret);
+    }
+    this.config = config && { ...config, secrets: [...this.protectedSecrets] };
     this.notReady = why;
+    for (const stream of this.active) {
+      const next = config?.routes.get(stream.route);
+      const previous = stream.upstream;
+      // Re-reading equivalent configuration need not break an ongoing stream. Removing the route
+      // or replacing its endpoint or identity must break it, even after an upgrade took over.
+      if (next && sameToken && routeKey(previous) === routeKey(next) && previous.authorization === next.authorization && previous.credential === next.credential) continue;
+      this.active.delete(stream);
+      stream.abort();
+    }
     // A refresh keeps the pools of the clusters it still serves: their requests go on.
     const serving = new Set([...(config?.routes.values() ?? [])].map(routeKey));
     for (const [key, entry] of this.agents) {
@@ -348,6 +371,12 @@ export class KubeFront {
       entry.agent.destroy();
       this.agents.delete(key);
     }
+  }
+
+  private track(route: string, upstream: Upstream, owner: ServerResponse | Socket, abort: () => void): void {
+    const stream = { route, upstream, abort };
+    this.active.add(stream);
+    owner.once("close", () => this.active.delete(stream));
   }
 
   /** The pool for a request; a credential command that gave a new client certificate gets a new one. */
@@ -396,11 +425,11 @@ export class KubeFront {
       const latest = gate(req, this.port, this.config, this.notReady);
       if ("status" in latest) return refuse(latest.status, latest.reason);
       if (latest.upstream !== upstream) return refuse(503, "the context changed while signing in; try again");
-      this.forward(req, res, upstream, latest.path, latest.headers, signed);
+      this.forward(req, res, latest.route, upstream, latest.path, latest.headers, signed);
     }, () => refuse(502, signInFailed(upstream))).catch(() => refuse(502, sendFailed));
   }
 
-  private forward(req: IncomingMessage, res: ServerResponse, upstream: Upstream, path: string, headers: Record<string, string | string[]>, signed: Signed): void {
+  private forward(req: IncomingMessage, res: ServerResponse, route: string, upstream: Upstream, path: string, headers: Record<string, string | string[]>, signed: Signed): void {
     if (res.destroyed) return;
     const send = upstream.url.protocol === "https:" ? https.request : http.request;
     const outgoing = send(
@@ -424,8 +453,13 @@ export class KubeFront {
       },
     );
     outgoing.on("error", (error) => {
+      if (res.destroyed) return;
       if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" }).end(status(`cannot reach the cluster: ${error.message}`, 502));
       else res.destroy();
+    });
+    this.track(route, upstream, res, () => {
+      res.destroy();
+      outgoing.destroy();
     });
     res.on("close", () => outgoing.destroy());
     req.pipe(outgoing);
@@ -448,7 +482,7 @@ export class KubeFront {
       const latest = gate(req, this.port, this.config, this.notReady);
       if ("status" in latest) return refuse(latest.status, latest.reason);
       if (latest.upstream !== upstream) return refuse(503, "the context changed while signing in; try again");
-      this.pipeUpgrade(req, socket, head, upstream, latest.path, latest.headers, signed, refuse);
+      this.pipeUpgrade(req, socket, head, latest.route, upstream, latest.path, latest.headers, signed, refuse);
     }, () => refuse(502, signInFailed(upstream))).catch(() => refuse(502, sendFailed));
   }
 
@@ -456,6 +490,7 @@ export class KubeFront {
     req: IncomingMessage,
     socket: Socket,
     head: Buffer,
+    route: string,
     upstream: Upstream,
     path: string,
     headers: Record<string, string | string[]>,
@@ -480,9 +515,17 @@ export class KubeFront {
       if (!answered) refuse(502, `cannot reach the cluster: ${error.message}`);
       socket.destroy();
     });
+    let upgraded: Socket | undefined;
+    this.track(route, upstream, socket, () => {
+      socket.destroy();
+      outgoing.destroy();
+      upgraded?.destroy();
+    });
     socket.on("close", () => outgoing.destroy());
     outgoing.on("upgrade", (incoming: IncomingMessage, cluster: Socket, clusterHead: Buffer) => {
       answered = true;
+      if (socket.destroyed) return void cluster.destroy();
+      upgraded = cluster;
       outgoing.setTimeout(0);
       let response = `HTTP/1.1 101 ${incoming.statusMessage || "Switching Protocols"}\r\n`;
       for (let i = 0; i < incoming.rawHeaders.length; i += 2) response += `${incoming.rawHeaders[i]}: ${incoming.rawHeaders[i + 1]}\r\n`;

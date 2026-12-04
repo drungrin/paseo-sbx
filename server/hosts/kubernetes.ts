@@ -192,7 +192,7 @@ export class KubeFronts {
       const record = readRecord(this.deps.paths, name);
       if (!record?.kube) throw new Error("the host has no Kubernetes front any more");
       const token = readToken(this.deps.paths, name);
-      const secrets = [token, ...(await this.gatewayToken(record))];
+      const secrets = [token, ...(await this.gatewayToken(record, entry.front))];
       const choice = await this.deps.kubeChoice(await repositoryOf(this.deps.paths, record));
       let doc: KubeDoc = {};
       const file = hostKubeconfigPath(choice.kubeconfig);
@@ -268,7 +268,7 @@ export class KubeFronts {
    * The sandbox's Claude gateway token, stored again from the current Claude settings: the proxy
    * then writes in the token the front checks for. None for a host without one.
    */
-  private async gatewayToken(record: HostRecord): Promise<string[]> {
+  private async gatewayToken(record: HostRecord, front: KubeFront): Promise<string[]> {
     if (!record.gatewayPlaceholder) return [];
     const gateway = this.deps.readGateway();
     if (!gateway?.token) {
@@ -278,6 +278,8 @@ export class KubeFronts {
     if (gateway.baseUrl !== record.gatewayBaseUrl) {
       throw new Error("the Claude gateway in the Claude settings changed since the host was made, so the front cannot tell its token from a request: Recreate the host");
     }
+    // The proxy can substitute the new token before sbx reports that it has installed it.
+    front.protectSecret(gateway.token);
     const placeholder = await setGatewaySecret(this.deps.run, record.name, { ...gateway, token: gateway.token }, record.gatewayPlaceholder);
     if (placeholder !== record.gatewayPlaceholder) {
       throw new Error("sbx gave the Claude gateway's secret a new placeholder: Recreate the host");
@@ -357,7 +359,7 @@ export class KubeContexts {
     }
     // Same cluster, same identity: the answer kept is still good.
     const key = upstream.credential ? null : createHash("sha256").update(JSON.stringify([
-      file, name, upstream.url.href, upstream.authorization, upstream.cert, upstream.ca, upstream.servername, upstream.insecure,
+      file, name, upstream.url.href, upstream.authorization, upstream.cert, upstream.key, upstream.ca, upstream.servername, upstream.insecure,
     ])).digest("hex");
     const kept = key ? this.admins.get(key) : undefined;
     if (kept && this.now() - kept.at < ADMIN_TTL_MS) return { admin: kept.admin, adminError: kept.error };

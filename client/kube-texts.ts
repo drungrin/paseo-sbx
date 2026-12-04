@@ -1,3 +1,4 @@
+import type { KubernetesSettings } from "../shared/settings";
 import type { KubeContextView } from "../shared/hosts";
 
 /** What the Kubernetes screens say a sandbox needs, and what it cannot do. */
@@ -63,3 +64,10 @@ export function contextProblem(context: KubeContextView): string | null {
 }
 
 export const NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+/** A path edit needs a successful preview. Turning access off must not depend on that read. */
+export function kubernetesSave(saved: KubernetesSettings, draft: KubernetesSettings, previewPath: string, readOk: boolean): KubernetesSettings | null {
+  const needsRead = draft.kubeconfig !== previewPath || (draft.kubeconfig !== saved.kubeconfig && !readOk);
+  if (!needsRead) return draft;
+  return draft.enabled ? null : { ...saved, enabled: false };
+}

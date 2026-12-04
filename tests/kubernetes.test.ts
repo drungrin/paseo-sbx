@@ -17,7 +17,9 @@ import { daemonArgs, HostDaemons } from "../server/hosts/daemon";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { writeRecord } from "../server/hosts/records";
 import type { RunOptions, SbxResult, SbxRunner } from "../server/hosts/sbx";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+
+import { kubernetesSave } from "../client/kube-texts";
 
 const TOKEN = "front-token-0123456789abcdef";
 const GATEWAY_TOKEN = "sk-gateway-real";
@@ -31,6 +33,16 @@ function freePort(): Promise<number> {
     });
   });
 }
+
+it("requires a completed preview of an edited kubeconfig to save access, but always allows turning access off", () => {
+  const saved = { enabled: true, kubeconfig: "/existing", contexts: ["existing"] };
+  const draft = { enabled: true, kubeconfig: "/candidate", contexts: ["new"] };
+  expect(kubernetesSave(saved, draft, "/existing", true)).toBeNull();
+  expect(kubernetesSave(saved, draft, "/candidate", false)).toBeNull();
+  expect(kubernetesSave(saved, draft, "/candidate", true)).toEqual(draft);
+  expect(kubernetesSave(saved, { ...draft, enabled: false }, "/candidate", false)).toEqual({ ...saved, enabled: false });
+  expect(kubernetesSave(saved, { ...draft, enabled: false }, "/existing", true)).toEqual({ ...saved, enabled: false });
+});
 
 describe("Kubernetes choices", () => {
   const settings = {
@@ -181,6 +193,7 @@ describe("the front's gate", () => {
       "starting",
     );
     expect(decided).toEqual({
+      route: id,
       upstream: config.routes.get(id),
       path: "/prefix/api/v1/pods?watch=1&labelSelector=app%3Dx",
       // The VM's Authorization goes: the host's credential is set when the request is sent.
@@ -531,6 +544,43 @@ describe("the front", () => {
     expect(seen).toEqual([]);
   });
 
+  it.each(["HTTP", "WebSocket"])("closes an open %s stream when its route is revoked", async (transport) => {
+    let remoteOpened!: (socket: net.Socket) => void;
+    const opened = new Promise<net.Socket>((resolve) => (remoteOpened = resolve));
+    let sendEvent: () => void;
+    const cluster = http.createServer((req, res) => {
+      sendEvent = () => res.write("event\n");
+      sendEvent();
+      remoteOpened(req.socket);
+    });
+    cluster.on("upgrade", (_req, socket: net.Socket) => {
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n");
+      sendEvent = () => socket.write("event\n");
+      socket.on("end", () => socket.end());
+      remoteOpened(socket);
+    });
+    const clusterPort = await listen(cluster);
+    closing.push(() => new Promise<void>((resolve) => cluster.close(() => resolve())));
+    const route = upstream(`http://127.0.0.1:${clusterPort}`);
+    const { port, id, front } = await frontTo(route);
+    const vm = net.connect(port, "127.0.0.1", () => {
+      const extra = transport === "WebSocket" ? "Connection: Upgrade\r\nUpgrade: websocket\r\n" : "";
+      vm.write(`GET /c/${id}/stream HTTP/1.1\r\nHost: localhost:${port}\r\nImpersonate-User: ${TOKEN}\r\n${extra}\r\n`);
+    });
+    const first = once(vm, "data");
+    const remote = await opened;
+    const remoteClosed = once(remote, "close");
+    const vmClosed = once(vm, "close");
+    const [response] = await first;
+    expect(response.toString()).toMatch(transport === "HTTP" ? /^HTTP\/1.1 200/ : /^HTTP\/1.1 101/);
+    front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map([[id, { ...route }]]) });
+    const next = once(vm, "data");
+    sendEvent!();
+    expect((await next)[0].toString()).toContain("event");
+    front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map() });
+    await Promise.all([remoteClosed, vmClosed]);
+  });
+
   it("keeps a cluster's connections across a refresh that still serves it", async () => {
     const sockets = new Set<number>();
     const cluster = http.createServer((req, res) => {
@@ -794,6 +844,24 @@ it("does not reuse a negative admin decision after the contents of a token file 
   }
 });
 
+it("rechecks permissions when the same certificate is configured with a different private key", async () => {
+  const doc: KubeDoc = {
+    clusters: [{ name: "c", cluster: { server: "https://cluster.example" } }],
+    contexts: [{ name: "dev", context: { cluster: "c", user: "u" } }],
+    users: [{ name: "u", user: { "client-certificate-data": "Y2VydA==", "client-key-data": "azE=" } }],
+  };
+  const checked: string[] = [];
+  const contexts = new KubeContexts(new KubeCredentials({ refresh: async () => doc }), async () => doc, () => 0, async (target) => {
+    checked.push(target.key!.toString());
+    return true;
+  });
+  await contexts.list("/k/config", ["dev"]);
+  await contexts.list("/k/config", ["dev"]);
+  doc.users![0].user["client-key-data"] = "azI=";
+  await contexts.list("/k/config", ["dev"]);
+  expect(checked).toEqual(["k1", "k2"]);
+});
+
 it("bounds admin response size and duration, including credential wait", async () => {
   let seen = 0;
   const cluster = http.createServer((req, res) => {
@@ -963,6 +1031,53 @@ describe("a host's front", () => {
     fronts.stop(record.name);
     expect(fronts.view(record.name)).toBeNull();
     await expect(ask(record.kube!.port, "/c/x")).rejects.toThrow();
+  });
+
+  it("filters both gateway credentials while the proxy rotates to the new one", async () => {
+    const record = await host();
+    const cluster = http.createServer((_req, res) => res.end("{}"));
+    const port = await listen(cluster);
+    closing.push(() => { cluster.closeAllConnections(); cluster.close(); });
+    const local = structuredClone(doc);
+    local.clusters![0].cluster.server = `http://127.0.0.1:${port}`;
+    let installing!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => (installing = resolve));
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const replacement = "fixture-gateway-rotated";
+    fronts = new KubeFronts({
+      paths,
+      run: async (args, options) => {
+        if (args[0] === "secret" && options?.input === replacement) {
+          installing();
+          await hold;
+        }
+        return run(args, options);
+      },
+      readGateway: () => ({ baseUrl: gatewayBase, rule: "localhost:8317", secretHosts: ["host.docker.internal", "localhost"], token: gatewayToken }),
+      kubeChoice: async () => ({ ...choice, contexts: ["dev"] }),
+      readKubeconfig: async () => local,
+    });
+    closing.push(() => fronts.stopAll());
+    fronts.start(record);
+    await fronts.settled(record.name);
+    const token = readFileSync(join(paths.root, "kube", `${record.name}.token`), "utf8").trim();
+    const id = routeId(token, "dev");
+    const call = (agent: string) => ask(record.kube!.port, `/c/${id}/version`, { "impersonate-user": token, "user-agent": agent });
+    expect((await call("kubectl/fixture")).status).toBe(200);
+    gatewayToken = replacement;
+    fronts.refreshAll();
+    await waiting;
+    try {
+      expect((await call(GATEWAY_TOKEN)).status).toBe(403);
+      expect((await call(replacement)).status).toBe(403);
+    } finally {
+      release();
+    }
+    await fronts.settled(record.name);
+    expect((await call(GATEWAY_TOKEN)).status).toBe(403);
+    expect((await call(replacement)).status).toBe(403);
+    expect((await call("kubectl/fixture")).status).toBe(200);
   });
 
   it("applies changed settings to a running front", async () => {
