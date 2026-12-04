@@ -135,7 +135,7 @@ export class KubeFronts {
     return this.running.get(name)?.view ?? null;
   }
 
-  /** Resolves once the host's front has applied what it was asked so far (tests, and creation). */
+  /** Resolves once the host's front has applied what it was asked so far (for tests). */
   settled(name: string): Promise<void> {
     return this.running.get(name)?.queue ?? Promise.resolve();
   }
