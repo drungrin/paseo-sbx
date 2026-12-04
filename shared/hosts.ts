@@ -7,6 +7,9 @@ import { AGENT_ID } from "./catalog";
  * this daemon (host A) as a connected host. Recorded on the host side only. `serverId` is the one
  * field that comes from B, which reports it: treat it as untrusted, never as an identity.
  */
+/** Recreate's first step: until it ends, the VM, with its commits and uncommitted work, is still there. */
+export const CAPTURING_COMMITS = "Bringing in the VM's commits";
+
 /** The step a cancelled creation shows while it undoes what it did. */
 export const CANCELLING = "Cancelling: removing what was created";
 
@@ -42,13 +45,19 @@ export const hostRecordSchema = z.object({
    * the catalog: they run sbx's `claude` workload, with Claude only ("Claude (old base)").
    */
   workload: z.string().nullable().default(null),
-  /** The agents' mixins it was created with, as the catalog pinned them then. Never changed in place. */
+  /** The agents' mixins its VM was made with (creation or Recreate), as the catalog pinned them then. Never changed in place. */
   mix: z.array(z.object({ id: z.string(), ref: z.string(), version: z.string() })).default([]),
   /**
-   * Which agents of its mix B offers, decided once at creation: on with a credential (or, for
-   * Claude, the gateway), else off, with why.
+   * Which agents of its mix B offers, decided when its VM was made (creation or Recreate): on with a
+   * credential (or, for Claude, the gateway), else off, with why.
    */
   agents: z.array(z.object({ id: z.string(), enabled: z.boolean(), reason: z.string().nullable() })).default([]),
+  /**
+   * The VM's memory and CPUs as asked at creation (null: sbx's default), which Recreate keeps. A null
+   * becomes what `sbx ls` reported at the host's first Recreate, whenever the host was created.
+   */
+  memoryMiB: z.number().int().nullable().default(null),
+  cpus: z.number().int().nullable().default(null),
   /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
   mcp: z.array(z.string()).default([]),
   /**
@@ -60,12 +69,17 @@ export const hostRecordSchema = z.object({
   /**
    * active: VM and B running. stopped: VM stopped, registration disabled, B's workspaces kept
    * (Start). archived: stopped because every workspace on B was archived (Start opens the clone's
-   * workspace again, which B brings back with its agents' history). failed: a creation or removal
-   * that could not finish (Remove).
+   * workspace again, which B brings back with its agents' history). failed: a creation, Recreate or
+   * removal that could not finish (Remove, or Recreate while its staging clone is there).
    */
   state: z.enum(["provisioning", "active", "stopped", "archived", "failed"]),
-  /** What a creation is doing now; only meaningful while provisioning. */
+  /** What a creation (or Recreate) is doing now; only meaningful while provisioning. */
   step: z.string().nullable().default(null),
+  /**
+   * A Recreate is under way or did not finish: a failed host with it is rebuilt by Recreate again
+   * (its staging clone holds the VM's commits); one a creation or Remove left failed is not.
+   */
+  recreating: z.boolean().default(false),
   /** The workspace the creation opened on B. */
   workspaceId: z.string().nullable().default(null),
   error: z.string().nullable(),
@@ -175,7 +189,23 @@ export const reconcileHostsRpc = defineRpc({
   output: z.object({ watching: z.boolean() }),
 });
 
-/** Stops a creation that is still running; it undoes what it did, as a failed one does. */
+/**
+ * Builds a sandbox host's VM again with these agents (its mix, now at the catalog's versions), keeping
+ * its name, port, branch and staging clone. The VM's commits are first brought into the staging
+ * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, B's agents and their
+ * history, and the host's own secrets (`secrets` stores the ones given again, before the new VM).
+ */
+export const recreateHostRpc = defineRpc({
+  name: "hosts.recreate",
+  input: z.object({
+    name: z.string(),
+    agents: z.array(z.string().regex(AGENT_ID)).min(1),
+    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
+  }),
+  output: operationViewSchema,
+});
+
+/** Stops a creation (or Recreate) that is still running; it undoes what it did, as a failed one does. */
 export const cancelHostRpc = defineRpc({
   name: "hosts.cancel",
   input: z.object({ name: z.string() }),

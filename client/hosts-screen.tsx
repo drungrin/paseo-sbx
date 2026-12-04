@@ -1,10 +1,11 @@
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
 import { Text } from "react-native";
-import { CANCELLING, type HostRecord, type ListedHost } from "../shared/hosts";
-import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, sandboxStatus } from "./format";
+import { CANCELLING, CAPTURING_COMMITS, type HostRecord, type ListedHost } from "../shared/hosts";
+import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Figures, Frame, StatusChip } from "./frame";
 import { DockerSignInSection } from "./docker-signin";
+import { HostAgentsSection } from "./host-agents";
 import { HostMcpSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import { HostSecretsSection } from "./host-secrets";
@@ -28,7 +29,16 @@ const busyFor = (mutation: Busy, name: string) => mutation.isPending && mutation
  * Creations under way, and the ones that failed or were left half done (a crash): their step, and
  * Cancel for a live one or Remove for what is left. Shown on the New sandbox workspace screen too.
  */
-export function InProgressSection({ hosts, theme }: { hosts: readonly HostRow[]; theme: Theme }) {
+export function InProgressSection({
+  hosts,
+  theme,
+  onDetails,
+}: {
+  hosts: readonly HostRow[];
+  theme: Theme;
+  /** Opens a host's detail, where a failed one can be recreated (the Sandbox hosts screen). */
+  onDetails?(name: string): void;
+}) {
   const cancel = useCancelHost();
   const remove = useRemoveHost();
   const rows = hosts.filter((record) => record.state === "provisioning" || record.state === "failed");
@@ -43,7 +53,7 @@ export function InProgressSection({ hosts, theme }: { hosts: readonly HostRow[];
           detail={
             <Text style={text(theme, 12, "400", record.state !== "failed")}>
               {record.state === "failed"
-                ? `Failed: ${record.error ?? "unknown error"}`
+                ? `Failed: ${record.error ?? "unknown error"}${record.recreating && !onDetails ? " Recreate is in Sandbox hosts, in this host's Details." : ""}`
                 : record.creating
                   ? `${record.step ?? "Working"}…`
                   : "Stopped before it finished: remove what is left."}
@@ -59,14 +69,23 @@ export function InProgressSection({ hosts, theme }: { hosts: readonly HostRow[];
                 theme={theme}
               />
             ) : (
-              <ConfirmButton
-                label="Remove"
-                confirmLabel="Remove what is left"
-                small
-                busy={busyFor(remove, record.name)}
-                onConfirm={() => remove.mutate(record.name)}
-                theme={theme}
-              />
+              <>
+                {onDetails && record.recreating ? <Button label="Details" small onPress={() => onDetails(record.name)} theme={theme} /> : null}
+                <ConfirmButton
+                  label="Remove"
+                  confirmLabel={
+                    !record.recreating
+                      ? "Remove what is left"
+                      : record.step === CAPTURING_COMMITS
+                        ? "Remove the VM with its commits"
+                        : "Remove, with the VM's commits"
+                  }
+                  small
+                  busy={busyFor(remove, record.name)}
+                  onConfirm={() => remove.mutate(record.name)}
+                  theme={theme}
+                />
+              </>
             )
           }
           theme={theme}
@@ -86,7 +105,7 @@ const STATE_LABEL: Record<HostRecord["state"], string> = {
   failed: "Failed",
 };
 
-type Tab = "ports" | "network" | "mcp" | "secrets";
+type Tab = "ports" | "agents" | "network" | "mcp" | "secrets";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
@@ -264,13 +283,17 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
           {hostAgentsLine(record)}
         </Text>
         {!record.workload ? (
-          <Note theme={theme}>Created before the agent catalog: it runs sbx's claude workload, with Claude only.</Note>
+          <Note theme={theme}>
+            Created before the agent catalog: it runs sbx's claude workload, with Claude only. Recreate (Agents) moves it to the
+            agents you choose.
+          </Note>
         ) : record.agents.some((agent) => !agent.enabled) ? (
           <Note theme={theme}>
-            An agent is off when sbx had no key for it as the VM was created. A key stored in this host's Secrets does not reach
-            another sandbox: create a new sandbox workspace with the key typed on the agent's card, or stored globally.
+            An agent is off when sbx had no key for it as the VM was created; a key stored later does not turn it on. Recreate
+            (Agents) with the key typed on its card, or stored globally.
           </Note>
         ) : null}
+        {newerVersions(record) ? <Note theme={theme}>Newer versions available: Recreate (Agents) takes them.</Note> : null}
         <Text selectable style={text(theme, 12, "400", true)}>
           {`Sandbox ${record.name} · image ${data?.image ?? "—"} · Paseo on 127.0.0.1:${record.port}\nRepository ${record.source} · staging clone ${record.staging}`}
         </Text>
@@ -289,6 +312,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
           label="Show"
           options={[
             { value: "ports", label: "Ports" },
+            { value: "agents", label: "Agents" },
             { value: "network", label: "Network" },
             { value: "mcp", label: "MCP" },
             { value: "secrets", label: "Secrets" },
@@ -299,6 +323,7 @@ function HostDetail({ record, theme, onClose }: { record: ListedHost; theme: The
         />
       </Section>
       {tab === "ports" ? <PortsSection record={record} theme={theme} onClose={onClose} /> : null}
+      {tab === "agents" ? <HostAgentsSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "mcp" ? <HostMcpSection record={record} theme={theme} onClose={closeTab} /> : null}
       {tab === "secrets" ? <HostSecretsSection record={record} theme={theme} onClose={closeTab} /> : null}
@@ -322,7 +347,8 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   const listed = hosts
     .filter((record) => record.state === "active" || record.state === "stopped" || record.state === "archived")
     .sort((a, b) => Number(a.state === "archived") - Number(b.state === "archived") || b.createdAt - a.createdAt);
-  const selectedRecord = listed.find((record) => record.name === selected) ?? null;
+  // Any state: a host being recreated, or one whose Recreate failed, keeps its detail.
+  const selectedRecord = hosts.find((record) => record.name === selected) ?? null;
   // One Start or Stop at a time: the screen follows (and opens) the result of the last one only.
   const lifecycleBusy = start.isPending || stop.isPending;
 
@@ -341,12 +367,13 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         "Stop keeps everything and frees the VM's memory; a host without agents stops by itself after the keep-alive (plugin settings). A host whose workspaces were all archived is archived too: Restore brings it back with its agents' history.",
         "Remove deletes the VM with its clone, agents and history, and the staging clone: fetch the commits you want to keep first (`git fetch sandbox-<sandbox>` in the staging clone).",
         "Ports publish a web app running in the VM on this host's 127.0.0.1, at the port you pick; sbx keeps them while the VM is stopped.",
+        "Recreate (a host's Agents) makes its VM again with other agents or newer versions, on the same branch: the VM's commits are kept in the staging clone; its uncommitted work, B's agents and the host's own secrets are not.",
       ]}
       compact={layout.compact}
       theme={theme}
     >
       <DockerSignInSection theme={theme} />
-      <InProgressSection hosts={hosts} theme={theme} />
+      <InProgressSection hosts={hosts} theme={theme} onDetails={setSelected} />
       <Section title="Hosts" theme={theme}>
         {records.data && listed.length === 0 ? <Note theme={theme}>No sandbox host yet.</Note> : null}
         {listed.map((record, index) => (

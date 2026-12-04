@@ -126,6 +126,16 @@ export function reservedPorts(records: readonly HostRecord[], except?: string): 
   return reserved;
 }
 
+/** The sandbox as `sbx ls` lists it: its status and resources; null when sbx has no such sandbox. */
+export async function listedSandbox(run: SbxRunner, name: string): Promise<{ status: string | null; memoryMiB: number | null; cpus: number | null } | null> {
+  const entries = parse(await sbxOk(run, ["ls", "--json"], "sbx ls", { timeoutMs: DETAILS_TIMEOUT_MS }), "sbx ls --json");
+  if (!Array.isArray(entries)) throw new Error("sbx ls --json did not print a list");
+  const entry = (entries as ListedSandbox[]).find((item) => item?.name === name);
+  // Only whole numbers, as the record keeps them: anything else reads as sbx's default.
+  const whole = (value: unknown): number | null => (Number.isInteger(value) && (value as number) > 0 ? (value as number) : null);
+  return entry ? { status: string(entry.status), memoryMiB: whole(entry.memory_mib), cpus: whole(entry.cpus) } : null;
+}
+
 /**
  * The VM's ports published now, B's own left out (`sbx ls`); null when the VM is not running or
  * sbx does not list it, since a stopped VM lists none even though sbx keeps them.

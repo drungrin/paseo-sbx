@@ -4,7 +4,8 @@ import { View } from "react-native";
 import { DEFAULT_MIX, knownMix } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
-import { AgentPicker, claudeBlocked, keyServices } from "./agent-picker";
+import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
+import { AgentPicker } from "./agent-picker";
 import { baseName, errorMessage } from "./format";
 import { Frame } from "./frame";
 import { Actions, Button, Choice, Field, Note, Section, type Theme } from "./kit";
@@ -92,7 +93,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     mix !== null &&
     mix.length > 0 &&
     !claudeBlocked(mix, known) &&
-    !keyServices(mix, known).some((service) => /[\r\n]/.test((keys[service] ?? "").trim())) &&
+    !badKey(mix, known, keys) &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
 
@@ -117,8 +118,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   function submit() {
     if (!ready || source === null || base === null || mix === null) return;
-    const services = keyServices(mix, known);
-    const secrets = services.flatMap((service) => (keys[service]?.trim() ? [{ service, value: keys[service].trim() }] : []));
+    const secrets = typedSecrets(mix, known, keys);
     create.mutate(
       {
         source,

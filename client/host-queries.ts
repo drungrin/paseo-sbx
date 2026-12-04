@@ -16,6 +16,7 @@ import {
   hostSecretsRpc,
   listHostsRpc,
   publishHostPortRpc,
+  recreateHostRpc,
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
@@ -144,6 +145,22 @@ export function useStopHost() {
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await stop({ name })),
     onSettled: () => invalidateHost(client),
+  });
+}
+
+/** Recreate: the host's VM built again with other agents; waits for it, as a creation. */
+export function useRecreateHost() {
+  const recreate = useRpc(recreateHostRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: Parameters<typeof recreate>[0]) => {
+      const started = recreate(input);
+      // Its record shows the steps from the first one (bringing in the VM's commits).
+      void client.invalidateQueries({ queryKey: ["hosts"] });
+      return (await awaitOperation(await started)) as unknown as StartedSandboxHost;
+    },
+    onSettled: () => Promise.all([invalidateHost(client), client.invalidateQueries({ queryKey: ["host-secrets"] })]),
   });
 }
 

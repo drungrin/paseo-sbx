@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  CAPTURING_COMMITS,
   addHostMcpRpc,
   agentCredentialsRpc,
   cancelHostRpc,
@@ -17,6 +18,7 @@ import {
   listHostsRpc,
   publishHostPortRpc,
   reconcileHostsRpc,
+  recreateHostRpc,
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
@@ -37,7 +39,18 @@ import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpaw
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
-import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
+import {
+  cancelCreation,
+  createHost,
+  isCreating,
+  prepareHost,
+  recreateHost,
+  removeHost,
+  resumeHosts,
+  startHost,
+  stopHost,
+  type HostDeps,
+} from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
@@ -151,6 +164,14 @@ export function registerHostHandlers(
     return runOperation("stop-host", checkedName(name), async () => {
       const record = await stopHost(deps, paseo.hosts, name);
       return { name: record.name };
+    });
+  });
+  // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
+  server.handle(recreateHostRpc, async ({ name, agents, secrets }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("recreate-host", checkedName(name), async () => {
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets });
+      return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
   server.handle(hostNetworkRpc, async ({ name }) => {
@@ -267,7 +288,14 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
   for (const record of listRecords(deps.paths)) {
     if (record.state !== "provisioning" || isCreating(record.name)) continue;
     try {
-      updateRecord(deps.paths, record.name, { state: "failed", error: "the plugin stopped while creating it" });
+      updateRecord(deps.paths, record.name, {
+        state: "failed",
+        error: !record.recreating
+          ? "the plugin stopped while creating it"
+          : record.step === CAPTURING_COMMITS
+            ? "the plugin stopped while recreating it, before the VM went: the VM was not removed and still has its commits and uncommitted work; Recreate again"
+            : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
+      });
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
     }

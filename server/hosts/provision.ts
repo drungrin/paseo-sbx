@@ -1,9 +1,9 @@
 import { createServer } from "node:net";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
-import { CANCELLING, type HostRecord } from "../../shared/hosts";
+import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, credentialsOf, guestProviders, mixOf } from "./agents";
 import { approveApiKeys } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
@@ -11,15 +11,15 @@ import { installGateway, type Gateway } from "./gateway";
 import { ensureInstance, instanceReady } from "./instance";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
-import { publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
+import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { syncPaseoRuntime } from "./paseo-install";
-import type { HostPaths } from "./paths";
+import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
-import { repositoryKey } from "./repository";
-import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+import { repositoryKey, repositoryOf } from "./repository";
+import { HostSbxError, hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { removeHostSecret, setHostSecret } from "./secrets";
-import { checkBranchName, cloneStaging, inspectSource, startBranch, type SourceInfo } from "./staging";
+import { checkBranchName, cloneStaging, inspectSource, saveSandboxCommits, startBranch, type SourceInfo } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
 
@@ -202,6 +202,165 @@ async function removeRegistration(hosts: HostsApi, registrationId: string): Prom
   if (directory.hosts.some((host) => host.registrationId === registrationId)) await hosts.remove(registrationId);
 }
 
+/** A mix as the record keeps it: each agent's catalog id, pinned reference and version. */
+function mixRecord(mix: readonly CatalogAgent[]): HostRecord["mix"] {
+  return mix.map((agent) => ({ id: agent.id, ref: agent.ref, version: agent.version }));
+}
+
+/**
+ * A new sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
+ * create` refuses an unknown name); one it does not is tried after creation (`catchUp`), which
+ * shows why. A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
+ */
+async function fixedMcpSet(deps: HostDeps, name: string, repository: string): Promise<string[]> {
+  const wanted = await deps.mcpServers(repository);
+  const known = new Set(
+    wanted.length > 0
+      ? await registeredHostMcp(deps.run).catch((error: unknown) => {
+          console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
+          return [] as string[];
+        })
+      : [],
+  );
+  return [...new Set(wanted)].filter((server) => known.has(server));
+}
+
+/** What `buildSandbox` needs: the record is written, its staging clone is ready. */
+interface SandboxBuild {
+  name: string;
+  /** Its repository's key: its network rules and MCP servers. */
+  repository: string;
+  staging: string;
+  port: number;
+  /** A's label for the host, and its workspace's title. */
+  label: string;
+  title: string;
+  mix: readonly CatalogAgent[];
+  gateway: Gateway | null;
+  secrets: readonly { service: string; value: string }[];
+  memoryMiB: number | null;
+  cpus: number | null;
+  /** Its fixed MCP set (`fixedMcpSet`). */
+  servers: readonly string[];
+  paseoRuntime: string;
+  signal: AbortSignal;
+  /** Each piece made pushes how to take it away again. */
+  undo: Array<() => Promise<void>>;
+  step(label: string): void;
+}
+
+/**
+ * Makes a sandbox host's VM from its staging clone and brings it up: its own secrets, the bindings,
+ * the VM with its agents' kits, the gateway (with Claude), the repository's network rules, B with
+ * its agents on or off, B registered here, and the clone's workspace opened on B. Returns the
+ * workspace and the rules applied, for `catchUp`.
+ */
+async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild): Promise<{ workspaceId: string; rules: string[] }> {
+  const { name, staging, port, mix, gateway, signal, undo, step } = build;
+  // Before the VM: the mixins' install hooks read how each credential is given once, at create.
+  if (build.secrets.length > 0) {
+    step("Storing the sandbox's secrets");
+    // sbx keeps a secret for a sandbox that does not exist yet; `sbx rm` drops it with the VM.
+    undo.push(() => removeSandboxSecrets(deps.run, name, build.secrets.map((secret) => secret.service)));
+    for (const { service, value } of build.secrets) await setHostSecret(deps.run, name, service, value);
+  }
+
+  step("Creating the VM");
+  // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
+  approveApiKeys(deps.paths, approvalsOf(mix, gateway !== null));
+  undo.push(() => removeSandbox(deps.run, name));
+  const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
+  if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);
+  if (build.cpus) create.push("--cpus", String(build.cpus));
+  for (const agent of mix) create.push("--kit", agent.ref);
+  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, staging, `${build.paseoRuntime}:ro`);
+  await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
+
+  step("Checking the VM's mounts");
+  const problems = mountProblems(
+    inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
+    [{ path: build.paseoRuntime, readOnly: true }],
+  );
+  if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
+
+  if (gateway) {
+    step("Letting the VM reach the Claude gateway");
+    const placeholder = await installGateway(deps.run, name, gateway);
+    updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
+  }
+  // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
+  // is tried again with the next change, as on any host.
+  const rules = await deps.networkRules(build.repository);
+  if (rules.length > 0) {
+    step("Opening the repository's network rules");
+    await applyRepositoryRules(deps.run, name, rules, gateway?.rule ?? null).catch((error: unknown) => {
+      console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
+    });
+  }
+
+  step("Starting Paseo in the VM");
+  // An agent whose credential sbx did not give at create stays off: it would offer a sign-in in the VM.
+  const services = credentialsOf(mix, gateway !== null).map((credential) => credential.service);
+  const agents = agentStates(mix, await credentialModes(deps.run, name, services), gateway !== null);
+  const record = updateRecord(deps.paths, name, { agents });
+  await prepareGuest(deps.run, name, guestProviders(mix, agents));
+  undo.push(async () => deps.daemons.stop(name));
+  deps.daemons.start(record);
+  await abortable(signal, deps.waitHealthy(port));
+
+  step("Connecting it to this Paseo");
+  const password = await readGuestPassword(deps.run, name);
+  const registration = await hosts.add({
+    connection: hostConnection(port, password),
+    label: build.label,
+    metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
+    sourceKey: name,
+  });
+  undo.push(async () => {
+    await removeRegistration(hosts, registration.registrationId);
+    updateRecord(deps.paths, name, { registrationId: null, serverId: null });
+  });
+  updateRecord(deps.paths, name, { registrationId: registration.registrationId });
+  const serverId = await abortable(signal, waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000));
+  updateRecord(deps.paths, name, { serverId });
+
+  step("Opening the workspace");
+  const b = await hosts.client(serverId);
+  try {
+    const workspace = await abortable(signal, b.workspaces.create({ source: { kind: "directory", path: staging }, title: build.title }));
+    return { workspaceId: workspace.id, rules };
+  } finally {
+    await b.dispose().catch(() => undefined);
+  }
+}
+
+/**
+ * Rules or MCP servers changed while a host was being made: from the active record on, a change
+ * reaches it like any host (`reconcileNetwork`); one made before is caught up here. A failure stays
+ * with the host's screens and is retried with the next change; the host is done.
+ */
+async function catchUp(
+  deps: HostDeps,
+  name: string,
+  repository: string,
+  rules: readonly string[],
+  servers: readonly string[],
+  gatewayRule: string | null,
+): Promise<void> {
+  try {
+    const latest = await deps.networkRules(repository);
+    if (latest.join("\n") !== rules.join("\n")) await applyRepositoryRules(deps.run, name, latest, gatewayRule);
+  } catch (error) {
+    console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
+  }
+  try {
+    const latest = await deps.mcpServers(repository);
+    if (latest.join("\n") !== servers.join("\n")) await applyHostMcp(deps.run, deps.paths, name, latest);
+  } catch (error) {
+    console.warn(`[paseo-sbx] ${name}: applying its repository's MCP servers: ${message(error)}`);
+  }
+}
+
 /**
  * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
  * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
@@ -238,19 +397,7 @@ export async function createHost(
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = join(hostDir, basename(source.root));
     const port = await unreservedPort(deps);
-    // The sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
-    // create` refuses an unknown name); one it does not is tried after creation, which shows why.
-    const wantedServers = await deps.mcpServers(repository);
-    // A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
-    const known = new Set(
-      wantedServers.length > 0
-        ? await registeredHostMcp(deps.run).catch((error: unknown) => {
-            console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
-            return [] as string[];
-          })
-        : [],
-    );
-    const servers = [...new Set(wantedServers)].filter((server) => known.has(server));
+    const servers = await fixedMcpSet(deps, name, repository);
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -259,8 +406,10 @@ export async function createHost(
       staging,
       port,
       workload: WORKLOAD.ref,
-      mix: mix.map((agent) => ({ id: agent.id, ref: agent.ref, version: agent.version })),
+      mix: mixRecord(mix),
       agents: [],
+      memoryMiB: input.memoryMiB ?? null,
+      cpus: input.cpus || null,
       registrationId: null,
       serverId: null,
       gatewayPlaceholder: null,
@@ -270,6 +419,7 @@ export async function createHost(
       ports: [],
       state: "provisioning",
       step: "Cloning the repository",
+      recreating: false,
       workspaceId: null,
       error: null,
       createdAt: now(),
@@ -289,104 +439,27 @@ export async function createHost(
       await abortable(signal, clone);
       if (input.newBranch) await startBranch(staging, input.newBranch);
 
-      // Before the VM: the mixins' install hooks read how each credential is given once, at create.
-      const secrets = input.secrets ?? [];
-      if (secrets.length > 0) {
-        step("Storing the sandbox's secrets");
-        // sbx keeps a secret for a sandbox that does not exist yet; `sbx rm` drops it with the VM.
-        undo.push(() => removeSandboxSecrets(deps.run, name, secrets.map((secret) => secret.service)));
-        for (const { service, value } of secrets) await setHostSecret(deps.run, name, service, value);
-      }
-
-      step("Creating the VM");
-      // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
-      approveApiKeys(deps.paths, approvalsOf(mix, gateway !== null));
-      undo.push(() => removeSandbox(deps.run, name));
-      const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(servers), "--no-progress"];
-      if (input.memoryMiB) create.push("--memory", `${input.memoryMiB}m`);
-      if (input.cpus) create.push("--cpus", String(input.cpus));
-      for (const agent of mix) create.push("--kit", agent.ref);
-      create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, staging, `${paseoRuntime}:ro`);
-      await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
-
-      step("Checking the VM's mounts");
-      const problems = mountProblems(
-        inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-        [{ path: paseoRuntime, readOnly: true }],
-      );
-      if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
-
-      if (gateway) {
-        step("Letting the VM reach the Claude gateway");
-        const placeholder = await installGateway(deps.run, name, gateway);
-        record = updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
-      }
-      // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
-      // is tried again with the next change, as on any host.
-      const rules = await deps.networkRules(repository);
-      if (rules.length > 0) {
-        step("Opening the repository's network rules");
-        await applyRepositoryRules(deps.run, name, rules, gateway?.rule ?? null).catch((error: unknown) => {
-          console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
-        });
-      }
-
-      step("Starting Paseo in the VM");
-      // An agent whose credential sbx did not give at create stays off: it would offer a sign-in in the VM.
-      const services = credentialsOf(mix, gateway !== null).map((credential) => credential.service);
-      const agents = agentStates(mix, await credentialModes(deps.run, name, services), gateway !== null);
-      record = updateRecord(deps.paths, name, { agents });
-      await prepareGuest(deps.run, name, guestProviders(mix, agents));
-      undo.push(async () => deps.daemons.stop(name));
-      deps.daemons.start(record);
-      await abortable(signal, deps.waitHealthy(port));
-
-      step("Connecting it to this Paseo");
-      const password = await readGuestPassword(deps.run, name);
-      const registration = await hosts.add({
-        connection: hostConnection(port, password),
+      const built = await buildSandbox(deps, hosts, {
+        name,
+        repository,
+        staging,
+        port,
         label: hostLabel(source.root, branch),
-        metadata: { "paseo-sbx.sandbox": name, "paseo-sbx.untrusted": "true" },
-        sourceKey: name,
+        title: `${basename(source.root)}/${branch}`,
+        mix,
+        gateway,
+        secrets: input.secrets ?? [],
+        memoryMiB: input.memoryMiB ?? null,
+        cpus: input.cpus || null,
+        servers,
+        paseoRuntime,
+        signal,
+        undo,
+        step,
       });
-      undo.push(async () => {
-        await removeRegistration(hosts, registration.registrationId);
-        updateRecord(deps.paths, name, { registrationId: null });
-      });
-      record = updateRecord(deps.paths, name, { registrationId: registration.registrationId });
-      const serverId = await abortable(signal, waitOnline(hosts, registration.registrationId, deps.onlineTimeoutMs ?? 60_000));
-      record = updateRecord(deps.paths, name, { serverId });
-
-      step("Opening the workspace");
-      const b = await hosts.client(serverId);
-      let workspaceId: string;
-      try {
-        const workspace = await abortable(
-          signal,
-          b.workspaces.create({ source: { kind: "directory", path: staging }, title: `${basename(source.root)}/${branch}` }),
-        );
-        workspaceId = workspace.id;
-      } finally {
-        await b.dispose().catch(() => undefined);
-      }
       if (signal.aborted) throw new Cancelled();
-      record = updateRecord(deps.paths, name, { workspaceId, state: "active", step: null });
-      // Rules changed while it was being created: from the active record on, a change reaches it
-      // like any host (`reconcileNetwork`); one made before is caught up here. A failure stays with
-      // the host's network screen and is retried with the next change, the creation is done.
-      try {
-        const latest = await deps.networkRules(repository);
-        if (latest.join("\n") !== rules.join("\n")) await applyRepositoryRules(deps.run, name, latest, gateway?.rule ?? null);
-      } catch (error) {
-        console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
-      }
-      // The same for its MCP servers.
-      try {
-        const latest = await deps.mcpServers(repository);
-        if (latest.join("\n") !== servers.join("\n")) await applyHostMcp(deps.run, deps.paths, name, latest);
-      } catch (error) {
-        console.warn(`[paseo-sbx] ${name}: applying its repository's MCP servers: ${message(error)}`);
-      }
+      record = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null });
+      await catchUp(deps, name, repository, built.rules, servers, gateway?.rule ?? null);
       return { record: readRecord(deps.paths, name) ?? record, uncommitted: source.uncommitted };
     } catch (caught) {
       if (signal.aborted) {
@@ -440,7 +513,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
   if (isCreating(name)) throw new Error(`sandbox host ${name} is still being created: cancel it first`);
   // Failed before the first destructive step: if the plugin stops midway, its next start does not
   // bring B back for a half-removed host, and another Remove finishes it.
-  updateRecord(deps.paths, name, { state: "failed", error: "removing it" });
+  updateRecord(deps.paths, name, { state: "failed", error: "removing it", recreating: false });
   deps.daemons.stop(name);
   try {
     if (record.registrationId) {
@@ -459,6 +532,165 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     throw error;
   }
   removeRecord(deps.paths, name);
+}
+
+export interface RecreateHostInput {
+  /** Catalog ids of its agents from now on; at least one. */
+  agents: string[];
+  /** Its own secrets, given again: the old VM's go with it. */
+  secrets?: { service: string; value: string }[];
+}
+
+/**
+ * Recreate: builds a sandbox host's VM again with these agents, at the catalog's versions, keeping
+ * its name, record, port, repository, branch and staging clone. An old-base host moves to the
+ * `shell` workload with it. It is not Remove plus Create:
+ *
+ * 1. B stops, and the VM's commits come into the staging clone (`saveSandboxCommits`). If that
+ *    fails, B is started again as it was and nothing has changed.
+ * 2. B's registration and the VM go (with the VM: uncommitted work, B's agents and their history,
+ *    the host's own secrets and its sandbox-scoped rules).
+ * 3. The VM is made again from the staging clone (`buildSandbox`), with the same resources, and the
+ *    ports the record keeps are published again.
+ *
+ * Past step 1, a failure (or Cancel) takes away what the new build made and leaves the record
+ * failed, with the staging clone: Recreate again, or Remove.
+ */
+export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string, input: RecreateHostInput): Promise<HostRecord> {
+  const record = readRecord(deps.paths, name);
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  if (isCreating(name) || record.state === "provisioning") throw new Error(`sandbox host ${name} is being created: wait for it, or cancel it`);
+  // A failed creation or Remove is finished with Remove: Recreate would bring back a host its user
+  // was removing, or build one whose clone never reached its branch.
+  if (record.state === "failed" && !record.recreating) throw new Error(`sandbox host ${name} failed while being created or removed: remove it`);
+  if (!existsSync(record.staging)) throw new Error(`the staging clone ${record.staging} is gone: nothing to build from, remove the host`);
+  const mix = mixOf(input.agents);
+  const gateway = mix.some((agent) => agent.provider === "claude") ? deps.readGateway() : null;
+  const secrets = input.secrets ?? [];
+  checkSecrets(mix, gateway !== null, secrets);
+  await instanceReady();
+  await ensureInstance(deps.run);
+  const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
+  const repository = await repositoryOf(deps.paths, record);
+
+  // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
+  const controller = new AbortController();
+  const signal = controller.signal;
+  creating.set(name, controller);
+  try {
+    // 1. Its commits, while nothing is lost yet.
+    const listed = await listedSandbox(deps.run, name);
+    updateRecord(deps.paths, name, { state: "provisioning", step: CAPTURING_COMMITS, recreating: true });
+    deps.daemons.stop(name);
+    if (listed) {
+      // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
+      const started = listed.status !== "running";
+      try {
+        if (started) await sbxOk(deps.run, ["exec", name, "true"], "start the VM to read its commits", { timeoutMs: 180_000, signal });
+        ensureSbxStateLink(deps.paths);
+        await saveSandboxCommits(record.staging, name, hostSbxEnv(deps.paths), signal);
+        if (signal.aborted) throw new Cancelled();
+      } catch (error) {
+        // Back as it was: the host's state, its B if it ran, its VM stopped if it was.
+        updateRecord(deps.paths, name, { state: record.state, step: null, recreating: record.recreating });
+        if (record.state === "active") deps.daemons.start(record);
+        else if (started) {
+          await sbxOk(deps.run, ["stop", name], "sbx stop", { timeoutMs: 120_000 }).catch((stopping: unknown) => {
+            console.warn(`[paseo-sbx] ${name}: stopping the VM again: ${message(stopping)}`);
+          });
+        }
+        throw new Error(signal.aborted ? "Recreate was cancelled: nothing was changed" : `Nothing was changed: ${message(error)}`);
+      }
+    }
+
+    // 2 and 3.
+    const memoryMiB = record.memoryMiB ?? listed?.memoryMiB ?? null;
+    const cpus = record.cpus ?? listed?.cpus ?? null;
+    let current = updateRecord(deps.paths, name, { step: "Removing the old VM", error: null, repository, memoryMiB, cpus });
+    const step = (label: string) => {
+      if (signal.aborted) throw new Cancelled();
+      current = updateRecord(deps.paths, name, { step: label });
+    };
+    const undo: Array<() => Promise<void>> = [];
+    try {
+      if (record.registrationId) await removeRegistration(hosts, record.registrationId);
+      await removeSandbox(deps.run, name);
+      const servers = await fixedMcpSet(deps, name, repository);
+      current = updateRecord(deps.paths, name, {
+        registrationId: null,
+        serverId: null,
+        workspaceId: null,
+        gatewayPlaceholder: null,
+        gatewayBaseUrl: null,
+        gatewayRule: null,
+        workload: WORKLOAD.ref,
+        mix: mixRecord(mix),
+        agents: [],
+        mcp: servers,
+      });
+      const built = await buildSandbox(deps, hosts, {
+        name,
+        repository,
+        staging: record.staging,
+        port: record.port,
+        label: hostLabel(record.source, record.branch),
+        title: `${basename(record.source)}/${record.branch}`,
+        mix,
+        gateway,
+        secrets,
+        memoryMiB,
+        cpus,
+        servers,
+        paseoRuntime,
+        signal,
+        undo,
+        step,
+      });
+      if (signal.aborted) throw new Cancelled();
+      // The ports the record keeps: sbx made the VM without them. One that cannot be published is
+      // dropped, with why; the host is up.
+      let error: string | null = null;
+      try {
+        const restored = await restorePorts(deps.run, readRecord(deps.paths, name) ?? current);
+        if (restored.lost.length > 0) {
+          let ports = (readRecord(deps.paths, name) ?? current).ports;
+          for (const lost of restored.lost) ports = withPort(ports, lost, false);
+          updateRecord(deps.paths, name, { ports });
+          error = `ports not published again: ${restored.problems.join("; ")}`;
+        }
+      } catch (caught) {
+        error = `ports not published again: ${message(caught)}`;
+      }
+      current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error, recreating: false });
+      await catchUp(deps, name, repository, built.rules, servers, gateway?.rule ?? null);
+      return readRecord(deps.paths, name) ?? current;
+    } catch (caught) {
+      if (signal.aborted) {
+        try {
+          updateRecord(deps.paths, name, { step: CANCELLING });
+        } catch {
+          // the undo below reports what it cannot do
+        }
+      }
+      const left: string[] = [];
+      for (const undoStep of undo.reverse()) {
+        await undoStep().catch((cleanup: unknown) => {
+          left.push(message(cleanup));
+          console.warn(`[paseo-sbx] ${name}: undoing a failed Recreate: ${message(cleanup)}`);
+        });
+      }
+      const why = signal.aborted ? "Recreate was cancelled" : `Recreate failed: ${message(caught)}`;
+      const error = `${why}${left.length > 0 ? `; not undone: ${left.join("; ")}` : ""}. The VM's commits are in the staging clone: Recreate again, or Remove.`;
+      try {
+        updateRecord(deps.paths, name, { state: "failed", step: null, error });
+      } catch (recording) {
+        console.warn(`[paseo-sbx] ${name}: recording a failed Recreate: ${message(recording)}`);
+      }
+      throw new Error(error);
+    }
+  } finally {
+    creating.delete(name);
+  }
 }
 
 /**
