@@ -71,7 +71,9 @@ function KubernetesChoices({
     update({ namespaces: next });
   };
   const hostCurrent = contexts.data?.current ?? null;
-  const defaultValue = own.noDefault ? "none" : (own.current ?? "host");
+  // A default set here that is no longer chosen: the VM gets this host's current one (`guestKubeconfig`).
+  const staleCurrent = own.current && !chosen.includes(own.current) ? own.current : null;
+  const defaultValue = own.noDefault ? "none" : own.current && !staleCurrent ? own.current : "host";
 
   return (
     <Section
@@ -149,7 +151,12 @@ function KubernetesChoices({
               <Text style={text(theme, 13, "600")}>Default context</Text>
               <Choice
                 title={`This host's current context${hostCurrent ? ` (${hostCurrent})` : ""}`}
-                detail={hostCurrent && !chosen.includes(hostCurrent) ? `Not chosen here: ${chosen[0]} instead.` : null}
+                detail={[
+                  staleCurrent ? `${staleCurrent}, set as the default here, is not chosen any more.` : null,
+                  hostCurrent && !chosen.includes(hostCurrent) ? `${hostCurrent} is not chosen here: ${chosen[0]} instead.` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" ") || null}
                 selected={defaultValue === "host"}
                 onPress={() => update({ current: undefined, noDefault: undefined })}
                 theme={theme}
@@ -203,7 +210,6 @@ function ContextRow({
       first={first}
       title={name}
       monospace
-      stacked
       detail={
         <>
           {context ? <Text style={text(theme, 12, "400", true)}>{contextLine(context)}</Text> : null}

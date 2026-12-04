@@ -24,7 +24,7 @@ const AUTH_LABEL: Record<KubeContextView["auth"], string> = {
   "token-file": "token file",
   basic: "password",
   exec: "a command (exec plugin)",
-  "auth-provider": "OIDC",
+  "auth-provider": "an auth provider",
   none: "no credential",
 };
 

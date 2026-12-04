@@ -70,20 +70,13 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
             initialValue={keepAlive}
             onChangeText={setKeepAlive}
           />
-          <SettingsAction
-            label={error ?? settings.saveError ?? "Save settings"}
-            actionLabel={settings.saving ? "Saving…" : "Save"}
-            disabled={settings.saving}
-            onPress={() => void save()}
-          />
         </SettingsCard>
-        {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
       </SettingsSection>
       <SettingsSection title="Kubernetes">
         <SettingsCard>
           <SettingsSwitch
             label="This host's Kubernetes in new sandbox hosts"
-            hint="Their VMs get kubectl and the chosen contexts, through a front on this host that keeps the credentials here. A repository can choose otherwise on its sandbox hosts' Kubernetes tab. Save to apply."
+            hint="Their VMs get kubectl and the chosen contexts, through a front on this host that keeps the credentials here. A repository can choose otherwise on its sandbox hosts' Kubernetes tab."
             value={kubeEnabled}
             onValueChange={setKubeEnabled}
           />
@@ -127,6 +120,15 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
         <Text style={muted}>{KUBE_CROSSES}</Text>
         <Text style={muted}>{KUBE_REQUIREMENTS.map((line) => `• ${line}`).join("\n")}</Text>
       </SettingsSection>
+      <SettingsCard>
+        <SettingsAction
+          label={error ?? settings.saveError ?? "Save settings"}
+          actionLabel={settings.saving ? "Saving…" : "Save"}
+          disabled={settings.saving}
+          onPress={() => void save()}
+        />
+      </SettingsCard>
+      {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
     </View>
   );
 }
