@@ -13,9 +13,11 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 Leaving the screen loses nothing; **Cancel** undoes a creation.
 
-**Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and four sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
+**Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and five sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Agents** (change the host's agents with **Recreate**, below), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
 
 Once the app has loaded the sidebar since the plugin started, a host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone.
+
+**Recreate** makes a host's VM again with other agents, or this release's newer versions, keeping its name, port, branch and staging clone; it also moves a host created before the catalog to the agents you choose. The VM's commits come into the staging clone first (refs only, nothing checked out; if a branch moved apart, nothing changes). The VM's uncommitted work, B's agents and history, and the host's own secrets are lost: the screen lists those secrets, and a key typed on an agent's card goes to the new VM.
 
 Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>` to the staging clone (shown in **Details**). Run `git fetch sandbox-<sandbox>` there, then fetch from the staging clone in your repository.
 
@@ -42,7 +44,7 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 
 ## Limits
 
-- Sandbox hosts run Claude Code and Codex; a host keeps the agents it was created with. No templates yet. Codex threads of old sandboxes are not imported.
+- Sandbox hosts run Claude Code and Codex; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
 - Kubernetes contexts are not available in sandbox hosts yet.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.

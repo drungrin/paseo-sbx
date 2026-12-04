@@ -8,12 +8,12 @@ import { killOnAbort } from "./sbx";
  * hook through it; `status` still runs the clean filters the repository's config defines, as the
  * user's own git does there.
  */
-export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<string | null> {
+export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
   return new Promise((resolve) => {
     const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
-      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...(env ? { env } : {}) },
       (error, stdout) => {
         release();
         resolve(error ? null : stdout.trim());
@@ -139,4 +139,54 @@ export async function cloneStaging(source: SourceInfo, branch: string, dest: str
     }
     added.add(remote.name);
   }
+}
+
+const NO_REF = "0".repeat(40);
+
+/**
+ * git for content that came from a VM: no global or system config (the user's aliases, hooks and
+ * filters stay out), no hooks, no fsmonitor. The repository's own config is the staging clone's,
+ * which the plugin and sbx write and the VM cannot change (it sees the clone read-only).
+ */
+function vmGit(env: NodeJS.ProcessEnv) {
+  const isolated = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  return (args: string[], timeoutMs?: number) => git(["-c", "core.hooksPath=/dev/null", ...args], timeoutMs, undefined, isolated);
+}
+
+/**
+ * Brings the commits of a sandbox's VM into its staging clone before the VM goes: fetches every
+ * branch of the VM from the remote sbx added (`sandbox-<name>`; `env` points sbx at its instance),
+ * then moves each local branch forward to the VM's, or creates it. Refs only: nothing is checked
+ * out, so no file from the VM is written on this host. A branch the VM moved apart from the clone's
+ * stops it before any branch moves. Returns the branches moved or created.
+ */
+export async function saveSandboxCommits(staging: string, sandbox: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const run = vmGit(env);
+  const remote = `sandbox-${sandbox}`;
+  const fetched = await run(["-C", staging, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, `+refs/heads/*:refs/remotes/${remote}/*`], 600_000);
+  if (fetched === null) throw new Error(`cannot fetch the VM's commits (git fetch ${remote} in ${staging})`);
+  const listed = (await run(["-C", staging, "for-each-ref", "--format=%(objectname) %(refname)", `refs/remotes/${remote}/`])) ?? "";
+  const moves: { branch: string; from: string; to: string }[] = [];
+  const apart: string[] = [];
+  for (const line of listed.split("\n").filter(Boolean)) {
+    const [to, ref] = line.split(" ");
+    const branch = ref.slice(`refs/remotes/${remote}/`.length);
+    if (branch === "HEAD") continue;
+    const from = (await run(["-C", staging, "rev-parse", "--verify", "-q", `refs/heads/${branch}^{commit}`])) || NO_REF;
+    if (from === to) continue;
+    if (from === NO_REF || (await run(["-C", staging, "merge-base", "--is-ancestor", from, to])) !== null) {
+      moves.push({ branch, from, to });
+    } else if ((await run(["-C", staging, "merge-base", "--is-ancestor", to, from])) === null) {
+      apart.push(branch);
+    }
+  }
+  if (apart.length > 0) {
+    throw new Error(`the VM's ${apart.join(", ")} moved apart from the staging clone's: bring them together in the VM, then try again`);
+  }
+  for (const { branch, from, to } of moves) {
+    if ((await run(["-C", staging, "update-ref", `refs/heads/${branch}`, to, from])) === null) {
+      throw new Error(`cannot move ${branch} in the staging clone to the VM's commit`);
+    }
+  }
+  return moves.map((move) => move.branch);
 }

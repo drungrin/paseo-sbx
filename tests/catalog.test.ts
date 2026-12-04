@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
 import { agentStates, credentialModes, guestProviders, mixOf } from "../server/hosts/agents";
 import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
-import { hostAgentsLine } from "../client/format";
+import { badKey, claudeBlocked, keyServices, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { hostAgentsLine, newerVersions, startingMix } from "../client/format";
 import { CATALOG, catalogAgent, knownMix, logoUri, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
@@ -148,6 +149,19 @@ describe("a host's agents as Details shows them", () => {
     expect(hostAgentsLine(old)).toBe("Claude (old base)");
   });
 
+  it("tells a host made with other pinned versions, and starts Recreate from its own agents", () => {
+    const codex = catalogAgent("codex")!;
+    const current = { workload: WORKLOAD.ref, mix: [{ id: "codex", ref: codex.ref, version: codex.version }] };
+    expect(newerVersions(current)).toBe(false);
+    expect(newerVersions({ ...current, mix: [{ id: "codex", ref: "docker.io/sbx/codex-mixin:0.1.0@sha256:0", version: "0.1.0" }] })).toBe(true);
+    expect(newerVersions({ ...current, workload: "docker.io/sbx/shell:1.0.0@sha256:0" })).toBe(true);
+    // An old-base host is told apart on its own: it has no catalog versions.
+    expect(newerVersions({ workload: null, mix: [] })).toBe(false);
+    expect(startingMix(current)).toEqual(["codex"]);
+    expect(startingMix({ workload: null, mix: [] })).toEqual(["claude"]);
+    expect(startingMix({ workload: WORKLOAD.ref, mix: [{ id: "muse", ref: "r", version: "1" }] })).toEqual(["claude"]);
+  });
+
   it("lists each agent with its version, and why one is off", () => {
     const codex = catalogAgent("codex")!;
     expect(
@@ -207,5 +221,39 @@ describe("credential bindings", () => {
     expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/bindings that are not an object/);
     // Nothing to approve: the file is not even read.
     expect(() => approveApiKeys(paths, [])).not.toThrow();
+  });
+});
+
+describe("the agent cards' credential rules", () => {
+  const listed = (gateway: boolean, gatewayError: string | null = null): AgentCredentials => ({ gateway, gatewayError, global: [], globalError: null } as AgentCredentials);
+  const both = ["claude", "codex"];
+
+  it("asks for Claude's key only without a gateway, also when the stored keys could not be checked", () => {
+    const rows: [AgentCredentials | undefined, readonly string[], string[]][] = [
+      [undefined, both, ["anthropic", "openai"]],
+      ["failed", both, ["anthropic", "openai"]],
+      [listed(true), both, ["openai"]],
+      [listed(false), both, ["anthropic", "openai"]],
+      [listed(true), ["claude"], []],
+      [listed(false), ["codex"], ["openai"]],
+    ];
+    for (const [credentials, mix, services] of rows) expect(keyServices(mix, credentials)).toEqual(services);
+  });
+
+  it("holds Create while Claude is chosen and its settings cannot be read", () => {
+    expect(claudeBlocked(["claude"], listed(false, "settings.json is not valid JSON"))).toBe(true);
+    expect(claudeBlocked(["codex"], listed(false, "settings.json is not valid JSON"))).toBe(false);
+    expect(claudeBlocked(both, listed(true))).toBe(false);
+    expect(claudeBlocked(both, "failed")).toBe(false);
+    expect(claudeBlocked(both, undefined)).toBe(false);
+  });
+
+  it("sends the chosen agents' typed keys only, and holds a key with a line break", () => {
+    const keys = { openai: " sk-o \n", anthropic: "sk-a", github: "x" };
+    expect(typedSecrets(["claude"], listed(true), keys)).toEqual([]);
+    expect(typedSecrets(both, listed(false), { openai: " sk-o ", anthropic: "" })).toEqual([{ service: "openai", value: "sk-o" }]);
+    expect(badKey(both, listed(false), { openai: "sk-o\nmore" })).toBe(true);
+    expect(badKey(["claude"], listed(false), { openai: "sk-o\nmore" })).toBe(false);
+    expect(badKey(both, listed(false), keys)).toBe(false);
   });
 });

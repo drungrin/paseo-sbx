@@ -1,4 +1,4 @@
-import { catalogAgent } from "../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, knownMix, WORKLOAD } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import type { Tone } from "./kit";
 
@@ -28,6 +28,18 @@ export function formatSize(bytes: number): string {
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Whether the catalog this release ships pins other versions than the host was made with. */
+export function newerVersions(record: Pick<HostRecord, "workload" | "mix">): boolean {
+  if (!record.workload) return false;
+  return record.workload !== WORKLOAD.ref || record.mix.some((entry) => catalogAgent(entry.id)?.ref !== entry.ref);
+}
+
+/** The agents Recreate starts from: the host's own (Claude for an old-base host), those still offered. */
+export function startingMix(record: Pick<HostRecord, "workload" | "mix">): string[] {
+  const own = record.workload ? knownMix(record.mix.map((entry) => entry.id)) : ["claude"];
+  return own.length > 0 ? own : [...DEFAULT_MIX];
 }
 
 /** A host's agents: each with its version, on or off with why; an old host's Claude workload. */

@@ -30,12 +30,25 @@ import { hostDetails, isPaseoPort, publishHostPort, unpublishHostPort } from "..
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
-import { cancelCreation, createHost, prepareHost, hostConnection, hostLabel, removeHost, removeSandbox, startHost, stopHost, type HostDeps, type HostsApi } from "../server/hosts/provision";
+import {
+  cancelCreation,
+  createHost,
+  prepareHost,
+  hostConnection,
+  hostLabel,
+  recreateHost,
+  removeHost,
+  removeSandbox,
+  startHost,
+  stopHost,
+  type HostDeps,
+  type HostsApi,
+} from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { bindingsFile } from "../server/hosts/bindings";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
-import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm } from "../server/hosts/staging";
+import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm, saveSandboxCommits } from "../server/hosts/staging";
 
 let root: string;
 let paths: HostPaths;
@@ -81,6 +94,8 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     workload: null,
     mix: [],
     agents: [],
+    memoryMiB: null,
+    cpus: null,
     registrationId: null,
     serverId: null,
     gatewayPlaceholder: null,
@@ -1079,6 +1094,43 @@ describe("staging clone", () => {
     expect(remoteUrlForVm("git@github.com:me/app.git")).toBe("git@github.com:me/app.git");
   });
 
+  it("brings a VM's commits into the staging clone by moving refs only, and stops on a branch moved apart", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const staging = join(root, "staging", "s");
+    await cloneStaging(await inspectSource(repo), "main", staging);
+    // The VM's clone, as sbx's `sandbox-<name>` remote reaches it.
+    const vm = join(root, "vm");
+    execFileSync("git", ["clone", "-q", staging, vm]);
+    const commit = (dir: string, file: string) => {
+      writeFileSync(join(dir, file), `${file}\n`);
+      gitRun(dir, "add", file);
+      gitRun(dir, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", file);
+      return gitRun(dir, "rev-parse", "HEAD");
+    };
+    const onMain = commit(vm, "a.txt");
+    gitRun(vm, "checkout", "-q", "-b", "feature");
+    const onFeature = commit(vm, "b.txt");
+    gitRun(staging, "remote", "add", "sandbox-s", vm);
+    expect((await saveSandboxCommits(staging, "s", process.env)).sort()).toEqual(["feature", "main"]);
+    expect(gitRun(staging, "rev-parse", "main")).toBe(onMain);
+    expect(gitRun(staging, "rev-parse", "feature")).toBe(onFeature);
+    // Nothing checked out: the clone's files are as they were.
+    expect(existsSync(join(staging, "a.txt"))).toBe(false);
+    // Again, with nothing new: nothing moves.
+    expect(await saveSandboxCommits(staging, "s", process.env)).toEqual([]);
+    // A branch the VM rewrote stops it, before any branch moves.
+    gitRun(vm, "checkout", "-q", "main");
+    commit(vm, "c.txt");
+    gitRun(vm, "checkout", "-q", "feature");
+    gitRun(vm, "reset", "-q", "--hard", "HEAD~1");
+    commit(vm, "d.txt");
+    await expect(saveSandboxCommits(staging, "s", process.env)).rejects.toThrow(/feature moved apart/);
+    expect(gitRun(staging, "rev-parse", "main")).toBe(onMain);
+    // No remote (a VM sbx no longer has): it cannot tell, and says so.
+    gitRun(staging, "remote", "remove", "sandbox-s");
+    await expect(saveSandboxCommits(staging, "s", process.env)).rejects.toThrow(/cannot fetch the VM's commits/);
+  });
+
   it("tells network remotes from local paths", () => {
     expect(isNetworkUrl("https://github.com/a/b.git")).toBe(true);
     expect(isNetworkUrl("git@github.com:a/b.git")).toBe(true);
@@ -1990,6 +2042,126 @@ exec "${realGit}" "$@"
     expect(daemons.start.mock.calls[0][0].name).toBe("paseo-host-b-0000000b");
   });
 
+  describe("Recreate", () => {
+    let vm: string;
+    let listed: object[];
+
+    beforeEach(() => {
+      inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+      listed = [];
+      const base = deps.run;
+      deps.run = async (args, options) => {
+        if (args[0] === "ls" && args[1] === "--json") {
+          calls.push(args);
+          return ok(JSON.stringify(listed));
+        }
+        return base(args, options);
+      };
+    });
+
+    /** A Claude host, with its VM's clone a commit ahead of the staging clone. */
+    async function hostWithWork() {
+      const created = await createHost(deps, hostsApi, { source: repo });
+      const { name, staging } = created.record;
+      vm = join(root, "vm");
+      execFileSync("git", ["clone", "-q", staging, vm]);
+      writeFileSync(join(vm, "work.txt"), "from the VM\n");
+      gitRun(vm, "add", "work.txt");
+      gitRun(vm, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work");
+      gitRun(staging, "remote", "add", `sandbox-${name}`, vm);
+      listed = [{ name, status: "running", memory_mib: 4096, cpus: 2, ports: [] }];
+      calls = [];
+      hostsApi.added.length = 0;
+      daemons.start.mockClear();
+      return created.record;
+    }
+
+    it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
+      const before = await hostWithWork();
+      credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\n";
+      const after = await recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets: [{ service: "openai", value: "sk-test-2" }] });
+      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      const verbs = calls.map((args) => args.slice(0, 2).join(" "));
+      // The old VM goes before the new one's secret is stored (it would take it along), then the new VM.
+      expect(verbs.indexOf("rm -f")).toBeLessThan(verbs.indexOf("secret set"));
+      expect(verbs.indexOf("secret set")).toBeLessThan(verbs.indexOf("create --clone"));
+      const create = calls.find((args) => args[0] === "create")!;
+      expect(create).toEqual(expect.arrayContaining(["--name", before.name, "-p", `127.0.0.1:${before.port}:6767`, "--memory", "4096m", "--cpus", "2"]));
+      expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("codex")!.ref]);
+      expect(create.slice(-3)).toEqual([WORKLOAD.ref, before.staging, `${paths.paseoRuntime}:ro`]);
+      expect(calls.flat()).not.toContain("sk-test-2");
+      expect(hostsApi.removed).toEqual(["hst_1"]);
+      expect(hostsApi.added).toHaveLength(1);
+      expect(after).toMatchObject({
+        name: before.name,
+        port: before.port,
+        staging: before.staging,
+        state: "active",
+        step: null,
+        error: null,
+        mix: [{ id: "codex", ref: catalogAgent("codex")!.ref, version: catalogAgent("codex")!.version }],
+        agents: [{ id: "codex", enabled: true, reason: null }],
+        gatewayPlaceholder: null,
+        gatewayRule: null,
+        memoryMiB: 4096,
+        cpus: 2,
+        workspaceId: "ws_1",
+      });
+      expect(guestConfig?.agents?.providers).toMatchObject({ codex: { enabled: true }, claude: { enabled: false } });
+    });
+
+    it("moves an old-base host to the shell workload", async () => {
+      const before = await hostWithWork();
+      writeRecord(paths, { ...readRecord(paths, before.name)!, workload: null, mix: [], agents: [] });
+      const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(after).toMatchObject({ workload: WORKLOAD.ref, mix: [{ id: "claude" }], agents: [{ id: "claude", enabled: true }], state: "active" });
+      expect(after.gatewayPlaceholder).toBe("sbx-cs-PH1");
+    });
+
+    it("changes nothing when the VM's commits cannot be brought in", async () => {
+      const before = await hostWithWork();
+      // The staging clone moved on its own: the VM's main is apart from it.
+      writeFileSync(join(before.staging, "other.txt"), "x\n");
+      gitRun(before.staging, "add", "other.txt");
+      gitRun(before.staging, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "other");
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["codex"] })).rejects.toThrow(/Nothing was changed: .*main moved apart/);
+      expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
+      expect(hostsApi.removed).toEqual([]);
+      expect(daemons.start).toHaveBeenCalledOnce();
+      expect(readRecord(paths, before.name)).toMatchObject({ state: "active", mix: before.mix, error: null });
+    });
+
+    it("leaves a failed host with its staging clone when the new VM cannot be built, and Recreate builds it later", async () => {
+      const before = await hostWithWork();
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "create" ? { code: 1, stdout: "", stderr: "no space left" } : base(args, options));
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets: [{ service: "openai", value: "sk-test-3" }] })).rejects.toThrow(
+        /Recreate failed: sbx create failed .*no space left.*Recreate again, or Remove/,
+      );
+      const failed = readRecord(paths, before.name)!;
+      expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null });
+      expect(existsSync(before.staging)).toBe(true);
+      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      // Its new secret went again with the undo.
+      expect(calls).toContainEqual(["secret", "rm", "openai", "--sandbox", before.name, "-f"]);
+      // sbx has no VM for it now: nothing to bring in, Recreate builds it.
+      deps.run = base;
+      listed = [];
+      const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2 });
+    });
+
+    it("refuses while it is being created, or without its staging clone", async () => {
+      const before = await hostWithWork();
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "provisioning" });
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/being created/);
+      writeRecord(paths, { ...readRecord(paths, before.name)!, state: "active" });
+      rmSync(before.staging, { recursive: true, force: true });
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/staging clone .* is gone/);
+      expect(calls.some((args) => args[0] === "rm")).toBe(false);
+    });
+  });
+
   describe("observer", () => {
     function observe(activity: Record<string, HostActivity | Error>, keepAlive = 30) {
       const stops: Array<[string, string]> = [];
@@ -2540,6 +2712,7 @@ exec "${realGit}" "$@"
       "hosts.reconcile",
       "hosts.start",
       "hosts.stop",
+      "hosts.recreate",
       "hosts.network",
       "hosts.details",
       "hosts.port-publish",

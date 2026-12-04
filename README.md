@@ -43,10 +43,11 @@ A sidebar item beside Paseo's own New workspace.
 
 A second sidebar item, for every sandbox host of this daemon.
 
-- **In progress**: creations under way, with their step and **Cancel**, and failed ones, with **Remove** for what is left.
+- **In progress**: creations and Recreates under way, with their step and **Cancel**, and failed ones, with **Details** (where **Recreate** builds a failed Recreate's host again) and **Remove** for what is left.
 - **Hosts**: each sandbox host with its state (running, stopped, archived), **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**.
-- **Details**: the host's state, memory and CPUs, its agents (each with its version, on or off and why; a host created before the catalog shows "Claude (old base)"), image, the disk it adds on this host (its files' changes and its Docker volume), its sandbox name, staging clone and Paseo port, and four sections:
+- **Details**: the host's state, memory and CPUs, its agents (each with its version, on or off and why; a host created before the catalog shows "Claude (old base)"), "Newer versions available" when this release pins other versions than it was made with, image, the disk it adds on this host (its files' changes and its Docker volume), its sandbox name, staging clone and Paseo port, and five sections:
   - **Ports**: Paseo's own connection, which stays, and the ports you publish: a VM port on `127.0.0.1:<port you pick>` of this host, with **Open** and **Unpublish**.
+  - **Agents**: the same agent cards as New sandbox workspace, to change the host's agents with **Recreate** (see [Recreate](#recreate)).
   - **Network**: the destinations the VM may reach, by where each comes from (the agents' kits, the Claude gateway, the repository), **Allow a destination**, **Test access**, and what the VM tried to reach and was blocked, with **Allow**.
   - **MCP**: the MCP servers registered for sandbox hosts, each on or off for the repository, whether it is loaded, and **Register a server**.
   - **Secrets**: the secrets that apply to the host (its own and the instance's global ones, by name), and a form to store one for this sandbox only.
@@ -152,11 +153,21 @@ There are no other mounts: your home, your Claude config and your other projects
 - **A destination the agent needs** shows under **Blocked** in **Network**, with **Allow**, which adds it to the repository's rules. Never allow your Paseo daemon's port or a whole host address: the VM could then reach this host.
 - **Where an agent's login comes from**: see [Agents and their credentials](#agents-and-their-credentials).
 
+## Recreate
+
+A host's agents are fixed when its VM is made. **Recreate**, in a host's **Agents**, makes the VM again with the agents chosen there, at this release's versions; it also moves a host created before the catalog ("Claude (old base)") to the `shell` workload. It keeps the host's name, port, repository, branch, memory and CPUs, and staging clone, and your repository's choice for new sandboxes does not change.
+
+1. B stops, and the VM's commits come into the staging clone: every branch of the VM is fetched from `sandbox-<sandbox>`, and each branch of the staging clone moves forward to the VM's (or is created). Only refs move: nothing is checked out, and git runs without your global config or any hook. If the fetch fails, or a branch there moved apart from the VM's, nothing changes and B starts again.
+2. B's registration and the VM go, and with the VM its uncommitted work, B's agents and their history, and the host's own secrets. The screen lists those secrets by name: type a key again on its agent's card to give it to the new VM.
+3. The VM is made again from the staging clone, as at creation: the Claude gateway (with Claude), the repository's MCP servers and network rules, B with its agents on or off, and its workspace. The ports the host had published are published again.
+
+If step 3 fails, or you **Cancel** it, what it made is taken away and the host is left failed, with its staging clone and the VM's commits in it: **Recreate** again from its **Details**, or **Remove** it.
+
 ## Agents and their credentials
 
 - **Claude Code**: with a Claude gateway in your Claude settings whose token is in `env.ANTHROPIC_AUTH_TOKEN` (or that takes none), nothing more is needed. A key in `env.ANTHROPIC_API_KEY` or an `apiKeyHelper` does not reach the VM: give the gateway's token in `env.ANTHROPIC_AUTH_TOKEN`. Without a gateway, it uses an `anthropic` key: a global one of the sandbox hosts' instance, or one typed on its card for this sandbox only.
 - **Codex**: an `openai` API key, global or typed on its card. ChatGPT sign-in is not offered yet.
-- **Decided at creation.** sbx gives an agent its key only if it is stored when the VM is created, and the agent's kit sets it up for that once. An agent without one is installed and turned off in B, so that no agent offers a sign-in inside the VM; a key stored later does not turn it on. Store the key and create a new sandbox workspace.
+- **Decided at creation.** sbx gives an agent its key only if it is stored when the VM is created, and the agent's kit sets it up for that once. An agent without one is installed and turned off in B, so that no agent offers a sign-in inside the VM; a key stored later does not turn it on. Type the key on the agent's card (or store it globally), then **Recreate** the host or create a new sandbox workspace.
 - **Approving the key's domains (provisional).** sbx injects a key only into domains a binding in its instance's `credentials.yaml` approves. Choosing an agent on New sandbox workspace is that approval: the plugin writes the binding for the agent's service with exactly the domains its catalog entry lists (`api.openai.com` and `openai.com` for Codex; `api.anthropic.com` and `mcp-proxy.anthropic.com` for Claude without a gateway), replacing what was there for that service. This stands in until approvals get their own screen.
 
 ## Upgrading from the old model
@@ -188,7 +199,8 @@ Versions before sandbox hosts (0.3.x) ran each agent through providers of their 
 
 ## Limits
 
-- Two agents, Claude Code and Codex. A host keeps the agents (and versions) it was created with: to change them, create a new sandbox workspace. Hosts created before the catalog keep sbx's Claude workload. No templates yet.
+- Two agents, Claude Code and Codex. A host keeps the agents (and versions) it was created with until you **Recreate** it, which loses the VM's uncommitted work, B's agents and history, and the host's own secrets. Hosts created before the catalog keep sbx's Claude workload until then. No templates yet.
+- The native app shows each agent's initial instead of its logo (its images do not draw SVG).
 - Kubernetes contexts are not available in sandbox hosts yet; their settings are kept for when they are.
 - Removed and stopped sandbox hosts stay in the app as offline hosts with a History banner until you remove them there, and a host keeps the label it had when the app first saw it ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Each running sandbox host is a VM with its own memory, and its disks are files on this host that grow as it writes: **Remove** gives the space back. **Details** shows what each takes.

@@ -17,6 +17,7 @@ import {
   listHostsRpc,
   publishHostPortRpc,
   reconcileHostsRpc,
+  recreateHostRpc,
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
@@ -37,7 +38,18 @@ import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpaw
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
 import { syncPaseoRuntime } from "./paseo-install";
-import { cancelCreation, createHost, isCreating, prepareHost, removeHost, resumeHosts, startHost, stopHost, type HostDeps } from "./provision";
+import {
+  cancelCreation,
+  createHost,
+  isCreating,
+  prepareHost,
+  recreateHost,
+  removeHost,
+  resumeHosts,
+  startHost,
+  stopHost,
+  type HostDeps,
+} from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
@@ -151,6 +163,14 @@ export function registerHostHandlers(
     return runOperation("stop-host", checkedName(name), async () => {
       const record = await stopHost(deps, paseo.hosts, name);
       return { name: record.name };
+    });
+  });
+  // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
+  server.handle(recreateHostRpc, async ({ name, agents, secrets }, { paseo }) => {
+    observer.attach(paseo.hosts);
+    return runOperation("recreate-host", checkedName(name), async () => {
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets });
+      return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
   server.handle(hostNetworkRpc, async ({ name }) => {
