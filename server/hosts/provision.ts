@@ -12,6 +12,7 @@ import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
 import { installKube, removeKubeToken, type KubeFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
+import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
@@ -399,6 +400,7 @@ export async function createHost(
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
   const access = input.kubeAccess ? await deps.fronts.validateAccess(input.kubeAccess) : null;
+  await requireSbxVersion(deps.run);
   // Each creation gets a new name (random suffix): two of the same repository, on the same branch
   // or not, are two sandboxes, by design.
   const controller = new AbortController();
@@ -594,6 +596,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   checkSecrets(mix, gateway !== null, secrets);
   const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
   const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
+  await requireSbxVersion(deps.run);
   await instanceReady();
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
@@ -742,7 +745,9 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
-  // No VM starts before plugin start has secured the instance (`applyInstanceSettings`).
+  // No VM starts with an sbx older than the plugin's minimum, nor before plugin start has secured
+  // the instance (`applyInstanceSettings`).
+  await requireSbxVersion(deps.run);
   await instanceReady();
   const wasRunning = deps.daemons.isRunning(name);
   const registrationId = record.registrationId;

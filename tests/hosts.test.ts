@@ -1500,6 +1500,21 @@ describe("provisioning", () => {
     return calls.find((args) => args[0] === "create")![3];
   }
 
+  it("refuses to create or recreate with an sbx older than the plugin's minimum, before anything is made", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : base(args, options));
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/needs sbx 0\.55\.0 or later; this host has 0\.54\.1/);
+    expect(calls.filter((args) => args[0] !== "version")).toEqual([]);
+    expect(listRecords(paths)).toEqual([]);
+    deps.run = base;
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo });
+    deps.run = async (args, options) => (args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : base(args, options));
+    const before = calls.length;
+    await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] })).rejects.toThrow(/needs sbx 0\.55\.0/);
+    expect(calls.slice(before).filter((args) => args[0] !== "version")).toEqual([]);
+  });
+
   it("creates, verifies, starts and registers a sandbox host", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const created = await createHost(deps, hostsApi, { source: repo, memoryMiB: 2048 });
@@ -1847,7 +1862,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings")).toEqual([]);
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings" && args[0] !== "version")).toEqual([]);
     } finally {
       process.env.PATH = path;
     }
@@ -1945,6 +1960,14 @@ exec "${realGit}" "$@"
     await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/did not answer/);
     expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
     expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "stopped", error: expect.stringContaining("did not answer") });
+  });
+
+  it("refuses to start a host with an sbx older than the plugin's minimum", async () => {
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    const prior = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? { code: 0, stdout: "sbx version v0.54.1 4bec4a5 (build 1)\n", stderr: "" } : prior(args, options));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow("This plugin needs sbx 0.55.0 or later; this host has 0.54.1. Update sbx.");
+    expect(daemons.start).not.toHaveBeenCalled();
   });
 
   it("stops a host: its VM, B and registration, keeping its workspace", async () => {
@@ -2568,6 +2591,20 @@ exec "${realGit}" "$@"
     expect(calls.filter((args) => args[0] === "daemon")).toEqual([["daemon", "restart"]]);
   });
 
+  it("holds the hosts back on an sbx older than the minimum, then brings them up once it is updated", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let version = "v0.54.1";
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? ok(`sbx version ${version} 4bec4a5 (build 1)\n`) : base(args, options));
+    await bringUpHosts(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBe("this host was not started: This plugin needs sbx 0.55.0 or later; this host has 0.54.1. Update sbx.");
+    version = "v0.55.0";
+    await bringUpHosts(deps);
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBeNull();
+  });
+
   it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
     let secure!: () => void;
     setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));
@@ -2583,7 +2620,7 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, prepared.name)).toBeNull();
     expect(cancelCreation(prepared.name)).toBe(true);
     await expect(creation).rejects.toThrow(/Cancelled/);
-    expect(calls.filter((args) => args[0] !== "settings")).toEqual([]);
+    expect(calls.filter((args) => args[0] !== "settings" && args[0] !== "version")).toEqual([]);
     secure();
     await starting;
     expect(started).toBe(true);
@@ -2717,6 +2754,7 @@ exec "${realGit}" "$@"
     let lsFails: string | null = null;
     const base = deps.run;
     deps.run = async (args, options) => {
+      if (args[0] === "version") return ok("sbx version v0.56.0 abc (build 1)\n");
       if (args[0] === "ls") {
         if (lsFails) return { code: 1, stdout: "", stderr: lsFails };
         return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" };
@@ -2734,7 +2772,7 @@ exec "${realGit}" "$@"
     );
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null, sbx: { version: "0.56.0", state: "unvalidated" } });
 
     const shown = handlers.get("hosts.docker-sign-in")!({}, {});
     login.stdout.emit("data", Buffer.from("Your one-time device confirmation code is: ABCD-EF12\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n"));
@@ -2743,9 +2781,13 @@ exec "${realGit}" "$@"
     login.emit("close", 0);
     await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
     expect(instanceSecured()).toBe(true);
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" } });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" }, sbx: { version: "0.56.0", state: "unvalidated" } });
     lsFails = "connection refused";
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: null, problem: expect.stringMatching(/connection refused/) });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({
+      signedIn: null,
+      problem: expect.stringMatching(/connection refused/),
+      sbx: { version: "0.56.0", state: "unvalidated" },
+    });
   });
 
   it("shares one securing between two bring-ups at once (one stop, one sandboxd restart)", async () => {

@@ -53,6 +53,8 @@ import {
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
+import { sbxVersionMessage } from "../../shared/sbx-version";
+import { readSbxVersion } from "./sbx-version";
 import { syncPaseoRuntime } from "./paseo-install";
 import {
   cancelCreation,
@@ -93,10 +95,13 @@ export function registerHostHandlers(
   server.handle(getOperationRpc, ({ id }) => getOperation(id));
   server.handle(dockerStatusRpc, async () => {
     const signIn = dockerSignInView();
+    // Read alongside the sign-in check (it never rejects), not before it.
+    const sbxRead = readSbxVersion(deps.run);
     try {
-      return { signedIn: await dockerSignedIn(deps.run), problem: null, signIn };
+      const signedIn = await dockerSignedIn(deps.run);
+      return { signedIn, problem: null, signIn, sbx: await sbxRead };
     } catch (error) {
-      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn };
+      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn, sbx: await sbxRead };
     }
   });
   // Signed in, the instance is secured again and the hosts it held back start. A sign-in confirmed
@@ -336,6 +341,20 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
 }
 
 const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
+const OLD_SBX = "this host was not started: ";
+
+/** Shown with each active host whose B a bring-up held back; its next Start (or bring-up) tries again. */
+function holdBack(deps: HostDeps, why: string): void {
+  for (const record of listRecords(deps.paths)) {
+    if (record.state === "active") {
+      try {
+        updateRecord(deps.paths, record.name, { error: why });
+      } catch {
+        // the warning the caller logs still says it
+      }
+    }
+  }
+}
 
 let securing: Promise<boolean> | null = null;
 
@@ -380,17 +399,15 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
     if (await secured) console.warn("[paseo-sbx] the sandbox instance's settings were applied and sandboxd restarted");
   } catch (error) {
     // Shown with each host: its VM may be stopped and its B is not started; Start tries again.
-    const why = NOT_STARTED + (error instanceof Error ? error.message : String(error));
-    for (const record of listRecords(deps.paths)) {
-      if (record.state === "active") {
-        try {
-          updateRecord(deps.paths, record.name, { error: why });
-        } catch {
-          // the warning below still says it
-        }
-      }
-    }
+    holdBack(deps, NOT_STARTED + (error instanceof Error ? error.message : String(error)));
     console.warn(`[paseo-sbx] securing the sandbox instance, sandbox hosts not started: ${error instanceof Error ? error.message : error}`);
+    return;
+  }
+  // Nor on an sbx older than the plugin's minimum, as Start refuses.
+  const sbx = await readSbxVersion(deps.run);
+  if (sbx.state === "unsupported") {
+    holdBack(deps, OLD_SBX + sbxVersionMessage(sbx.version));
+    console.warn(`[paseo-sbx] ${sbxVersionMessage(sbx.version)} Sandbox hosts not started.`);
     return;
   }
   try {
@@ -403,7 +420,7 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
   for (const record of listRecords(deps.paths)) {
     try {
       // The reason an earlier bring-up gave no longer holds.
-      const current = record.error?.startsWith(NOT_STARTED) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      const current = record.error?.startsWith(NOT_STARTED) || record.error?.startsWith(OLD_SBX) ? updateRecord(deps.paths, record.name, { error: null }) : record;
       resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);
