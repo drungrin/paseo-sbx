@@ -3305,7 +3305,7 @@ exec "${realGit}" "$@"
       const refused: [Parameters<typeof createHost>[2], RegExp][] = [
         [{ source: multi, mode: "direct", branch: "main" }, /choose no branch/],
         [{ source: multi, mode: "direct", newBranch: "x" }, /choose no branch/],
-        [{ source: repo, mounts: [{ path: join(root, "plugin-link") }] }, /is inside the plugin's state/],
+        [{ source: repo, mounts: [{ path: join(root, "plugin-link") }] }, /is the plugin's state/],
         [{ source: app, mounts: [{ path: join(root, "project") }] }, /holds the workspace folder .* such as \.env/],
         [{ source: multi, mode: "direct", mounts: [{ path: libs, target: "/home/agent/.paseo/libs" }] }, /empties it/],
         [{ source: join(root, "home"), mode: "direct" }, /your home folder/],

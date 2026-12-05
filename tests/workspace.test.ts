@@ -108,7 +108,9 @@ describe("folders a VM gets (checkFolder)", () => {
   it("is not fooled by a symlink into a forbidden folder", () => {
     const hosts = dir("state", "paseo-sbx", "hosts");
     symlinkSync(hosts, join(root, "innocent"));
-    expect(() => checkFolder(join(root, "innocent"), paths)).toThrow(/is inside the plugin's state/);
+    expect(() => checkFolder(join(root, "innocent"), paths)).toThrow(/is the plugin's state/);
+    symlinkSync(dir("state", "paseo-sbx", "hosts", "staging"), join(root, "innocent-staging"));
+    expect(() => checkFolder(join(root, "innocent-staging"), paths)).toThrow(/is inside the plugin's state/);
   });
 
   it("compares with the forbidden folders' canonical paths, when they are reached through a symlink", () => {

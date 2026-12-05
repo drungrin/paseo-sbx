@@ -52,7 +52,8 @@ export function checkFolder(raw: string, paths: HostPaths): string {
   if (real === canonicalPath(paths.home)) throw new Error(`${raw} is your home folder: choose a folder inside it`);
   for (const root of forbiddenRoots(paths)) {
     if (overlaps(real, root.path)) {
-      throw new Error(`${raw} ${isInside(real, root.path) ? "is inside" : "holds"} ${root.what} (${root.path}): no sandbox may reach it`);
+      const where = real === root.path ? "is" : isInside(real, root.path) ? "is inside" : "holds";
+      throw new Error(`${raw} ${where} ${root.what} (${root.path}): no sandbox may reach it`);
     }
   }
   return real;
