@@ -125,7 +125,13 @@ function placeCopy(paths: HostPaths, name: string, skill: string, src: string): 
       old = scratch(paths, name, skill, ".old");
       renameSync(dst, old);
     }
-    renameSync(fresh, dst);
+    try {
+      renameSync(fresh, dst);
+    } catch (error) {
+      // The last copy goes back: the skill stays whole rather than gone.
+      if (old) renameSync(old, dst);
+      throw error;
+    }
     if (old) rmSync(old, { recursive: true, force: true });
   } finally {
     rmSync(fresh, { recursive: true, force: true });
@@ -264,18 +270,18 @@ export async function setHostSkills(
     throw new Error(`sandbox host ${name} is ${record.state}: its skills change once it is made`);
   }
   if (record.skills === null) throw new Error(`${name} was made before per-sandbox skills and sees the whole library: Recreate it to choose its skills`);
-  const chosen = await checkSkills(deps.run, skills);
-  const updated = updateRecord(deps.paths, name, { skills: chosen });
+  // Checked and recorded between library changes: a skill removed meanwhile is not recorded.
+  const updated = await libraryTurn(async () => updateRecord(deps.paths, name, { skills: await checkSkills(deps.run, skills) }));
   // The choice is recorded: a copy that fails is kept for its screen (`skillsSyncError`) and retried at Start.
   await syncSkills(deps, name).catch(() => undefined);
   return updated;
 }
 
-/** The hosts that chose a skill, by name and title. */
-function usersOf(paths: HostPaths, skill: string): { name: string; title: string }[] {
+/** The hosts that chose a skill, by name and title, with their state. */
+function usersOf(paths: HostPaths, skill: string): { name: string; title: string; state: HostRecord["state"] }[] {
   return listRecords(paths)
     .filter((record) => record.skills?.includes(skill))
-    .map((record) => ({ name: record.name, title: hostTitle(record.source, record.branch) }));
+    .map((record) => ({ name: record.name, title: hostTitle(record.source, record.branch), state: record.state }));
 }
 
 export interface LibraryView {
@@ -288,7 +294,11 @@ export interface LibraryView {
 export async function libraryView(deps: { paths: HostPaths; run: SbxRunner }): Promise<LibraryView> {
   try {
     const lib = await readLibrary(deps.run);
-    return { store: lib.store, skills: lib.skills.map((skill) => ({ name: skill, hosts: usersOf(deps.paths, skill) })), error: null };
+    return {
+      store: lib.store,
+      skills: lib.skills.map((skill) => ({ name: skill, hosts: usersOf(deps.paths, skill).map(({ name, title }) => ({ name, title })) })),
+      error: null,
+    };
   } catch (error) {
     return { store: null, skills: [], error: error instanceof Error ? error.message : String(error) };
   }
@@ -351,7 +361,12 @@ export async function removeSkill(deps: { paths: HostPaths; run: SbxRunner }, sk
   await libraryTurn(async () => {
     const users = usersOf(deps.paths, skill);
     if (users.length > 0) {
-      throw new Error(`${skill} is chosen for ${users.map((user) => `${user.title} (${user.name})`).join(", ")}: drop it there first`);
+      const named = users.map((user) =>
+        user.state === "active" || user.state === "stopped" || user.state === "archived"
+          ? `${user.title} (${user.name})`
+          : `${user.title} (${user.name}), which is ${user.state}: remove or recreate it`,
+      );
+      throw new Error(`${skill} is chosen for ${named.join("; ")}: drop it there first`);
     }
     await sbxOk(deps.run, ["skills", "rm", "--no-input", "--force", skill], `sbx skills rm ${skill}`);
   });

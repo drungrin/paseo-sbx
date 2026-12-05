@@ -186,7 +186,7 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
             <HelperText>
-              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, repository MCP servers, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
+              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, its own MCP servers and skills, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
             </HelperText>
           </View>
         </View>

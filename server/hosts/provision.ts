@@ -186,7 +186,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
   // Its MCP servers and skills are read from sbx: not from one older than the plugin's minimum.
   await requireSbxVersion(deps.run);
   const mcp = await chooseMcp(deps, name, input.mcp ?? null, () => deps.mcpServers(repository));
-  const skills = await chooseSkills(deps.run, name, input.skills ?? null);
+  const skills = await chooseSkills(deps.run, input.skills ?? null);
   return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, skills };
 }
 
@@ -225,15 +225,14 @@ export async function chooseMcp(
 /**
  * A new sandbox's skills: the ones given, each in the library (else refused, named); without them,
  * every skill the library has now, as sandboxes saw before they had their own. A library sbx cannot
- * read then gives none, logged: a creation does not hang on an experimental sbx command.
+ * read then refuses the creation, with why, rather than make a sandbox with none.
  */
-async function chooseSkills(run: SbxRunner, name: string, given: readonly string[] | null): Promise<string[]> {
+async function chooseSkills(run: SbxRunner, given: readonly string[] | null): Promise<string[]> {
   if (given) return checkSkills(run, given);
   try {
     return (await readLibrary(run)).skills;
   } catch (error) {
-    console.warn(`[paseo-sbx] ${name}: reading the skills library, the sandbox gets no skills: ${message(error)}`);
-    return [];
+    throw new Error(`the skills library cannot be read, so the sandbox would get none of its skills: ${message(error)}`);
   }
 }
 
@@ -414,13 +413,11 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   }
 
   // Its own skills folder, mounted read-only where its agents read skills: the VM is made without
-  // sbx's store (`--skills off`). A copy that fails stays with the host's skills, retried at Start.
-  step("Copying its skills");
-  await syncSkills(deps, name).catch((error: unknown) => {
-    console.warn(`[paseo-sbx] ${name}: copying its skills: ${message(error)}`);
-  });
+  // sbx's store (`--skills off`). The folder must exist for the mount; the copies follow as soon as
+  // the library is free (a running `sbx skills add` may hold it for minutes), live in the VM.
   const skills = skillsDir(deps.paths, name);
   mkdirSync(skills, { recursive: true, mode: 0o700 });
+  void refreshHostSkills(deps, readRecord(deps.paths, name)!);
 
   step("Creating the VM");
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
@@ -564,8 +561,8 @@ async function catchUp(deps: HostDeps, name: string, repository: string, rules: 
  * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
  * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
  * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
- * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP
- * servers as its fixed set, the host front's key and network rule, B started with a fresh home and
+ * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, its own skills folder and its
+ * MCP servers (given, or the repository's pre-selection) as its fixed set, the host front's key and network rule, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the workspace folder. The record
  * shows the current step. A failed or cancelled step undoes the earlier ones and drops the record;
  * if part of the undo fails, the record stays as failed so Remove can finish it. The source folder
@@ -854,9 +851,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
-  // Its own servers, as recorded, unless new ones are given (checked as at creation).
-  const mcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : record.mcp;
-  const skills = await recreatedSkills(deps.run, record, input.skills ?? null);
+  // New servers or skills given are checked as at creation; a host from before per-sandbox skills
+  // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
+  const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
+  const givenSkills = input.skills || record.skills === null ? await recreatedSkills(deps.run, record, input.skills ?? null) : null;
 
   // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
@@ -866,6 +864,11 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     // 1. Its commits, while nothing is lost yet.
     const listed = await listedSandbox(deps.run, name);
     updateRecord(deps.paths, name, { state: "provisioning", step: CAPTURING_COMMITS, recreating: true });
+    // As they are now: a change made in its MCP or Skills tab while Recreate got ready counts, and none
+    // is taken from here on (they refuse a host being made).
+    const kept = readRecord(deps.paths, name) ?? record;
+    const mcp = givenMcp ?? kept.mcp;
+    const skills = givenSkills ?? kept.skills ?? [];
     deps.daemons.stop(name);
     if (listed && record.mode === "clone" && record.staging) {
       // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
@@ -1021,9 +1024,9 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   // the instance (`applyInstanceSettings`).
   await requireSbxVersion(deps.run);
   await instanceReady();
-  // Its skills as the library has them now (changes made while the plugin was down); a failure stays
-  // with its skills and does not keep it down.
-  await refreshHostSkills(deps, record);
+  // Its skills as the library has them now (changes made while the plugin was down), live in the VM
+  // once the library is free: neither a failure nor a library change under way keeps it down.
+  void refreshHostSkills(deps, record);
   const wasRunning = deps.daemons.isRunning(name);
   const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;
@@ -1143,7 +1146,7 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
   return stopped;
 }
 
-/** Refreshes a host's own skills folder before its VM starts; a failure is logged and kept for its screen. */
+/** Refreshes a host's own skills folder (its VM sees it live); a failure is logged and kept for its screen. Never rejects. */
 export async function refreshHostSkills(deps: Pick<HostDeps, "paths" | "run">, record: HostRecord): Promise<void> {
   if (record.skills === null) return;
   await syncSkills(deps, record.name).catch((error: unknown) => {

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
 import { GUEST_SKILL_DIRS } from "../shared/workspace";
+import { addSkills, syncSkills } from "../server/hosts/skills";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
@@ -749,6 +750,9 @@ describe("MCP", () => {
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
     writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"] }));
     await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/turned on for a\/main \(paseo-host-a-000000aa\)/);
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"], state: "failed" }));
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/which is failed: remove or recreate it/);
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"] }));
     expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
     writeRecord(paths, record({ name: A, source: "/src/a", mcp: [], mcpLoaded: ["exa"] }));
     await removeHostMcp({ paths, run }, "exa");
@@ -2021,23 +2025,35 @@ describe("provisioning", () => {
     expect(listRecords(paths)).toEqual([]);
   });
 
-  it("refreshes a host's skills before Start and before plugin start brings its B up, and Remove takes its folder", async () => {
+  it("refreshes a host's skills at Start and plugin start without waiting for the library, and Remove takes its folder", async () => {
     librarySkill("one", "v1");
     const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
     mkdirSync(staging, { recursive: true });
     writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", state: "stopped", skills: ["one"] }));
-    let copiedBeforeStart: string | null = null;
-    daemons.start.mockImplementation(() => {
-      copiedBeforeStart = readFileSync(join(paths.root, "skills", "paseo-host-app-0123abcd", "one", "SKILL.md"), "utf8");
-    });
+    const copy = () => readFileSync(join(paths.root, "skills", "paseo-host-app-0123abcd", "one", "SKILL.md"), "utf8");
     await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
-    expect(copiedBeforeStart).toBe("v1");
+    // Queued behind the refresh Start set off.
+    await syncSkills(deps, "paseo-host-app-0123abcd");
+    expect(copy()).toBe("v1");
     librarySkill("one", "v2");
     await bringUpHosts(deps);
-    expect(copiedBeforeStart).toBe("v2");
+    await syncSkills(deps, "paseo-host-app-0123abcd");
+    expect(copy()).toBe("v2");
+    // A library change under way (a slow `sbx skills add`) does not hold Start.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const run = deps.run;
+    deps.run = async (args, options) => (args[0] === "skills" && args[1] === "add" ? (await held, ok()) : run(args, options));
+    const adding = addSkills(deps, { repository: "owner/repo" });
+    await stopHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).resolves.toMatchObject({ state: "active" });
+    release();
+    await adding;
+    deps.run = run;
     // A skill the library lost does not keep the host down: its last copy stays.
     library = { store: library.store, skills: ["gone"] };
     await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).resolves.toMatchObject({ state: "active" });
+    await syncSkills(deps, "paseo-host-app-0123abcd").catch(() => undefined);
     await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
     expect(existsSync(join(paths.root, "skills", "paseo-host-app-0123abcd"))).toBe(false);
   });
@@ -2374,6 +2390,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/other" }));
     deps.run = async (args) => {
       calls.push(args);
+      if (args[0] === "skills") return ok(JSON.stringify(library));
       return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
     };
     const key = repoKey();
@@ -2570,6 +2587,21 @@ exec "${realGit}" "$@"
       expect(readRecord(paths, created.record.name)).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"], skills: ["two"] });
       expect(copied(created.record.name)).toEqual(["two"]);
       await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mcp: ["nope"] })).rejects.toThrow(/not registered: nope/);
+    });
+
+    it("keeps a choice made in the MCP or Skills tab while Recreate got ready", async () => {
+      librarySkill("one");
+      librarySkill("two");
+      const before = await hostWithWork();
+      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"] });
+      const install = deps.paseoInstall;
+      // While Recreate syncs the Paseo copy, a change lands from the host's tabs.
+      deps.paseoInstall = () => {
+        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"] });
+        return install();
+      };
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(readRecord(paths, before.name)).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"], skills: ["two"] });
     });
 
     it("gives a host from before per-sandbox skills every library skill, and refuses when the library cannot be read", async () => {
@@ -3051,6 +3083,14 @@ exec "${realGit}" "$@"
     const all = await createHost(deps, hostsApi, { source: repo });
     expect(all.record.skills).toEqual(["one", "two"]);
     expect(copied(all.record.name)).toEqual(["one", "two"]);
+  });
+
+  it("refuses a creation without skills given when the library cannot be read, before anything is made", async () => {
+    const run = deps.run;
+    deps.run = async (args, options) => (args[0] === "skills" ? (calls.push(args), ok("not json")) : run(args, options));
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/skills library cannot be read.*none of its skills/);
+    expect(calls.some((args) => args[0] === "create")).toBe(false);
+    expect(listRecords(paths)).toEqual([]);
   });
 
   it("removes a failed creation's skills folder with the rest", async () => {

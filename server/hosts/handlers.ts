@@ -474,8 +474,8 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
         console.warn(`[paseo-sbx] ${record.name}: not started, ${missing.map((folder) => folder.problem).join("; ")}`);
         continue;
       }
-      // Its skills first, as Start does (`resumeHosts` does not go through it).
-      if (current.state === "active") await refreshHostSkills(deps, current);
+      // Its skills, as Start does (`resumeHosts` does not go through it), without waiting for the library.
+      if (current.state === "active") void refreshHostSkills(deps, current);
       resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);

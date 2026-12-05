@@ -370,8 +370,12 @@ describe("mount verification with paths in the sandbox", () => {
     expect(mountProblems([rt, claude, { ...agents, container_target: "/home/agent/.agents/skills.0" }], requested)).toEqual([
       "/sk is mounted at /home/agent/.agents/skills.0",
     ]);
-    // sbx's own store mounted read-only somewhere else does not count.
-    expect(mountProblems([rt, claude, agents, { host_path: "/store", container_target: "/home/agent/.claude/skills", read_only: true }], requested)).toEqual([]);
+    // sbx's own store at a skills path (`--skills off` ignored) is caught, read-only or not.
+    expect(mountProblems([rt, claude, agents, { host_path: "/store", container_target: "/home/agent/.claude/skills", read_only: true }], requested)).toEqual([
+      "/store is mounted at /home/agent/.claude/skills, where /sk was asked",
+    ]);
+    // Elsewhere and read-only, it passes (as the clone's source does).
+    expect(mountProblems([rt, claude, agents, { host_path: "/store", container_target: "/run/sandbox/source", read_only: true }], requested)).toEqual([]);
   });
 });
 

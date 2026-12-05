@@ -170,6 +170,9 @@ describe("skills library", () => {
     host(A, { skills: ["one"] });
     await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/one is chosen for a\/main \(paseo-host-a-000000aa\): drop it there first/);
     expect(calls.some((args) => args[1] === "rm")).toBe(false);
+    // A host whose skills cannot change says what to do instead.
+    host(A, { skills: ["one"], state: "failed" });
+    await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/which is failed: remove or recreate it/);
     host(A, { skills: [] });
     await removeSkill({ paths, run }, "one");
     expect(calls).toContainEqual(["skills", "rm", "--no-input", "--force", "one"]);

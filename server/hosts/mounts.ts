@@ -24,8 +24,8 @@ export function inspectedMounts(inspectStdout: string): InspectedMount[] {
  * mangle the target (a path ending in `.0`), so every requested mount must appear at its target
  * (its own path unless it asked for another) with the requested mode, each host path only at the
  * targets asked for it (one folder may be asked at several, as a sandbox's skills are), and no host
- * path may be writable unless requested writable. sbx's own mounts (its skills store, the clone's
- * read-only source) pass as long as they are read-only.
+ * path may be writable unless requested writable, and no other folder may sit at a requested path
+ * in the sandbox. sbx's own mounts (the clone's read-only source) pass as long as they are read-only.
  */
 export function mountProblems(mounts: readonly InspectedMount[], requested: readonly RequestedMount[]): string[] {
   const problems: string[] = [];
@@ -53,6 +53,13 @@ export function mountProblems(mounts: readonly InspectedMount[], requested: read
     if (!same.some((mount) => mount.container_target === at) && same.every((mount) => asked.has(mount.container_target))) {
       problems.push(`${want.path} is not mounted at ${at}`);
     }
+  }
+  // Another folder at a requested path in the sandbox would show beside (or over) the one asked:
+  // sbx's skills store ignoring `--skills off`, say.
+  const at = new Map(requested.map((want) => [want.target ?? want.path, want.path]));
+  for (const mount of mounts) {
+    const asked = at.get(mount.container_target);
+    if (asked !== undefined && asked !== mount.host_path) problems.push(`${mount.host_path} is mounted at ${mount.container_target}, where ${asked} was asked`);
   }
   const writable = new Set(requested.filter((want) => !want.readOnly).map((want) => want.path));
   for (const mount of mounts) {

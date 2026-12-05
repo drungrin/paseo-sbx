@@ -19,7 +19,7 @@ import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/mcp";
 import { errorMessage } from "./format";
 import { HelperText, ItemRow } from "./frame";
-import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp, useSetHostMcp } from "./host-queries";
+import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useSetHostMcp } from "./host-queries";
 
 /**
  * A sandbox host's MCP servers: toggle registered servers for this sandbox (its repository's next
@@ -28,14 +28,15 @@ import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp, useSetHo
  */
 export function HostMcpSection({ record }: { record: ListedHost }) {
   const mcp = useHostMcp(record.name);
-  const set = useSetHostMcp(record.name, mcp.data?.wanted);
-  const repository = useRepositoryMcp(record.repository);
+  const set = useSetHostMcp(record.name, mcp.data?.wanted, record.repository);
   const remove = useRemoveHostMcp();
   const [addOpen, setAddOpen] = useState(false);
   const [removing, setRemoving] = useState<{ name: string; apiKey: boolean } | null>(null);
 
   const on = mcp.data?.wanted ?? [];
-  const pending = set.isPending || repository.save.isPending || !mcp.data;
+  const pending = set.isPending || !mcp.data;
+  // The server whose change sbx is applying now.
+  const applying = set.isPending ? (set.variables?.server ?? null) : null;
   const loaded = new Set(mcp.data?.loaded ?? []);
   const applyError = mcp.data?.applyError ?? null;
   const servers = mcp.data?.servers ?? [];
@@ -44,18 +45,13 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
 
   const turn = (name: string, wanted: boolean) => {
     remove.reset();
-    const change = (current: string[]) => (wanted ? [...current, name] : current.filter((entry) => entry !== name));
-    set.mutate(change, {
-      // The repository's next sandboxes start with this choice too.
-      onSuccess: () => {
-        if (record.repository) repository.save.mutate(change);
-      },
-    });
+    set.mutate({ server: name, on: wanted });
   };
 
   function statusBadge(name: string, status: string): { label: string; tone: Tone } {
     if (status === "needs-auth") return { label: "Needs sign-in", tone: "warning" };
     if (status !== "ready") return { label: status, tone: "warning" };
+    if (applying === name) return { label: "Applying…", tone: "primary" };
     if (on.includes(name)) {
       if (loaded.has(name)) return { label: "Active", tone: "success" };
       return applyError ? { label: "Not applied", tone: "destructive" } : { label: "Loading…", tone: "primary" };
@@ -75,8 +71,8 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       ) : null}
       {mcp.data?.unrecognized ? <Alert tone="destructive" title="MCP gateway warning" description={mcp.data.unrecognized} /> : null}
       {set.error ? <Alert tone="destructive" title="Could not update MCP selection" description={errorMessage(set.error)} /> : null}
-      {repository.save.error ? (
-        <Alert tone="destructive" title="Could not save the repository's MCP pre-selection" description={errorMessage(repository.save.error)} />
+      {set.data?.preselectionError ? (
+        <Alert tone="warning" title="This sandbox changed, but not its repository's pre-selection" description={set.data.preselectionError} />
       ) : null}
       {remove.error ? (
         <Alert tone="destructive" title="Could not remove server" description={errorMessage(remove.error)} />

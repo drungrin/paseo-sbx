@@ -289,11 +289,17 @@ export async function setHostMcp(
   return { wanted: after.mcp, loaded: after.mcpLoaded, applyError: mcpApplyError(name) };
 }
 
-/** The hosts that are to have a server, or still have it, by title and name. */
+/** A host as a refusal names it; one whose servers cannot change (failed, being made) says what to do instead. */
+function hostRef(record: HostRecord): string {
+  const ref = `${hostTitle(record.source, record.branch)} (${record.name})`;
+  return WITH_SANDBOX.has(record.state) ? ref : `${ref}, which is ${record.state}: remove or recreate it`;
+}
+
+/** The hosts that are to have a server, or still have it. */
 function mcpUsers(paths: HostPaths, server: string): string[] {
   return listRecords(paths)
     .filter((record) => record.mcp.includes(server) || record.mcpLoaded.includes(server))
-    .map((record) => `${hostTitle(record.source, record.branch)} (${record.name})`);
+    .map(hostRef);
 }
 
 /**
@@ -307,7 +313,7 @@ export async function removeHostMcp(deps: { paths: HostPaths; run: SbxRunner }, 
   if (!(await registered(deps.run)).some((entry) => entry.name === name)) throw new Error(`${name} is not registered`);
   const chosen = listRecords(deps.paths).filter((record) => record.mcp.includes(name));
   if (chosen.length > 0) {
-    throw new Error(`${name} is turned on for ${chosen.map((record) => `${hostTitle(record.source, record.branch)} (${record.name})`).join(", ")}: turn it off there first`);
+    throw new Error(`${name} is turned on for ${chosen.map(hostRef).join("; ")}: turn it off there first`);
   }
   for (const record of listRecords(deps.paths)) {
     if (WITH_SANDBOX.has(record.state) && record.mcpLoaded.includes(name)) {
@@ -315,7 +321,7 @@ export async function removeHostMcp(deps: { paths: HostPaths; run: SbxRunner }, 
     }
   }
   const users = mcpUsers(deps.paths, name);
-  if (users.length > 0) throw new Error(`${name} is still loaded in ${users.join(", ")}, which could not unload it (see its MCP tab): try again`);
+  if (users.length > 0) throw new Error(`${name} is still loaded in ${users.join("; ")}, which could not unload it (see its MCP tab): try again`);
   const listed = parseJson(secretListSchema, await sbxOk(deps.run, ["secret", "ls", "--json"], "sbx secret ls"), "sbx secret ls --json");
   const own = listed.secrets.filter((secret) => (secret.scope ?? "global") === "global" && secret.name.startsWith(`mcp:${name}:`));
   for (const secret of own) {
