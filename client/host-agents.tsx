@@ -169,7 +169,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
             <HelperText>
-              Committed work in the staging clone, published loopback ports, repository MCP servers, network rules, the Claude gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.
+              Committed work in the staging clone, published loopback ports, repository MCP servers, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.
             </HelperText>
           </View>
         </View>

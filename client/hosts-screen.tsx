@@ -511,7 +511,7 @@ function HostDetailView({
         {record.gatewayPlaceholder && record.gatewayBaseUrl?.startsWith("http://") ? (
           <Alert
             tone="warning"
-            title="Claude gateway needs Recreate"
+            title="Host gateway needs Recreate"
             description="This sandbox was made before the host front: sbx 0.55 and later no longer give its Claude agents the gateway's token over plain HTTP. Use Recreate under the Agents tab."
             action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
           />

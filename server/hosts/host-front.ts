@@ -16,7 +16,7 @@ import type { Upstream } from "./kubeconfig";
  * - `/c/<id>`: a Kubernetes context (`token` is the key; kubectl sends it as `Impersonate-User`,
  *   from the kubeconfig's `as:`, since it sends no bearer token over http). The front calls the
  *   context's cluster with this host's credential.
- * - `/r/<name>`: an injection route (the Claude gateway, an agent's endpoint): the key comes in the
+ * - `/r/<name>`: an injection route (the Host gateway, an agent's endpoint): the key comes in the
  *   agent's own header (a bearer token, `X-Api-Key` or `X-Goog-Api-Key`); the front forwards to the
  *   route's base URL with the route's credential headers, and streams the answer back as it comes.
  *

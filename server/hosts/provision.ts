@@ -43,7 +43,7 @@ export interface HostDeps {
   networkRules: (repository: string) => Promise<string[]>;
   /** A repository's MCP servers (plugin settings), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
-  /** The hosts' fronts (Claude gateway, Kubernetes); `daemons` starts and stops them with B. */
+  /** The hosts' fronts (Host gateway, Kubernetes); `daemons` starts and stops them with B. */
   fronts: HostFronts;
   now?: () => number;
   /** How long a new registration may take to come online. */
@@ -115,7 +115,7 @@ export interface PreparedHost {
   name: string;
   /** Its agents, from the catalog. */
   mix: CatalogAgent[];
-  /** The Claude gateway it gets: only with Claude in gateway mode, read once. */
+  /** The Host gateway it gets: only with Claude in gateway mode, read once. */
   gateway: Gateway | null;
   /** Each agent's access (`resolveAccess`), endpoint tokens included: never recorded. */
   access: AgentAccess[];
@@ -351,7 +351,7 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   let frontKey: string | null = null;
   let frontPort: number | null = null;
   if (gateway || build.kube || viaFront.length > 0) {
-    const reach = [gateway ? "the Claude gateway" : null, viaFront.length > 0 ? "its agents' endpoints" : null, build.kube ? (gateway || viaFront.length > 0 ? "Kubernetes" : "this host's Kubernetes") : null].filter(Boolean);
+    const reach = [gateway ? "the Host gateway" : null, viaFront.length > 0 ? "its agents' endpoints" : null, build.kube ? (gateway || viaFront.length > 0 ? "Kubernetes" : "this host's Kubernetes") : null].filter(Boolean);
     step(`Letting the VM reach ${reach.length > 1 ? `${reach.slice(0, -1).join(", ")} and ${reach.at(-1)}` : reach[0]}`);
     undo.push(async () => {
       removeFrontKey(deps.paths, name);

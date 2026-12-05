@@ -31,7 +31,7 @@ export const sandboxSettingsSchema = z.object({
   /**
    * Sandbox hosts: network destinations each repository's sandboxes may reach, keyed by the
    * repository (`git:<its git common dir>`, shared by all its worktrees; `dir:<path>` outside git),
-   * beyond the kit's own rules and the Claude gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
+   * beyond the kit's own rules and the Host gateway. `host`, `host:port` or a pattern sbx accepts (`*.npmjs.org`); nothing else gets out.
    */
   hostNetwork: z.record(z.string(), z.array(z.string().regex(NETWORK_RULE))).default({}),
   /**

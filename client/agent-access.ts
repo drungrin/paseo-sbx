@@ -43,7 +43,7 @@ export function blankDraft(mode: AccessMode): AccessDraft {
 export const MODE_CHOICE_LABEL: Record<AccessMode, string> = {
   key: "API key",
   signin: "ChatGPT sign-in",
-  gateway: "Claude gateway",
+  gateway: "Host gateway",
   endpoint: "Endpoint (URL + token)",
 };
 

@@ -59,7 +59,7 @@ describe("access per agent", () => {
     const pointed = await resolveAccess(mixOf(["claude"]), { claude: { mode: "endpoint", url: "https://api.example.com", token: TOKEN } }, context({ readGateway }));
     expect(pointed.plan[0].mode).toBe("endpoint");
     expect(readGateway).not.toHaveBeenCalled();
-    await expect(resolveAccess(mixOf(["claude"]), { claude: { mode: "gateway" } }, context({ readGateway: () => null }))).rejects.toThrow(/no Claude gateway/);
+    await expect(resolveAccess(mixOf(["claude"]), { claude: { mode: "gateway" } }, context({ readGateway: () => null }))).rejects.toThrow(/no gateway in the Claude settings/);
   });
 
   it("checks each mode against the agent and the instance's ChatGPT sign-in", async () => {
@@ -156,7 +156,7 @@ describe("access per agent", () => {
       {
         id: "claude",
         modes: [
-          { mode: "gateway", available: false, reason: "there is no Claude gateway in the Claude settings on this host" },
+          { mode: "gateway", available: false, reason: "there is no gateway in the Claude settings on this host" },
           { mode: "endpoint", available: true, reason: null },
           { mode: "key", available: true, reason: null },
         ],

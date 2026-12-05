@@ -15,7 +15,7 @@ import { readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /**
- * Each sandbox host made with the Claude gateway, an agent endpoint over plain HTTP, an IP or
+ * Each sandbox host made with the Host gateway, an agent endpoint over plain HTTP, an IP or
  * loopback, or Kubernetes has a front on this host's loopback
  * (`host-front.ts`) that its VM, and only its VM, reaches through sbx's proxy. sbx 0.55 and later
  * substitute credentials only over HTTPS, so the VM holds a random front key of its own, usable only
@@ -26,7 +26,7 @@ import { sbxOk, type SbxRunner } from "./sbx";
  *   network rule to the front (`installFront`).
  * - The front runs while the host's B does (`HostFronts`, started and stopped with it). Each time it
  *   starts, and when the Kubernetes settings change, it reads this host's kubeconfig again and
- *   writes the VM's kubeconfig (whose `as:` is the key). The Claude gateway's route reads the
+ *   writes the VM's kubeconfig (whose `as:` is the key). The Host gateway's route reads the
  *   gateway from the current Claude settings on each request; an endpoint's, its token from the
  *   plugin's state on this host (`endpoint-tokens.ts`).
  */
@@ -179,12 +179,12 @@ export function injectionsOf(
           gateway = readGateway();
         } catch (error) {
           const why = error instanceof Error ? error.message : String(error);
-          if (why !== logged) log(`the Claude gateway's route cannot read the Claude settings: ${why}`);
+          if (why !== logged) log(`the Host gateway's route cannot read the Claude settings: ${why}`);
           logged = why;
           return { error: "the Claude settings on this host cannot be read: see the plugin's log on this host" };
         }
         logged = null;
-        if (!gateway) return { error: "there is no Claude gateway in the Claude settings on this host now" };
+        if (!gateway) return { error: "there is no gateway in the Claude settings on this host now" };
         const headers: Record<string, string> = gateway.token ? { authorization: `Bearer ${gateway.token}` } : {};
         return { url: new URL(gateway.baseUrl), headers };
       },
