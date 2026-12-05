@@ -8,6 +8,7 @@ import { hostTitle } from "../../shared/workspace";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
+import { templatesWithSkill } from "./template-store";
 
 /**
  * Skills of sandbox hosts. The library is sbx's skills store of the sandbox-host instance, which sbx
@@ -295,7 +296,7 @@ function usersOf(paths: HostPaths, skill: string): { name: string; title: string
 
 export interface LibraryView {
   store: string | null;
-  skills: { name: string; hosts: { name: string; title: string }[] }[];
+  skills: { name: string; hosts: { name: string; title: string }[]; templates: { id: string; name: string }[] }[];
   /** Why the library could not be read; `skills` then says nothing. */
   error: string | null;
 }
@@ -305,7 +306,11 @@ export async function libraryView(deps: { paths: HostPaths; run: SbxRunner }): P
     const lib = await readLibrary(deps.run);
     return {
       store: lib.store,
-      skills: lib.skills.map((skill) => ({ name: skill, hosts: usersOf(deps.paths, skill).map(({ name, title }) => ({ name, title })) })),
+      skills: lib.skills.map((skill) => ({
+        name: skill,
+        hosts: usersOf(deps.paths, skill).map(({ name, title }) => ({ name, title })),
+        templates: templatesWithSkill(deps.paths, skill),
+      })),
       error: null,
     };
   } catch (error) {
@@ -369,12 +374,14 @@ export async function removeSkill(deps: { paths: HostPaths; run: SbxRunner }, sk
   checkSkillName(skill);
   await libraryTurn(async () => {
     const users = usersOf(deps.paths, skill);
-    if (users.length > 0) {
+    const templates = templatesWithSkill(deps.paths, skill);
+    if (users.length > 0 || templates.length > 0) {
       const named = users.map((user) =>
         user.state === "active" || user.state === "stopped" || user.state === "archived"
           ? `${user.title} (${user.name})`
           : `${user.title} (${user.name}), which is ${user.state}: remove or recreate it`,
       );
+      if (templates.length > 0) named.push(`the template${templates.length > 1 ? "s" : ""} ${templates.map((template) => `"${template.name}"`).join(", ")}`);
       throw new Error(`${skill} is chosen for ${named.join("; ")}: drop it there first`);
     }
     await sbxOk(deps.run, ["skills", "rm", "--no-input", "--force", skill], `sbx skills rm ${skill}`);

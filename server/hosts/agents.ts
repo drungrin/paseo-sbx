@@ -1,6 +1,6 @@
 import { catalogAgent, DEFAULT_MIX, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../../shared/catalog";
 import type { AccessEntry } from "../../shared/access";
-import type { HostRecord } from "../../shared/hosts";
+import { SECRET_SERVICES, type HostRecord } from "../../shared/hosts";
 import type { AccessModes } from "./access";
 import type { CredentialApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
@@ -49,12 +49,16 @@ export function approvalsOf(mix: readonly CatalogAgent[], modes: AccessModes): C
   });
 }
 
-/** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */
-export function checkSecrets(mix: readonly CatalogAgent[], modes: AccessModes, secrets: readonly { service: string; value: string }[]): void {
-  const services = new Set(servicesOf(mix, modes));
+/**
+ * Checks per-sandbox secrets: each of a service sbx knows (`SECRET_SERVICES`, as the Secrets tab
+ * takes them), one line, given once. A service no agent of the mix uses is fine (a `github` token
+ * for git, kept since the Secrets tab set it, or one a template brings): the agents' own access
+ * is checked apart (`resolveAccess`).
+ */
+export function checkSecrets(secrets: readonly { service: string; value: string }[]): void {
   const seen = new Set<string>();
   for (const { service, value } of secrets) {
-    if (!services.has(service)) throw new Error(`No agent of this sandbox uses a ${service} secret`);
+    if (!(SECRET_SERVICES as readonly string[]).includes(service)) throw new Error(`${service} is not a service sbx keeps secrets for`);
     if (seen.has(service)) throw new Error(`Two ${service} secrets were given`);
     if (!value.trim() || /[\r\n]/.test(value.trim())) throw new Error(`The ${service} secret must be one line, not empty`);
     seen.add(service);

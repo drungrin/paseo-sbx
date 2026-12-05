@@ -5,7 +5,7 @@ import type { HostRecord, KubeAccess, KubeContextView, KubeSelection, Kubernetes
 import type { KubernetesSettings } from "../../shared/settings";
 import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
 import { tokenHeader } from "../../shared/access";
-import { readEndpointToken } from "./endpoint-tokens";
+import { frontToken } from "./credentials";
 import type { Gateway } from "./gateway";
 import { KubeCredentials } from "./kube-credentials";
 import { askCluster, HostFront, type Injection } from "./host-front";
@@ -28,7 +28,7 @@ import { sbxOk, type SbxRunner } from "./sbx";
  *   starts, and when the Kubernetes settings change, it reads this host's kubeconfig again and
  *   writes the VM's kubeconfig (whose `as:` is the key). The Host gateway's route reads the
  *   gateway from the current Claude settings on each request; an endpoint's, its token from the
- *   plugin's state on this host (`endpoint-tokens.ts`).
+ *   plugin's state on this host (`credentials.ts`), used only for the URL it was given for.
  */
 
 const RESELECT = "the Kubernetes context or its credentials changed; choose the context again in Recreate";
@@ -367,7 +367,7 @@ export class HostFronts {
         record,
         this.deps.readGateway,
         (message) => this.log(`${name}: host front: ${message}`),
-        (id) => readEndpointToken(this.deps.paths, name, id),
+        (id) => frontToken(this.deps.paths, name, id, record.access.find((entry) => entry.id === id)?.url ?? null),
       );
       entry.base = { token, injections };
       if (!access || !settings || !file) {

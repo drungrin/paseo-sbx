@@ -1,4 +1,5 @@
-import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+import { redact } from "./credentials";
+import { HostSbxError, sbxOk, type SbxResult, type SbxRunner } from "./sbx";
 
 /**
  * Service secrets of sandbox hosts (`sbx secret`): sbx's proxy adds them to the agents' requests to
@@ -41,7 +42,7 @@ export async function setHostSecret(run: SbxRunner, sandbox: string, service: st
   const secret = value.trim();
   if (!secret || /[\r\n]/.test(secret)) throw new Error("The secret must be one line, not empty");
   const result = await run(["secret", "set", "--sandbox", sandbox, "-f", service], { input: secret, timeoutMs: 60_000 });
-  if (result.code !== 0) throw new HostSbxError(`sbx secret set ${service} for ${sandbox}`, result);
+  if (result.code !== 0) throw new HostSbxError(`sbx secret set ${service} for ${sandbox}`, redactedResult(result, [secret]));
 }
 
 /** Removes a service secret scoped to one sandbox (sbx 0.54 also exits 0 when there is none). */
@@ -60,10 +61,15 @@ export async function setCustomSecret(run: SbxRunner, sandbox: string, host: str
     input: token,
     timeoutMs: 60_000,
   });
-  if (result.code !== 0) throw new HostSbxError(`sbx secret set-custom for ${sandbox}'s endpoint ${host}`, result);
+  if (result.code !== 0) throw new HostSbxError(`sbx secret set-custom for ${sandbox}'s endpoint ${host}`, redactedResult(result, [token, token.trim()]));
 }
 
 /** Removes a sandbox's custom secret by its placeholder (sbx 0.55 also exits 0 when there is none). */
 export async function removeCustomSecret(run: SbxRunner, sandbox: string, placeholder: string): Promise<void> {
   await sbxOk(run, ["secret", "rm", "--placeholder", placeholder, "--sandbox", sandbox, "-f"], `sbx secret rm of ${sandbox}'s endpoint secret`);
+}
+
+/** sbx's output with the value it was given replaced: an echo of it must not reach a record, an RPC or the log. */
+export function redactedResult(result: SbxResult, values: readonly string[]): SbxResult {
+  return { ...result, stdout: redact(result.stdout, values), stderr: redact(result.stderr, values) };
 }

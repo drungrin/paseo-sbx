@@ -2,7 +2,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { HostRecord } from "../shared/hosts";
+import type { HostRecord, Template } from "../shared/hosts";
+import { removeTemplate, writeTemplate } from "../server/hosts/template-store";
+
+const TEMPLATE: Template = {
+  id: "t-0123456789ab", name: "Base", from: null, agents: ["claude"], access: [], secrets: [], skills: [], mcp: [],
+  memoryMiB: null, cpus: null, kubeAccess: null, mode: "clone", mounts: [], createdAt: 1, updatedAt: 1,
+};
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { readRecord, writeRecord } from "../server/hosts/records";
 import type { SbxResult, SbxRunner } from "../server/hosts/sbx";
@@ -87,6 +93,7 @@ function host(name: string, overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayRule: null,
     mcp: [],
     mcpLoaded: [],
+    template: null,
     skills: [],
     ports: [],
     state: "active",
@@ -122,11 +129,12 @@ describe("skills library", () => {
     skill("two");
     host(A, { skills: ["one"] });
     host(B, { skills: null });
+    const template = writeTemplate(paths, { ...TEMPLATE, skills: ["two"] });
     expect(await libraryView({ paths, run })).toEqual({
       store,
       skills: [
-        { name: "one", hosts: [{ name: A, title: "a/main" }] },
-        { name: "two", hosts: [] },
+        { name: "one", hosts: [{ name: A, title: "a/main" }], templates: [] },
+        { name: "two", hosts: [], templates: [{ id: template.id, name: "Base" }] },
       ],
       error: null,
     });
@@ -174,6 +182,10 @@ describe("skills library", () => {
     host(A, { skills: ["one"], state: "failed" });
     await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/which is failed: remove or recreate it/);
     host(A, { skills: [] });
+    // A template that has it counts too.
+    const template = writeTemplate(paths, { ...TEMPLATE, skills: ["one"] });
+    await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/one is chosen for the template "Base": drop it there first/);
+    removeTemplate(paths, template.id);
     await removeSkill({ paths, run }, "one");
     expect(calls).toContainEqual(["skills", "rm", "--no-input", "--force", "one"]);
     await expect(removeSkill({ paths, run }, "../x")).rejects.toThrow(/not a skill name/);

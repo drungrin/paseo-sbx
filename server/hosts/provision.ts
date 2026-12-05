@@ -14,7 +14,7 @@ import { approveCredentials } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
-import { removeEndpointTokens, writeEndpointTokens, readEndpointToken } from "./endpoint-tokens";
+import { CredentialsUnreadable, keptToken, readHostCredentials, removeHostCredentials, writeHostCredentials, type Credentials } from "./credentials";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
@@ -64,11 +64,14 @@ export interface CreateHostInput {
   newBranch?: string;
   /** Extra folders mounted directly in the VM. */
   mounts?: MountInput[];
-  memoryMiB?: number;
-  cpus?: number;
+  /** Null or omitted: sbx's default. */
+  memoryMiB?: number | null;
+  /** 0, null or omitted: sbx's default. */
+  cpus?: number | null;
   /** Catalog ids of its agents; Claude when omitted. */
   agents?: string[];
-  kubeAccess?: KubeSelection;
+  /** Null or omitted: no Kubernetes. */
+  kubeAccess?: KubeSelection | null;
   /** Secrets for this sandbox only, stored before its VM is created. */
   secrets?: { service: string; value: string }[];
   /** How each agent reaches its model, by catalog id (`shared/access.ts`); an agent left out gets the default. */
@@ -77,6 +80,8 @@ export interface CreateHostInput {
   mcp?: string[];
   /** Its skills from the library; omitted: every skill the library has now. */
   skills?: string[];
+  /** The template it is made from, already applied to the rest (`templates.ts`): only recorded. */
+  template?: { id: string; name: string };
 }
 
 /** Creations running in this process, by sandbox name; Cancel aborts one. */
@@ -162,7 +167,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
     throw new Error("a direct-mode sandbox works on whatever is checked out in the folder: choose no branch");
   }
   const { plan, gateway } = await resolveAccess(mix, input.access, { readGateway: deps.readGateway, signIns: signInsOf(deps.run) });
-  checkSecrets(mix, modesOf(plan), input.secrets ?? []);
+  checkSecrets(input.secrets ?? []);
   let source: SourceInfo;
   let gitDir: string | null = null;
   if (mode === "direct") {
@@ -457,17 +462,10 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   if (gateway || build.kube || viaFront.length > 0) {
     const reach = [gateway ? "the Host gateway" : null, viaFront.length > 0 ? "its agents' endpoints" : null, build.kube ? (gateway || viaFront.length > 0 ? "Kubernetes" : "this host's Kubernetes") : null].filter(Boolean);
     step(`Letting the VM reach ${reach.length > 1 ? `${reach.slice(0, -1).join(", ")} and ${reach.at(-1)}` : reach[0]}`);
-    undo.push(async () => {
-      removeFrontKey(deps.paths, name);
-      removeEndpointTokens(deps.paths, name);
-    });
+    // Its endpoints' tokens are in the host's credentials copy, written before this build (`credentialsOf`).
+    undo.push(async () => removeFrontKey(deps.paths, name));
     const { front, key } = await installFront(deps.run, deps.paths, name, build.frontPort ?? (await unreservedPort(deps)));
     await writeFrontKey(deps.run, name, key);
-    writeEndpointTokens(
-      deps.paths,
-      name,
-      Object.fromEntries(viaFront.flatMap(({ agent, endpoint }) => (endpoint!.token ? [[agent.id, endpoint!.token]] : []))),
-    );
     frontKey = key;
     frontPort = front.port;
     updateRecord(deps.paths, name, {
@@ -626,6 +624,7 @@ export async function createHost(
       mcp,
       mcpLoaded: [],
       skills,
+      template: input.template ?? null,
       ports: [],
       state: "provisioning",
       step: mode === "clone" ? "Cloning the repository" : "Preparing the sandbox",
@@ -640,6 +639,10 @@ export async function createHost(
     };
     const undo: Array<() => Promise<void>> = [];
     try {
+      // Its credentials' copy, before anything reads it (the front, when B starts); only this undo
+      // and Remove take it away.
+      undo.push(async () => removeHostCredentials(deps.paths, name));
+      writeHostCredentials(deps.paths, name, credentialsOf(input.secrets ?? [], plan));
       undo.push(async () => removeSkillsDir(deps.paths, name));
       if (staging !== null && base !== null) {
         // Cancel kills git; the folder is removed only once git has let go of it.
@@ -747,7 +750,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
     removeFrontKey(deps.paths, name);
-    removeEndpointTokens(deps.paths, name);
+    removeHostCredentials(deps.paths, name);
     removeSkillsDir(deps.paths, name);
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
@@ -771,11 +774,53 @@ async function recreatedSkills(run: SbxRunner, record: HostRecord, given: readon
   }
 }
 
+/** The credentials a VM is made with: its own service secrets and each endpoint's token, with the URL it was given for. */
+export function credentialsOf(secrets: readonly { service: string; value: string }[], plan: readonly AgentAccess[]): Credentials {
+  return {
+    secrets: Object.fromEntries(secrets.map(({ service, value }) => [service, value.trim()])),
+    endpoints: Object.fromEntries(
+      plan.flatMap(({ agent, endpoint }) => (endpoint?.token ? [[agent.id, { url: endpoint.url.toString(), token: endpoint.token }]] : [])),
+    ),
+  };
+}
+
+/** The host's copy as it is now, else as Recreate read it (it was readable then). */
+function currentCopy(paths: HostPaths, name: string, read: Credentials): Credentials {
+  try {
+    return readHostCredentials(paths, name);
+  } catch {
+    return read;
+  }
+}
+
+/**
+ * The secrets a recreated VM gets: the ones kept in the host's copy, with those given winning. A
+ * secret sbx has for the host (`listed`) that is neither kept nor given (set before the plugin kept
+ * a copy) refuses the Recreate before anything changes, named.
+ */
+export function recreatedSecrets(
+  name: string,
+  copy: Credentials,
+  listed: readonly string[],
+  given: readonly { service: string; value: string }[],
+): { service: string; value: string }[] {
+  const values: Record<string, string> = { ...copy.secrets };
+  for (const { service, value } of given) values[service] = value.trim();
+  const missing = listed.filter((service) => !(service in values));
+  if (missing.length > 0) {
+    const them = missing.length > 1 ? "them" : "it";
+    throw new Error(
+      `${name}'s own ${missing.join(", ")} secret${missing.length > 1 ? "s are" : " is"} not kept on this host (set before the plugin kept a copy): give ${them} again, or remove ${them} in its Secrets tab first`,
+    );
+  }
+  return Object.entries(values).map(([service, value]) => ({ service, value }));
+}
+
 export interface RecreateHostInput {
   /** Catalog ids of its agents from now on; at least one. */
   agents: string[];
   kubeAccess?: (KubeSelection & { keep?: boolean }) | null;
-  /** Its own secrets, given again: the old VM's go with it. */
+  /** Its own secrets: the ones kept in its credentials copy, with these winning. */
   secrets?: { service: string; value: string }[];
   /** As at creation; an agent left out keeps its recorded endpoint (`resolveAccess`). */
   access?: Record<string, AccessInput>;
@@ -834,15 +879,20 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   }
   const primary = record.mode === "direct" ? record.source : record.staging!;
   const mix = mixOf(input.agents);
-  // Before anything changes: an HTTPS endpoint without its token again is refused here.
+  // Before anything changes: what the build needs from the host's credentials copy, or given again.
+  let copy: Credentials;
+  try {
+    copy = readHostCredentials(deps.paths, name);
+  } catch (error) {
+    if (!(error instanceof CredentialsUnreadable)) throw error;
+    throw new Error(`Nothing was changed: ${error.message}. Fix or remove that file, then Recreate again with the host's secrets and endpoint tokens`);
+  }
   const { plan, gateway } = await resolveAccess(mix, input.access, {
     readGateway: deps.readGateway,
     signIns: signInsOf(deps.run),
     recorded: record.access,
-    storedToken: (id) => readEndpointToken(deps.paths, name, id),
+    storedToken: (id, url) => keptToken(copy, id, url, record.access.find((entry) => entry.id === id)?.url ?? null),
   });
-  const secrets = input.secrets ?? [];
-  checkSecrets(mix, modesOf(plan), secrets);
   const viaFront = plan.some((entry) => entry.endpoint?.path === "host");
   const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
   const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
@@ -855,6 +905,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
   const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
   const givenSkills = input.skills || record.skills === null ? await recreatedSkills(deps.run, record, input.skills ?? null) : null;
+  // Its own secrets: kept in the copy, or given; one sbx has that is neither is refused here.
+  const secrets = recreatedSecrets(name, copy, (await listHostSecrets(deps.run, name)).sandbox, input.secrets ?? []);
+  checkSecrets(secrets);
 
   // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
@@ -903,10 +956,15 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     try {
       if (record.registrationId) await removeRegistration(hosts, record.registrationId);
       await removeSandbox(deps.run, name);
-      // The old VM had the old key; the new one gets a new key, a host with no front none. Its
-      // endpoints' tokens kept here go with it: the plan above holds those it keeps.
+      // The old VM had the old key; the new one gets a new key, a host with no front none.
       removeFrontKey(deps.paths, name);
-      removeEndpointTokens(deps.paths, name);
+      // The new VM's values join the copy before it is built (the front reads its tokens when B
+      // starts); nothing it held is dropped until the new VM is up, so Recreate again still has it.
+      const planned = credentialsOf(secrets, plan);
+      writeHostCredentials(deps.paths, name, {
+        secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets },
+        endpoints: { ...currentCopy(deps.paths, name, copy).endpoints, ...planned.endpoints },
+      });
       current = updateRecord(deps.paths, name, {
         registrationId: null,
         serverId: null,
@@ -952,6 +1010,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         step,
       });
       if (signal.aborted) throw new Cancelled();
+      // Up: the copy now holds exactly the new VM's tokens, and every secret it was given (a secret
+      // set in its Secrets tab meanwhile stays).
+      writeHostCredentials(deps.paths, name, { secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets }, endpoints: planned.endpoints });
       // The ports the record keeps: sbx made the VM without them. One that cannot be published is
       // dropped, with why; the host is up.
       let error: string | null = null;

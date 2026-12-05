@@ -9,7 +9,7 @@ import { hostRecordSchema, type HostRecord } from "../shared/hosts";
 import { accessAvailability, accessEntries, modesOf, planEndpoint, resolveAccess, type AccessContext } from "../server/hosts/access";
 import { baseUrlOf, guestProviders, piFiles, servicesOf } from "../server/hosts/agents";
 import { daemonArgs } from "../server/hosts/daemon";
-import { readEndpointToken, removeEndpointTokens, writeEndpointTokens } from "../server/hosts/endpoint-tokens";
+import { CredentialsUnreadable, frontToken, hostCredentialsFile, keepHostSecret, keptToken, readHostCredentials, redact, removeHostCredentials, writeHostCredentials } from "../server/hosts/credentials";
 import { HostFront, injectionGate } from "../server/hosts/host-front";
 import { injectionsOf } from "../server/hosts/kubernetes";
 import { reconcileSandboxRules, sandboxRules } from "../server/hosts/network";
@@ -112,7 +112,11 @@ describe("access per agent", () => {
       { id: "codex", mode: "endpoint", url: "http://127.0.0.1:4000/v1", auth: null, apiType: null, model: null, token: "host", placeholder: null, rule: null },
     ];
     const stored = context({ recorded, storedToken: (id) => (id === "codex" ? "kept-host-token" : null) });
-    await expect(resolveAccess(mixOf(["claude", "codex"]), undefined, stored)).rejects.toThrow(/Claude Code's endpoint needs its token/);
+    await expect(resolveAccess(mixOf(["claude", "codex"]), undefined, stored)).rejects.toThrow(/Claude Code's endpoint token is not kept on this host/);
+    // A copy kept on this host (`credentials.ts`) gives the HTTPS endpoint its token too, for that URL only.
+    const copied = context({ recorded, storedToken: (id, url) => (url === "https://api.example.com/" ? `kept-${id}-token` : null) });
+    const again = await resolveAccess(mixOf(["claude"]), undefined, copied);
+    expect(again.plan[0].endpoint).toMatchObject({ path: "sbx", token: "kept-claude-token" });
     const { plan } = await resolveAccess(mixOf(["claude", "codex"]), { claude: { mode: "endpoint", url: "https://api.example.com/", token: TOKEN, auth: "api-key", model: "m" } }, stored);
     expect(plan.map(({ mode, endpoint }) => [mode, endpoint?.token])).toEqual([["endpoint", TOKEN], ["endpoint", "kept-host-token"]]);
     expect(plan[0].endpoint!.placeholder).not.toBe("sbx-cs-old");
@@ -313,17 +317,52 @@ describe("the front's endpoint routes", () => {
     });
   }
 
-  it("keeps the tokens in a file only this user reads, by agent", () => {
-    writeEndpointTokens(paths, NAME, { codex: TOKEN });
-    const file = join(paths.root, "endpoints", `${NAME}.json`);
+  it("keeps a host's credentials in a file only this user reads, each token with its URL", () => {
+    const url = "https://api.example.com/";
+    writeHostCredentials(paths, NAME, { secrets: { github: "ghp-fake-0001" }, endpoints: { codex: { url, token: TOKEN } } });
+    const file = hostCredentialsFile(paths, NAME);
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(statSync(join(paths.root, "endpoints")).mode & 0o777).toBe(0o700);
-    expect(readEndpointToken(paths, NAME, "codex")).toBe(TOKEN);
-    expect(readEndpointToken(paths, NAME, "pi")).toBeNull();
-    removeEndpointTokens(paths, NAME);
-    expect(readEndpointToken(paths, NAME, "codex")).toBeNull();
-    writeEndpointTokens(paths, NAME, {});
+    expect(statSync(join(paths.root, "credentials")).mode & 0o777).toBe(0o700);
+    const kept = readHostCredentials(paths, NAME);
+    expect(keptToken(kept, "codex", "https://api.example.com")).toBe(TOKEN);
+    // A token is reused only for the URL it was given for.
+    expect(keptToken(kept, "codex", "https://other.example.com/")).toBeNull();
+    expect(keptToken(kept, "pi", url)).toBeNull();
+    expect(frontToken(paths, NAME, "codex", url)).toBe(TOKEN);
+    keepHostSecret(paths, NAME, "openai", "sk-fake-0002");
+    keepHostSecret(paths, NAME, "github", null);
+    expect(readHostCredentials(paths, NAME)).toEqual({ secrets: { openai: "sk-fake-0002" }, endpoints: { codex: { url, token: TOKEN } } });
+    removeHostCredentials(paths, NAME);
+    expect(readHostCredentials(paths, NAME)).toEqual({ secrets: {}, endpoints: {} });
+    writeHostCredentials(paths, NAME, { secrets: {}, endpoints: {} });
     expect(() => readFileSync(file)).toThrow();
+  });
+
+  it("reads the front's old token file as a copy, for the URL the record has, and drops it once the copy is written", () => {
+    mkdirSync(join(paths.root, "endpoints"), { recursive: true });
+    const legacy = join(paths.root, "endpoints", `${NAME}.json`);
+    writeFileSync(legacy, JSON.stringify({ codex: TOKEN }));
+    const kept = readHostCredentials(paths, NAME);
+    expect(kept.endpoints).toEqual({ codex: { url: null, token: TOKEN } });
+    expect(keptToken(kept, "codex", "http://127.0.0.1:4000/", "http://127.0.0.1:4000/")).toBe(TOKEN);
+    expect(keptToken(kept, "codex", "http://127.0.0.1:5000/", "http://127.0.0.1:4000/")).toBeNull();
+    writeHostCredentials(paths, NAME, kept);
+    expect(() => readFileSync(legacy)).toThrow();
+    expect(readHostCredentials(paths, NAME).endpoints.codex.token).toBe(TOKEN);
+  });
+
+  it("never takes a copy it cannot read for none kept", () => {
+    mkdirSync(join(paths.root, "credentials"), { recursive: true });
+    writeFileSync(hostCredentialsFile(paths, NAME), "{not json");
+    expect(() => readHostCredentials(paths, NAME)).toThrow(CredentialsUnreadable);
+    expect(frontToken(paths, NAME, "codex", "http://127.0.0.1:4000/")).toBeNull();
+    writeFileSync(hostCredentialsFile(paths, NAME), JSON.stringify({ secrets: { github: 3 } }));
+    expect(() => readHostCredentials(paths, NAME)).toThrow(/unexpected shape/);
+  });
+
+  it("redacts the values a command received from its output", () => {
+    expect(redact("denied: sk-fake-0002 is invalid (sk-fake-0002)", ["sk-fake-0002", null])).toBe("denied: *** is invalid (***)");
+    expect(redact("abc", ["ab"])).toBe("abc");
   });
 
   it("takes the key from x-goog-api-key and never forwards it", () => {
@@ -345,7 +384,14 @@ describe("the front's endpoint routes", () => {
     });
     const endpointPort = await listen(endpoint);
     closing.push(() => { endpoint.closeAllConnections(); endpoint.close(); });
-    writeEndpointTokens(paths, NAME, { codex: TOKEN, antigravity: "goog-token-0001" });
+    writeHostCredentials(paths, NAME, {
+      secrets: {},
+      endpoints: {
+        codex: { url: `http://127.0.0.1:${endpointPort}/v1`, token: TOKEN },
+        // Kept before the URL was (the front's old file): it counts for the recorded one.
+        antigravity: { url: null, token: "goog-token-0001" },
+      },
+    });
     const record = hostRecordSchema.parse({
       name: NAME, source: "/s", branch: "main", staging: "/st", port: 1, registrationId: null, serverId: null, state: "active", error: null, createdAt: 1,
       routes: [{ name: "codex", kind: "endpoint" }, { name: "antigravity", kind: "endpoint" }, { name: "pi", kind: "endpoint" }, { name: "claude", kind: "endpoint" }],
@@ -356,7 +402,7 @@ describe("the front's endpoint routes", () => {
         { id: "claude", mode: "endpoint", url: `http://127.0.0.1:${endpointPort}/`, auth: "bearer", token: "host" },
       ],
     });
-    const injections = injectionsOf(record, () => null, () => undefined, (id) => readEndpointToken(paths, NAME, id));
+    const injections = injectionsOf(record, () => null, () => undefined, (id) => frontToken(paths, NAME, id, record.access.find((entry) => entry.id === id)?.url ?? null));
     expect(injections.get("claude")!.resolve()).toEqual({ error: "the claude endpoint's token is missing on this host: Recreate the host with it" });
     const port = await freePort();
     const front = new HostFront(port);

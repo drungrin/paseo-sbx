@@ -12,7 +12,9 @@ import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gatew
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
-import { listHostSecrets, removeHostSecret, setHostSecret } from "../server/hosts/secrets";
+import { listHostSecrets, removeHostSecret, setCustomSecret, setHostSecret } from "../server/hosts/secrets";
+import { frontToken, hostCredentialsFile, readHostCredentials, writeHostCredentials } from "../server/hosts/credentials";
+import { writeTemplate } from "../server/hosts/template-store";
 import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, setHostMcp, staticMcp } from "../server/hosts/mcp";
 import {
   applyInstanceSettings,
@@ -117,6 +119,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayRule: null,
     mcp: [],
     mcpLoaded: [],
+    template: null,
     skills: null,
     ports: [],
     state: "active",
@@ -679,8 +682,10 @@ describe("MCP", () => {
 
   it("removes the server it registered when its API key cannot be stored", async () => {
     results["mcp ls"] = ok("[]");
-    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked" };
-    await expect(addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "Authorization", value: "k" } })).rejects.toThrow(/keyring locked/);
+    results["secret set -f"] = { code: 1, stdout: "", stderr: "keyring locked for key-fake-0009" };
+    const failed = await addHostMcp(run, { name: "exa", url: "https://mcp.exa.ai/mcp", apiKey: { header: "Authorization", value: "key-fake-0009" } }).catch((error: Error) => error);
+    expect(String(failed)).toMatch(/keyring locked for \*\*\*/);
+    expect(String(failed)).not.toContain("key-fake-0009");
     expect(calls).toContainEqual(["mcp", "add", "exa", "--url", "https://mcp.exa.ai/mcp", "--skip-auth", "--header", "Authorization: Bearer ${api-key}"]);
     expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
   });
@@ -940,6 +945,18 @@ describe("secrets", () => {
     await expect(setHostSecret(run, "s", "github", "a\nb")).rejects.toThrow(/one line/);
     result = { code: 1, stdout: "", stderr: "error: unknown service" };
     await expect(setHostSecret(run, "s", "github", "v")).rejects.toThrow(/unknown service/);
+  });
+
+  it("never repeats a value it was given in the error of the command that got it", async () => {
+    result = { code: 1, stdout: "rejected ghp-fake-value-0001", stderr: "error: bad value 'ghp-fake-value-0001'" };
+    const set = await setHostSecret(run, "s", "github", " ghp-fake-value-0001 ").catch((error: Error) => error);
+    expect(String(set)).toMatch(/bad value '\*\*\*'/);
+    expect(String(set)).not.toContain("ghp-fake-value-0001");
+    const custom = await setCustomSecret(run, "s", "api.example.com", "sbx-cs-1", "tok-fake-value-0002").catch((error: Error) => error);
+    result = { code: 1, stdout: "", stderr: "tok-fake-value-0002 refused" };
+    const again = await setCustomSecret(run, "s", "api.example.com", "sbx-cs-1", "tok-fake-value-0002").catch((error: Error) => error);
+    expect(String(custom)).not.toContain("tok-fake-value-0002");
+    expect(String(again)).toMatch(/\*\*\* refused/);
   });
 
   it("removes a sandbox's own secret only", async () => {
@@ -1437,6 +1454,8 @@ describe("provisioning", () => {
   let library: { store: string; skills: string[] };
   let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
+  /** The service secrets `sbx secret ls --json` lists, with their scope (a sandbox's name, or `global`). */
+  let sbxSecrets: { name: string; scope: string }[];
   let createHangs: boolean;
   /** What `env` prints in the VM: how sbx gave each credential at create. */
   let credentialEnv: string;
@@ -1461,6 +1480,7 @@ describe("provisioning", () => {
     library = { store: join(root, "store"), skills: [] };
     mkdirSync(library.store, { recursive: true });
     rmResult = ok();
+    sbxSecrets = [];
     createHangs = false;
     // sbx 0.54 sets each declared credential's mode, `none` without one.
     credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
@@ -1490,6 +1510,7 @@ describe("provisioning", () => {
         return ok(JSON.stringify({ host_mounts: [...inspectMounts, ...own] }));
       }
       if (args[0] === "skills" && args[1] === "ls") return ok(JSON.stringify(library));
+      if (args[0] === "secret" && args[1] === "ls") return ok(JSON.stringify({ secrets: sbxSecrets.map((secret) => ({ ...secret, type: "service", secret: "sk-****" })) }));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
       if (args[0] === "rm") return rmResult;
@@ -1751,9 +1772,9 @@ describe("provisioning", () => {
       expect(front).toEqual({ port: 41235, rule: "localhost:41235" });
       expect(created.record.routes).toEqual([{ name: "antigravity", kind: "endpoint" }]);
       expect(created.record.access[0]).toMatchObject({ mode: "endpoint", token: "host", placeholder: null, rule: null });
-      const file = join(paths.root, "endpoints", `${name}.json`);
+      const file = hostCredentialsFile(paths, name);
       expect(statSync(file).mode & 0o777).toBe(0o600);
-      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ antigravity: TOKEN });
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ secrets: {}, endpoints: { antigravity: { url: "http://127.0.0.1:4000/", token: TOKEN } } });
       // The VM gets the front's route and its key; never the token, and no sbx secret.
       const key = frontKeys[0].trim();
       expect(guestConfig?.agents?.providers.antigravity).toEqual({
@@ -1779,21 +1800,26 @@ describe("provisioning", () => {
       expect(files.models.providers["paseo-sbx"].apiKey).toMatch(/^sbx-cs-/);
     });
 
-    it("refuses a Recreate whose HTTPS endpoint has no token again, before anything changes", async () => {
+    it("Recreates an HTTPS endpoint with the token kept on this host, and refuses one of a host that kept none, before anything changes", async () => {
       const created = await createHost(deps, hostsApi, { source: repo, access: { claude: { mode: "endpoint", url: "https://api.example.com", token: TOKEN, auth: "api-key" } } });
-      const before = calls.length;
-      await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] })).rejects.toThrow(/needs its token/);
-      expect(calls.slice(before).filter((args) => args[0] !== "version")).toEqual([]);
-      expect(readRecord(paths, created.record.name)).toMatchObject({ state: "active", recreating: false });
-      // Given again, the endpoint is kept with a new placeholder; another mode drops it and its rule.
+      const name = created.record.name;
       const base = deps.run;
       deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
-      const again = await recreateHost(deps, hostsApi, created.record.name, {
-        agents: ["claude"],
-        access: { claude: { mode: "endpoint", url: "https://api.example.com", token: TOKEN, auth: "api-key" } },
-      });
+      // A host made before the plugin kept a copy: refused, named.
+      const kept = readFileSync(hostCredentialsFile(paths, name), "utf8");
+      rmSync(hostCredentialsFile(paths, name));
+      const before = calls.length;
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(/Claude Code's endpoint token is not kept on this host/);
+      expect(calls.slice(before).filter((args) => args[0] !== "version")).toEqual([]);
+      expect(readRecord(paths, name)).toMatchObject({ state: "active", recreating: false });
+      // With its copy, no token is asked again: the endpoint is kept with a new placeholder and the same token.
+      writeFileSync(hostCredentialsFile(paths, name), kept);
+      const again = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
       expect(again.access[0]).toMatchObject({ mode: "endpoint", auth: "api-key", token: "sbx" });
       expect(again.access[0].placeholder).not.toBe(created.record.access[0].placeholder);
+      const stored = calls.filter((args) => args[1] === "set-custom");
+      expect(stored).toHaveLength(2);
+      expect(inputs.get(stored[1].join(" "))).toBe(TOKEN);
       const keyed = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], access: { claude: { mode: "key" } } });
       expect(keyed.access).toEqual([expect.objectContaining({ id: "claude", mode: "key", url: null, rule: null })]);
     });
@@ -1946,13 +1972,13 @@ describe("provisioning", () => {
       expect(existsSync(bindingsFile(paths))).toBe(false);
     });
 
-    it("refuses no agent, an unknown one, and a secret none of its agents uses, before creating anything", async () => {
+    it("refuses no agent, an unknown one, and a secret of a service sbx does not keep, before creating anything", async () => {
       await expect(createHost(deps, hostsApi, { source: repo, agents: [] })).rejects.toThrow(/at least one agent/);
       await expect(createHost(deps, hostsApi, { source: repo, agents: ["muse"] })).rejects.toThrow(/not an agent/);
-      // With the gateway, Claude takes no Anthropic key.
+      // Checked against sbx's services, apart from the agents' access: a `github` token for git passes, a made-up service does not.
       await expect(
-        createHost(deps, hostsApi, { source: repo, agents: ["claude"], secrets: [{ service: "anthropic", value: "k" }] }),
-      ).rejects.toThrow(/No agent of this sandbox uses a anthropic secret/);
+        createHost(deps, hostsApi, { source: repo, agents: ["claude"], secrets: [{ service: "nosuch", value: "k" }] }),
+      ).rejects.toThrow(/not a service sbx keeps secrets for/);
       await expect(
         createHost(deps, hostsApi, { source: repo, agents: ["codex"], secrets: [{ service: "openai", value: "a\nb" }] }),
       ).rejects.toThrow(/one line/);
@@ -1979,6 +2005,8 @@ describe("provisioning", () => {
       const removed = calls.findIndex((args) => args.join(" ") === `secret rm openai --sandbox ${name} -f`);
       expect(removed).toBeGreaterThan(calls.findIndex((args) => args[0] === "rm"));
       expect(listRecords(paths)).toEqual([]);
+      // Its credentials' copy goes with the undo of a first creation.
+      expect(existsSync(hostCredentialsFile(paths, name))).toBe(false);
     });
   });
 
@@ -2741,6 +2769,67 @@ exec "${realGit}" "$@"
       expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
     });
 
+    it("keeps the host's credentials through a failed Recreate, gives them to the next without asking, and replaces them once the new VM is up", async () => {
+      const before = await hostWithWork();
+      const { name } = before;
+      // A sandbox-only secret its Secrets tab set: in sbx, and in the copy.
+      writeHostCredentials(paths, name, { secrets: { github: "ghp-fake-0001" }, endpoints: {} });
+      sbxSecrets = [{ name: "github", scope: name }];
+      const base = deps.run;
+      const inputs = new Map<string, string>();
+      deps.run = async (args, options) => {
+        if (options?.input !== undefined) inputs.set(args.join(" "), options.input);
+        return args[0] === "create" ? (calls.push(args), { code: 1, stdout: "", stderr: "no space left" }) : base(args, options);
+      };
+      const endpoint = { codex: { mode: "endpoint" as const, url: "http://127.0.0.1:4000/v1", token: "tok-fake-0003" } };
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["codex"], access: endpoint })).rejects.toThrow(/Recreate failed/);
+      // Nothing it held is gone; the new VM's token joined it (the front reads it when B starts).
+      expect(readHostCredentials(paths, name)).toEqual({
+        secrets: { github: "ghp-fake-0001" },
+        endpoints: { codex: { url: "http://127.0.0.1:4000/v1", token: "tok-fake-0003" } },
+      });
+      // The VM went with its secrets; Recreate again asks for nothing: the copy gives them.
+      sbxSecrets = [];
+      listed = [];
+      deps.run = async (args, options) => {
+        if (options?.input !== undefined) inputs.set(args.join(" "), options.input);
+        return base(args, options);
+      };
+      const after = await recreateHost(deps, hostsApi, name, { agents: ["codex"] });
+      expect(after).toMatchObject({ state: "active", access: [expect.objectContaining({ id: "codex", mode: "endpoint", token: "host" })] });
+      expect(inputs.get(`secret set --sandbox ${name} -f github`)).toBe("ghp-fake-0001");
+      expect(frontToken(paths, name, "codex", "http://127.0.0.1:4000/v1")).toBe("tok-fake-0003");
+      // Up with Claude alone: the copy holds exactly the new VM's tokens (none), and its secrets.
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      expect(readHostCredentials(paths, name)).toEqual({ secrets: { github: "ghp-fake-0001" }, endpoints: {} });
+      // Remove takes it away.
+      await removeHost(deps, hostsApi, name);
+      expect(existsSync(hostCredentialsFile(paths, name))).toBe(false);
+    });
+
+    it("refuses a Recreate before anything changes when a secret sbx has is neither kept nor given, or the copy cannot be read", async () => {
+      const before = await hostWithWork();
+      const { name } = before;
+      sbxSecrets = [{ name: "openai", scope: name }, { name: "github", scope: "global" }];
+      daemons.stop.mockClear();
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(
+        /own openai secret is not kept on this host \(set before the plugin kept a copy\): give it again, or remove it in its Secrets tab first/,
+      );
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret"].includes(args[0]))).toEqual([]);
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(readRecord(paths, name)).toEqual(before);
+      mkdirSync(dirname(hostCredentialsFile(paths, name)), { recursive: true });
+      writeFileSync(hostCredentialsFile(paths, name), "{broken");
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"], secrets: [{ service: "openai", value: "sk-fake-4" }] })).rejects.toThrow(
+        /Nothing was changed: the credentials kept in .* are not valid JSON/,
+      );
+      expect(daemons.stop).not.toHaveBeenCalled();
+      // Given, it goes to the new VM, and into the copy.
+      rmSync(hostCredentialsFile(paths, name));
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"], secrets: [{ service: "openai", value: "sk-fake-4" }] });
+      expect(readHostCredentials(paths, name).secrets).toEqual({ openai: "sk-fake-4" });
+    });
+
     it("changes nothing when cancelled while it brings the commits in", async () => {
       const before = await hostWithWork();
       writeRecord(paths, { ...readRecord(paths, before.name)!, state: "stopped" });
@@ -3376,6 +3465,55 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, "paseo-host-a-0000000a")?.ports).toEqual([]);
   });
 
+  it("creates from a template through hosts.create, and keeps the host's copy in step with its Secrets tab", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const handlers = new Map<string, (input: unknown, context?: unknown) => Promise<unknown>>();
+    const observer = new HostObserver(deps, async () => 30);
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: (input: unknown, context?: unknown) => Promise<unknown>) => handlers.set(contract.name, handler) } as never,
+      deps,
+      observer,
+      () => {
+        throw new Error("not in this test");
+      },
+    );
+    const url = "http://127.0.0.1:4000/v1";
+    writeTemplate(
+      paths,
+      {
+        id: "t-0123456789ab", name: "Base", from: null, agents: ["codex"], secrets: ["github"], skills: [], mcp: [], memoryMiB: 2048, cpus: null,
+        access: [{ id: "codex", mode: "endpoint", url, auth: null, apiType: null, model: null, token: "host" }],
+        kubeAccess: null, mode: "clone", mounts: [], createdAt: 1, updatedAt: 1,
+      },
+      { secrets: { github: "ghp-fake-0001" }, endpoints: { codex: { url, token: "tok-fake-0003" } } },
+    );
+    const inputs = new Map<string, string>();
+    const base = deps.run;
+    deps.run = async (args, options) => {
+      if (options?.input !== undefined) inputs.set(args.join(" "), options.input);
+      return base(args, options);
+    };
+    try {
+      const operation = await handlers.get("hosts.create")!({ source: repo, template: "t-0123456789ab" }, { paseo: { hosts: hostsApi } });
+      expect(operation).toMatchObject({ status: "done" });
+      const name = nameOf();
+      expect(readRecord(paths, name)).toMatchObject({
+        template: { id: "t-0123456789ab", name: "Base" },
+        memoryMiB: 2048,
+        mix: [expect.objectContaining({ id: "codex" })],
+        access: [expect.objectContaining({ id: "codex", mode: "endpoint", url, token: "host" })],
+      });
+      expect(inputs.get(`secret set --sandbox ${name} -f github`)).toBe("ghp-fake-0001");
+      expect(readHostCredentials(paths, name)).toEqual({ secrets: { github: "ghp-fake-0001" }, endpoints: { codex: { url, token: "tok-fake-0003" } } });
+      expect(JSON.stringify(readRecord(paths, name))).not.toContain("tok-fake-0003");
+      await handlers.get("hosts.secret-set")!({ name, service: "openai", value: " sk-fake-5 " });
+      await handlers.get("hosts.secret-remove")!({ name, service: "github" });
+      expect(readHostCredentials(paths, name).secrets).toEqual({ openai: "sk-fake-5" });
+    } finally {
+      observer.stop();
+    }
+  });
+
   it("registers its RPCs", () => {
     const handled: string[] = [];
     registerHostHandlers(
@@ -3425,6 +3563,11 @@ exec "${realGit}" "$@"
       "hosts.secrets",
       "hosts.secret-set",
       "hosts.secret-remove",
+      "templates.list",
+      "templates.save-from-host",
+      "templates.save",
+      "templates.edit",
+      "templates.remove",
       "hosts.remove",
     ]);
   });
