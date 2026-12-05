@@ -701,7 +701,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       ) : section === "skills" ? (
         <SkillsLibrarySection />
       ) : section === "mcp" ? (
-        <McpServersSection hosts={records.data ? hosts : null} templates={templates.data?.templates ?? null} />
+        <McpServersSection hosts={records.data && !records.error ? hosts : null} templates={templates.data && !templates.error ? templates.data.templates : null} />
       ) : selectedRecord ? (
         <HostDetailView
           key={selectedRecord.name}
