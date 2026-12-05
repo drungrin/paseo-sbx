@@ -246,10 +246,11 @@ export function registerHostHandlers(
   server.handle(kubeContextsRpc, async ({ kubeconfig, admin, sandbox, ticket }) => deps.fronts.listContexts(
     kubeconfig, admin, sandbox === undefined ? undefined : sandbox ? existingRecord(deps, sandbox) : null, ticket,
   ));
-  server.handle(hostDetailsRpc, async ({ name }) => ({
-    ...(await hostDetails(deps.run, existingRecord(deps, name))),
-    kubernetes: deps.fronts.view(name),
-  }));
+  server.handle(hostDetailsRpc, async ({ name }) => {
+    const details = await hostDetails(deps.run, existingRecord(deps, name));
+    // B's launch may report a step that failed while B still started (`HostDaemons.notices`).
+    return { ...details, problems: [...details.problems, ...deps.daemons.notices(name)], kubernetes: deps.fronts.view(name) };
+  });
   // As operations on the host: never alongside its Start or Stop (sbx starts a VM to publish).
   // The record keeps what is published, so the port stays the host's while it is stopped.
   server.handle(publishHostPortRpc, async ({ name, sandboxPort, hostPort }) =>

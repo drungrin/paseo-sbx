@@ -1339,6 +1339,24 @@ describe("B", () => {
     daemons.stopAll();
   });
 
+  it("keeps what B's launch reports as notices, for Details, until it launches again", () => {
+    vi.useFakeTimers();
+    const children: (EventEmitter & { stderr: EventEmitter })[] = [];
+    const logged: string[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children as EventEmitter[]), "/l", (message) => logged.push(message));
+    daemons.start(record());
+    children[0].stderr.emit("data", Buffer.from("starting\npaseo-sbx: could not set "));
+    children[0].stderr.emit("data", Buffer.from("it\npaseo-sbx: could not set it\nother\n"));
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual(["could not set it"]);
+    expect(logged).toEqual(["paseo-host-app-0123abcd: could not set it"]);
+    children[0].emit("close", 1);
+    vi.advanceTimersByTime(1000);
+    expect(children).toHaveLength(2);
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual([]);
+    daemons.stopAll();
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual([]);
+  });
+
   it("launches no B while the instance is not secured, whoever asks", () => {
     const children: EventEmitter[] = [];
     let secured = false;
@@ -1465,7 +1483,7 @@ describe("provisioning", () => {
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   /** The front keys written into the VM, in order. */
   let frontKeys: string[];
-  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
+  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean; notices: (name: string) => string[] };
   let deps: HostDeps;
   let kubeSettings: KubernetesSettings;
 
@@ -1553,7 +1571,7 @@ describe("provisioning", () => {
       },
     };
     hostsApi = fakeHosts as unknown as typeof hostsApi;
-    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false };
+    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false, notices: () => [] };
     deps = {
       paths,
       run,
@@ -3389,6 +3407,22 @@ exec "${realGit}" "$@"
     signedIn = true;
     expect(await handlers.get("hosts.docker-sign-in-cancel")!({}, {})).toEqual({ cancelled: true });
     await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
+  });
+
+  it("shows in Details what B's launch reported", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    daemons.notices = (name) => (name === "paseo-host-b-0000000b" ? ["could not set Antigravity's modelProvider"] : []);
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("no sign-in here");
+      },
+    );
+    const details = (await handlers.get("hosts.details")!({ name: "paseo-host-b-0000000b" }, {})) as { problems: string[] };
+    expect(details.problems).toContain("could not set Antigravity's modelProvider");
   });
 
   it("brings nothing up when the plugin unloads during a sign-in", async () => {
