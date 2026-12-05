@@ -17,6 +17,7 @@ import {
   type SummaryItem,
 } from "@drungrin/paseo-ui-kit";
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
@@ -97,8 +98,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const repository = branches.data?.repository ?? null;
   const settingsReady = settings.status === "ready";
   useEffect(() => {
-    if (!repository || settings.status !== "ready") return;
-    const own = knownMix(settings.values.hostAgents[repository] ?? []);
+    if (settings.status !== "ready") return;
+    const own = repository ? knownMix(settings.values.hostAgents[repository] ?? []) : [];
     const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
   }, [repository, settingsReady]);
@@ -369,43 +370,41 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           </Card>
         </Section>
 
-        {branches.data ? (
-          <Section title="2 · Agents">
-            <Card>
-              {mix === null ? (
-                settings.status === "loading" || settings.status === "ready" ? (
-                  <Skeleton lines={3} height={20} />
-                ) : (
-                  <Alert tone="destructive" title="Could not read plugin settings" description={settings.error} />
-                )
+        <Section title="2 · Agents">
+          <Card>
+            {mix === null ? (
+              settings.status === "loading" || settings.status === "ready" ? (
+                <Skeleton lines={3} height={20} />
               ) : (
-                <AgentPicker
-                  mix={mix}
-                  onMix={setMix}
-                  keys={keys}
-                  onKeys={setKeys}
-                  credentials={known}
-                  configuringId={configuringAgentId}
-                  onConfigure={setConfiguringAgentId}
-                />
-              )}
+                <Alert tone="destructive" title="Could not read plugin settings" description={settings.error} />
+              )
+            ) : (
+              <AgentPicker
+                mix={mix}
+                onMix={setMix}
+                keys={keys}
+                onKeys={setKeys}
+                credentials={known}
+                configuringId={configuringAgentId}
+                onConfigure={setConfiguringAgentId}
+              />
+            )}
 
-              {mix !== null && mix.length === 0 ? (
-                <Alert tone="warning" title="Select at least one agent" description="Choose one or more agents to install in this VM." />
-              ) : null}
+            {mix !== null && mix.length === 0 ? (
+              <Alert tone="warning" title="Select at least one agent" description="Choose one or more agents to install in this VM." />
+            ) : null}
 
-              {credentials.error || credentials.data?.globalError ? (
-                <Alert
-                  tone="warning"
-                  title="Stored secrets could not be listed"
-                  description={credentials.error ? errorMessage(credentials.error) : (credentials.data?.globalError ?? undefined)}
-                />
-              ) : null}
+            {credentials.error || credentials.data?.globalError ? (
+              <Alert
+                tone="warning"
+                title="Stored secrets could not be listed"
+                description={credentials.error ? errorMessage(credentials.error) : (credentials.data?.globalError ?? undefined)}
+              />
+            ) : null}
 
-              <HelperText>Your agent selection is remembered as the starting choice for this repository. Click ⚙ to configure credentials or inspect network hosts.</HelperText>
-            </Card>
-          </Section>
-        ) : null}
+            <HelperText>Your agent selection is remembered as the starting choice for this repository. Use the settings button on an agent to configure credentials or inspect network hosts.</HelperText>
+          </Card>
+        </Section>
 
         <Section title="3 · Resources & access">
           <Disclosure variant="card" title="Advanced VM options" summary={advancedSummary}>
@@ -542,20 +541,24 @@ function WorkspaceSummaryCard({
   const items: SummaryItem[] = [
     {
       label: "Repository",
+      leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
       value: repoName ?? "Not selected",
       description: repoPath ?? "Choose a workspace or custom path",
       tone: repoName ? undefined : "neutral",
     },
     {
       label: "Base branch",
+      leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
       value: baseBranch ?? "—",
     },
     {
       label: "New branch",
+      leading: <Icon name="git-branch-plus" size={15} color={tokens.mutedForeground} />,
       value: newBranch ?? "—",
     },
     {
       label: `Agents (${agents.length})`,
+      leading: <Icon name="layers" size={15} color={tokens.mutedForeground} />,
       value:
         agents.length > 0 ? (
           <View style={{ gap: 6, marginTop: 2 }}>
@@ -598,6 +601,7 @@ function WorkspaceSummaryCard({
     },
     {
       label: "Environment",
+      leading: <Icon name="cpu" size={15} color={tokens.mutedForeground} />,
       value: "Isolated microVM",
       description: "Docker Hardened Images (SBX)",
       badge: kubeAvailable ? (
@@ -606,6 +610,7 @@ function WorkspaceSummaryCard({
     },
     {
       label: "Resources",
+      leading: <Icon name="sliders-horizontal" size={15} color={tokens.mutedForeground} />,
       value: `Memory: ${memorySummary} · CPUs: ${cpuSummary}`,
     },
   ];
