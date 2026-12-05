@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import type { AccessInput } from "../../shared/access";
+import type { MountInput, WorkspaceMode } from "../../shared/workspace";
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
@@ -20,6 +21,7 @@ import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
+import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
 import { syncPaseoRuntime } from "./paseo-install";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
@@ -52,8 +54,14 @@ export interface HostDeps {
 
 export interface CreateHostInput {
   source: string;
+  /** Clone when omitted. */
+  mode?: WorkspaceMode;
+  /** Clone mode only. */
   branch?: string;
+  /** Clone mode only. */
   newBranch?: string;
+  /** Extra folders mounted directly in the VM. */
+  mounts?: MountInput[];
   memoryMiB?: number;
   cpus?: number;
   /** Catalog ids of its agents; Claude when omitted. */
@@ -103,13 +111,18 @@ function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 
 export interface CreatedHost {
   record: HostRecord;
-  /** Tracked files with uncommitted changes in the source, left out of the sandbox. */
+  /** Tracked files with uncommitted changes in the source, left out of the sandbox (0 in direct mode, which has them). */
   uncommitted: number;
 }
 
 /** What a creation needs to know before it starts: the source, its repository and the sandbox's name. */
 export interface PreparedHost {
   source: SourceInfo;
+  mode: WorkspaceMode;
+  /** Direct mode: the workspace's external git folder (a worktree's), checked like an extra folder. */
+  gitDir: string | null;
+  /** The extra folders, checked, and the git folder to mount. */
+  folders: PlannedMounts;
   /** The settings key of the source's repository, shared by all its worktrees. */
   repository: string;
   name: string;
@@ -129,13 +142,28 @@ function signInsOf(run: SbxRunner): () => Promise<readonly string[]> {
 /**
  * Reads the source, checks the agents, their access and the secrets asked for (the Claude settings
  * are read only for Claude's gateway, or its default: settings it cannot read then stop only a host
- * with Claude) and names the sandbox, so the caller knows the name before creation starts.
+ * with Claude), checks the folders the VM is to get (`planMounts`; in direct mode the workspace
+ * folder too) and names the sandbox, so the caller knows the name before creation starts.
  */
-export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run">): Promise<PreparedHost> {
+export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run" | "paths">): Promise<PreparedHost> {
   const mix = mixOf(input.agents);
+  const mode = input.mode ?? "clone";
+  if (mode === "direct" && (input.branch || input.newBranch)) {
+    throw new Error("a direct-mode sandbox works on whatever is checked out in the folder: choose no branch");
+  }
   const { plan, gateway } = await resolveAccess(mix, input.access, { readGateway: deps.readGateway, signIns: signInsOf(deps.run) });
   checkSecrets(mix, modesOf(plan), input.secrets ?? []);
-  const source = await inspectSource(input.source);
+  let source: SourceInfo;
+  let gitDir: string | null = null;
+  if (mode === "direct") {
+    const folder = await inspectFolder(input.source);
+    checkFolder(folder.root, deps.paths);
+    source = { root: folder.root, branch: folder.branch, uncommitted: 0 };
+    gitDir = folder.gitDir && checkFolder(folder.gitDir, deps.paths);
+  } else {
+    source = await inspectSource(input.source);
+  }
+  const folders = planMounts({ mode, primary: source.root, gitDir, mounts: input.mounts ?? [], paths: deps.paths });
   if (input.newBranch) {
     await checkBranchName(input.newBranch);
     // The clone has the base as its only local branch: a new branch of the same name cannot be cut.
@@ -143,7 +171,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
+  return { source, mode, gitDir, folders, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -170,8 +198,13 @@ async function unreservedPort(deps: Pick<HostDeps, "paths" | "freePort">): Promi
   throw new Error("no free port that no sandbox host holds: try again");
 }
 
-export function hostLabel(source: string, branch: string): string {
-  return `sbx · ${basename(source)}/${branch}`;
+/** A host's workspace title: `<folder>/<branch>`, or the folder alone with no branch. */
+export function hostTitle(source: string, branch: string | null): string {
+  return branch ? `${basename(source)}/${branch}` : basename(source);
+}
+
+export function hostLabel(source: string, branch: string | null): string {
+  return `sbx · ${hostTitle(source, branch)}`;
 }
 
 export function hostConnection(port: number, password: string): string {
@@ -262,12 +295,16 @@ async function fixedMcpSet(deps: HostDeps, name: string, repository: string): Pr
   return [...new Set(wanted)].filter((server) => known.has(server));
 }
 
-/** What `buildSandbox` needs: the record is written, its staging clone is ready. */
+/** What `buildSandbox` needs: the record is written, its staging clone (clone mode) is ready. */
 interface SandboxBuild {
   name: string;
   /** Its repository's key: its network rules and MCP servers. */
   repository: string;
-  staging: string;
+  mode: WorkspaceMode;
+  /** The workspace folder sbx gets: the staging clone in clone mode, the source folder in direct mode. */
+  primary: string;
+  /** The extra folders and the git folder (`planMounts`). */
+  folders: PlannedMounts;
   port: number;
   /** A's label for the host, and its workspace's title. */
   label: string;
@@ -293,13 +330,14 @@ interface SandboxBuild {
 }
 
 /**
- * Makes a sandbox host's VM from its staging clone and brings it up: its own secrets, the bindings,
- * the VM with its agents' kits, the gateway (with Claude), the repository's network rules, B with
- * its agents on or off, B registered here, and the clone's workspace opened on B. Returns the
- * workspace and the rules applied, for `catchUp`.
+ * Makes a sandbox host's VM from its staging clone (clone mode) or over its folder (direct mode),
+ * with its extra folders, and brings it up: its own secrets, the bindings, the VM with its agents'
+ * kits, the gateway (with Claude), the repository's network rules, B with its agents on or off, B
+ * registered here, and the workspace opened on B. Returns the workspace and the rules applied, for
+ * `catchUp`.
  */
 async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild): Promise<{ workspaceId: string; rules: string[] }> {
-  const { name, staging, port, mix, gateway, signal, undo, step } = build;
+  const { name, primary, port, mix, gateway, signal, undo, step } = build;
   const modes = modesOf(build.access);
   const viaSbx = build.access.filter((entry) => entry.endpoint?.path === "sbx");
   const viaFront = build.access.filter((entry) => entry.endpoint?.path === "host");
@@ -325,18 +363,18 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
   approveCredentials(deps.paths, approvalsOf(mix, modes));
   undo.push(() => removeSandbox(deps.run, name));
-  const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
+  const create = ["create", ...(build.mode === "clone" ? ["--clone"] : []), "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
   if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);
   if (build.cpus) create.push("--cpus", String(build.cpus));
   for (const agent of mix) create.push("--kit", agent.ref);
   if (build.kube) create.push("--kit", ensureKubectlKit(deps.paths.root));
-  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, staging, `${build.paseoRuntime}:ro`);
+  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime));
   await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
 
   step("Checking the VM's mounts");
   const problems = mountProblems(
     inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-    [{ path: build.paseoRuntime, readOnly: true }],
+    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime),
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
@@ -422,7 +460,7 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   step("Opening the workspace");
   const b = await hosts.client(serverId);
   try {
-    const workspace = await abortable(signal, b.workspaces.create({ source: { kind: "directory", path: staging }, title: build.title }));
+    const workspace = await abortable(signal, b.workspaces.create({ source: { kind: "directory", path: primary }, title: build.title }));
     return { workspaceId: workspace.id, rules };
   } finally {
     await b.dispose().catch(() => undefined);
@@ -459,13 +497,15 @@ async function catchUp(
 }
 
 /**
- * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
- * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
- * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP servers as
- * its fixed set, the host front's key and network rule, B started with a fresh home and
- * password, B registered here, and a workspace opened on B for the clone. The record shows the
- * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
- * of the undo fails, the record stays as failed so Remove can finish it.
+ * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
+ * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
+ * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
+ * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP
+ * servers as its fixed set, the host front's key and network rule, B started with a fresh home and
+ * password, B registered here, and a workspace opened on B for the workspace folder. The record
+ * shows the current step. A failed or cancelled step undoes the earlier ones and drops the record;
+ * if part of the undo fails, the record stays as failed so Remove can finish it. The source folder
+ * of a direct-mode host is never removed.
  */
 export async function createHost(
   deps: HostDeps,
@@ -474,10 +514,10 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
-  const base = input.branch ?? source.branch;
-  if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
-  const branch = input.newBranch ?? base;
+  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
+  const base = mode === "clone" ? (input.branch ?? source.branch) : null;
+  if (mode === "clone" && !base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
+  const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
   const access = input.kubeAccess ? await deps.fronts.validateAccess(input.kubeAccess) : null;
   await requireSbxVersion(deps.run);
   // Each creation gets a new name (random suffix): two of the same repository, on the same branch
@@ -494,7 +534,7 @@ export async function createHost(
     const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
-    const staging = join(hostDir, basename(source.root));
+    const staging = mode === "clone" ? join(hostDir, basename(source.root)) : null;
     const port = await unreservedPort(deps);
     const servers = await fixedMcpSet(deps, name, repository);
     const kube = access ? { access } : null;
@@ -503,7 +543,10 @@ export async function createHost(
       source: source.root,
       repository,
       branch,
+      mode,
       staging,
+      mounts: folders.mounts,
+      gitDir,
       port,
       workload: WORKLOAD.ref,
       mix: mixRecord(mix),
@@ -523,7 +566,7 @@ export async function createHost(
       mcp: servers,
       ports: [],
       state: "provisioning",
-      step: "Cloning the repository",
+      step: mode === "clone" ? "Cloning the repository" : "Preparing the sandbox",
       recreating: false,
       workspaceId: null,
       error: null,
@@ -535,22 +578,26 @@ export async function createHost(
     };
     const undo: Array<() => Promise<void>> = [];
     try {
-      // Cancel kills git; the folder is removed only once git has let go of it.
-      const clone = cloneStaging(source, base, staging, signal);
-      undo.push(async () => {
-        await clone.catch(() => undefined);
-        rmSync(hostDir, { recursive: true, force: true });
-      });
-      await abortable(signal, clone);
-      if (input.newBranch) await startBranch(staging, input.newBranch);
+      if (staging !== null && base !== null) {
+        // Cancel kills git; the folder is removed only once git has let go of it.
+        const clone = cloneStaging(source, base, staging, signal);
+        undo.push(async () => {
+          await clone.catch(() => undefined);
+          rmSync(hostDir, { recursive: true, force: true });
+        });
+        await abortable(signal, clone);
+        if (input.newBranch) await startBranch(staging, input.newBranch);
+      }
 
       const built = await buildSandbox(deps, hosts, {
         name,
         repository,
-        staging,
+        mode,
+        primary: staging ?? source.root,
+        folders,
         port,
         label: hostLabel(source.root, branch),
-        title: `${basename(source.root)}/${branch}`,
+        title: hostTitle(source.root, branch),
         mix,
         gateway,
         access: plan,
@@ -568,7 +615,7 @@ export async function createHost(
       if (signal.aborted) throw new Cancelled();
       record = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null });
       await catchUp(deps, name, repository, built.rules, servers);
-      return { record: readRecord(deps.paths, name) ?? record, uncommitted: source.uncommitted };
+      return { record: readRecord(deps.paths, name) ?? record, uncommitted: mode === "clone" ? source.uncommitted : 0 };
     } catch (caught) {
       if (signal.aborted) {
         // The screen shows this while the undo runs (removing the VM can take a while).
@@ -654,22 +701,27 @@ export interface RecreateHostInput {
   secrets?: { service: string; value: string }[];
   /** As at creation; an agent left out keeps its recorded endpoint (`resolveAccess`). */
   access?: Record<string, AccessInput>;
+  /** Its extra folders from now on; omitted keeps the recorded ones. Checked again either way. */
+  mounts?: MountInput[];
 }
 
 /**
  * Recreate: builds a sandbox host's VM again with these agents, at the catalog's versions, keeping
- * its name, record, port, repository, branch and staging clone. An old-base host moves to the
- * `shell` workload with it. It is not Remove plus Create:
+ * its name, record, port, repository, branch, workspace mode and staging clone, with its extra
+ * folders as given (or as recorded), checked again before anything changes: a folder that is gone
+ * is refused then, named. An old-base host moves to the `shell` workload with it. It is not Remove
+ * plus Create:
  *
- * 1. B stops, and the VM's commits come into the staging clone (`saveSandboxCommits`). If that
- *    fails, B is started again as it was and nothing has changed.
+ * 1. B stops, and in clone mode the VM's commits come into the staging clone (`saveSandboxCommits`).
+ *    If that fails, B is started again as it was and nothing has changed. A direct-mode VM has
+ *    nothing to save: its work is in the folder.
  * 2. B's registration and the VM go (with the VM: uncommitted work, B's agents and their history,
  *    the host's own secrets and its sandbox-scoped rules).
- * 3. The VM is made again from the staging clone (`buildSandbox`), with the same resources, and the
- *    ports the record keeps are published again.
+ * 3. The VM is made again from the staging clone (clone mode) or over the folder (direct mode)
+ *    (`buildSandbox`), with the same resources, and the ports the record keeps are published again.
  *
  * Past step 1, a failure (or Cancel) takes away what the new build made and leaves the record
- * failed, with the staging clone: Recreate again, or Remove.
+ * failed, with the staging clone or the folder as they were: Recreate again, or Remove.
  */
 export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string, input: RecreateHostInput): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -678,7 +730,27 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   // A failed creation or Remove is finished with Remove: Recreate would bring back a host its user
   // was removing, or build one whose clone never reached its branch.
   if (record.state === "failed" && !record.recreating) throw new Error(`sandbox host ${name} failed while being created or removed: remove it`);
-  if (!existsSync(record.staging)) throw new Error(`the staging clone ${record.staging} is gone: nothing to build from, remove the host`);
+  // The folders it is to get, before anything changes.
+  let folders: PlannedMounts;
+  const mounts = input.mounts ?? record.mounts.map(mountInputOf);
+  if (record.mode === "direct") {
+    // What the folder says about itself is the VM's to change (its `.git` too): its top and git
+    // folder are the ones found at creation, checked again here as folders.
+    // Both were canonical when recorded: one that resolves elsewhere now was swapped for a
+    // symlink (the VM can, through an extra holding the git folder), and is not mounted.
+    for (const [path, what] of [[record.source, "the workspace folder"], ...(record.gitDir ? [[record.gitDir, "the repository's git folder"]] : [])]) {
+      const problem = folderProblem(path);
+      if (problem) throw new Error(`${what} ${path} ${problem}: put it back, or remove the host`);
+      checkFolder(path, deps.paths);
+    }
+    folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths });
+  } else {
+    if (!record.staging || !existsSync(record.staging)) {
+      throw new Error(`the staging clone ${record.staging ?? ""} is gone: nothing to build from, remove the host`);
+    }
+    folders = planMounts({ mode: "clone", primary: record.source, gitDir: null, mounts, paths: deps.paths });
+  }
+  const primary = record.mode === "direct" ? record.source : record.staging!;
   const mix = mixOf(input.agents);
   // Before anything changes: an HTTPS endpoint without its token again is refused here.
   const { plan, gateway } = await resolveAccess(mix, input.access, {
@@ -707,7 +779,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     const listed = await listedSandbox(deps.run, name);
     updateRecord(deps.paths, name, { state: "provisioning", step: CAPTURING_COMMITS, recreating: true });
     deps.daemons.stop(name);
-    if (listed) {
+    if (listed && record.mode === "clone" && record.staging) {
       // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
       const started = listed.status !== "running";
       try {
@@ -762,14 +834,17 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         mix: mixRecord(mix),
         agents: [],
         mcp: servers,
+        mounts: folders.mounts,
       });
       const built = await buildSandbox(deps, hosts, {
         name,
         repository,
-        staging: record.staging,
+        mode: record.mode,
+        primary,
+        folders,
         port: record.port,
         label: hostLabel(record.source, record.branch),
-        title: `${basename(record.source)}/${record.branch}`,
+        title: hostTitle(record.source, record.branch),
         mix,
         gateway,
         access: plan,
@@ -818,7 +893,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         });
       }
       const why = signal.aborted ? "Recreate was cancelled" : `Recreate failed: ${message(caught)}`;
-      const error = `${why}${left.length > 0 ? `; not undone: ${left.join("; ")}` : ""}. The VM's commits are in the staging clone: Recreate again, or Remove.`;
+      const kept = record.mode === "clone" ? "The VM's commits are in the staging clone" : "The work is in the folder";
+      const error = `${why}${left.length > 0 ? `; not undone: ${left.join("; ")}` : ""}. ${kept}: Recreate again, or Remove.`;
       try {
         updateRecord(deps.paths, name, { state: "failed", step: null, error });
       } catch (recording) {
@@ -833,7 +909,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
 
 /**
  * Starts a sandbox host's B (and its VM, which `sbx exec` starts) and re-enables its registration.
- * An archived host also has its clone's workspace opened again (B brings back the archived one, with
+ * Every folder its VM mounts from this host must still be there. An archived host also has its workspace opened again (B brings back the archived one, with
  * its agents' history; seen with Paseo 0.18.2), since none is left open. Only a complete
  * host starts: one whose creation or removal failed is removed and created again. If this Start
  * brought the host up and a step fails, it is taken down again (B, the VM, the registration) and
@@ -846,6 +922,11 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   const startable = record.state === "active" || record.state === "stopped" || record.state === "archived";
   if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
+  }
+  // A folder the VM mounts is gone: said now, rather than a VM without it or a B that never answers.
+  const missing = missingFolders(record);
+  if (missing.length > 0) {
+    throw new Error(`cannot start ${name}: ${missingMessage(missing)}`);
   }
   // No VM starts with an sbx older than the plugin's minimum, nor before plugin start has secured
   // the instance (`applyInstanceSettings`).
@@ -862,7 +943,7 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
       await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);
       const b = await hosts.client(record.serverId);
       try {
-        workspaceId = (await b.workspaces.open({ cwd: record.staging })).id;
+        workspaceId = (await b.workspaces.open({ cwd: record.staging ?? record.source })).id;
       } finally {
         await b.dispose().catch(() => undefined);
       }

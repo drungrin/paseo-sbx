@@ -73,6 +73,7 @@ import {
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
+import { inspectFolder, missingFolders, missingMessage } from "./workspace";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -141,11 +142,20 @@ export function registerHostHandlers(
     });
   });
   server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
-  server.handle(hostBranchesRpc, async ({ source }) => {
-    const info = await inspectSource(source);
-    const branches = await listBranches(info.root);
-    if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
-    return { root: info.root, repository: await repositoryKey(info.root), current: info.branch, branches, uncommitted: info.uncommitted };
+  server.handle(hostBranchesRpc, async ({ source, folders }) => {
+    // Without `folders` (the UI before direct mode), a folder outside git or with no commit is an error, as before.
+    const info = folders ? await inspectFolder(source) : { ...(await inspectSource(source)), git: true };
+    const branches = info.git ? await listBranches(info.root) : [];
+    if (!folders && branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
+    return {
+      root: info.root,
+      git: info.git,
+      gitDirOutside: "gitDir" in info ? info.gitDir !== null : false,
+      repository: await repositoryKey(info.root),
+      current: info.branch,
+      branches,
+      uncommitted: info.uncommitted,
+    };
   });
   server.handle(agentCredentialsRpc, async () => {
     let gateway = false;
@@ -200,10 +210,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
@@ -333,7 +343,9 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
           ? "the plugin stopped while creating it"
           : record.step === CAPTURING_COMMITS
             ? "the plugin stopped while recreating it, before the VM went: the VM was not removed and still has its commits and uncommitted work; Recreate again"
-            : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
+            : record.mode === "direct"
+              ? "the plugin stopped while recreating it: the work is in the folder, Recreate again or Remove"
+              : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
       });
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);
@@ -344,6 +356,7 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
 
 const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
 const OLD_SBX = "this host was not started: ";
+const MISSING = "this host was not started, a folder its VM mounts is unavailable: ";
 
 /** Shown with each active host whose B a bring-up held back; its next Start (or bring-up) tries again. */
 function holdBack(deps: HostDeps, why: string): void {
@@ -422,7 +435,14 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
   for (const record of listRecords(deps.paths)) {
     try {
       // The reason an earlier bring-up gave no longer holds.
-      const current = record.error?.startsWith(NOT_STARTED) || record.error?.startsWith(OLD_SBX) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      const current = record.error?.startsWith(NOT_STARTED) || record.error?.startsWith(OLD_SBX) || record.error?.startsWith(MISSING) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      // As Start refuses: no B on a VM without a folder it mounts.
+      const missing = current.state === "active" ? missingFolders(current) : [];
+      if (missing.length > 0) {
+        updateRecord(deps.paths, record.name, { error: `${MISSING}${missingMessage(missing, "put it back and Start it")}` });
+        console.warn(`[paseo-sbx] ${record.name}: not started, ${missing.map((folder) => folder.problem).join("; ")}`);
+        continue;
+      }
       resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);

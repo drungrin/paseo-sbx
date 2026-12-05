@@ -37,6 +37,12 @@ export interface HostPaths {
   locksDir: string;
   /** A D-Bus address with nothing behind it: sbx then finds no keyring and keeps its own files. */
   noBus: string;
+  /** The user's home on this host. */
+  home: string;
+  /** This Paseo's home (`PASEO_HOME`, else `~/.paseo`): its config and the hosts' passwords. */
+  paseoHome: string;
+  /** The folders of the user's own sbx (state, config with its secrets, cache, sockets). */
+  userSbx: string[];
 }
 
 export function hostPaths(env: NodeJS.ProcessEnv = process.env, home = homedir()): HostPaths {
@@ -55,6 +61,15 @@ export function hostPaths(env: NodeJS.ProcessEnv = process.env, home = homedir()
     paseoRuntime: join(root, "paseo-runtime"),
     locksDir: join(root, "locks"),
     noBus: join(root, "no-bus"),
+    home,
+    paseoHome: env.PASEO_HOME || join(home, ".paseo"),
+    userSbx: [
+      join(env.XDG_STATE_HOME || join(home, ".local", "state"), "sandboxes"),
+      join(env.XDG_CONFIG_HOME || join(home, ".config"), "sandboxes"),
+      join(env.XDG_CONFIG_HOME || join(home, ".config"), "com.docker.sandboxes"),
+      join(env.XDG_CACHE_HOME || join(home, ".cache"), "sandboxes"),
+      join(home, ".sbx"),
+    ],
   };
 }
 

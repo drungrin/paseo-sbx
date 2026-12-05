@@ -106,8 +106,8 @@ The instance's sbx is given its state through a link, `$XDG_RUNTIME_DIR/psbx-<id
 
 ### What a sandbox host is made of
 
-- **A staging clone** on this host: `git clone --no-local` of the repository or worktree you picked, on the branch you picked, with a new branch cut in it if you asked for one. It has the tracked files and the history. Untracked files (such as `.env`) and uncommitted changes stay on this host, and the screen says when uncommitted changes were left out. The source's network remotes are copied without credentials in their URLs; remotes reached by a local path are not.
-- **A VM** created with `sbx create --clone` from that staging clone, with sbx's `shell` workload and the chosen agents' mixins (`--kit`), each pinned by tag and digest in this release, the memory and CPUs you chose, the repository's MCP servers as its fixed set, and the Paseo copy mounted read-only. sbx gives the VM a private clone of its own and mounts the staging clone read-only. After creation, the plugin checks every mount in `sbx inspect` (where it is, and that it is read-only) and removes the VM otherwise: sbx 0.54 can mount a read-only path ending in `.0` writable at a mangled place.
+- **A staging clone** on this host, in clone mode (the default; see [Workspace mode and extra folders](#workspace-mode-and-extra-folders) for direct mode, which has none): `git clone --no-local` of the repository or worktree you picked, on the branch you picked, with a new branch cut in it if you asked for one. It has the tracked files and the history. Untracked files (such as `.env`) and uncommitted changes stay on this host, and the screen says when uncommitted changes were left out. The source's network remotes are copied without credentials in their URLs; remotes reached by a local path are not.
+- **A VM** created with `sbx create --clone` from that staging clone (in direct mode, `sbx create` over your folder), with the extra folders you chose, with sbx's `shell` workload and the chosen agents' mixins (`--kit`), each pinned by tag and digest in this release, the memory and CPUs you chose, the repository's MCP servers as its fixed set, and the Paseo copy mounted read-only. In clone mode, sbx gives the VM a private clone of its own and mounts the staging clone read-only. After creation, the plugin checks every mount in `sbx inspect` (where it is, and that it is read-only or writable as asked) and removes the VM otherwise: sbx 0.54 can mount a read-only path ending in `.0` writable at a mangled place.
 - **B**, started by the plugin with `sbx exec` from a fresh `~/.paseo` and a password generated inside the VM. B's config turns off plugins, the relay, usage queries, voice and the web UI, and Paseo 0.19's built-in agent providers, except the host's agents that got their credential. Nothing from your daemon's environment reaches it. On a host with the Host gateway, its agents get the host front's gateway route as their base URL and the front key, read from a file in the VM, as their token (below).
 - **A registration** on your daemon as a connected host, labelled `sbx · <repository>/<branch>`, through `127.0.0.1:<port>` with B's password. The password is generated in the VM, where it stays in a file of the VM's user that B reads at each start, and read once by this host, which keeps it only in your daemon's registration.
 - **A workspace** opened on B for the clone, which the screen then opens.
@@ -119,7 +119,8 @@ A failed or cancelled step undoes the earlier ones. If part of the undo fails, t
 Only these, each set from this host:
 
 - **B's port**, published on this host's `127.0.0.1` only, protected by B's password.
-- **The Paseo copy**, mounted read-only, and **the staging clone**, read-only.
+- **The Paseo copy**, mounted read-only, and **the staging clone**, read-only. In direct mode, **your workspace folder** instead, read-write (and, for a worktree, its repository's git folder).
+- **The extra folders** you chose for that sandbox, each read-only or read-write, at its own path or the one you gave.
 - **Network destinations**: the instance denies everything by default, and each VM may reach its agents' kits' own destinations (sbx provisions them with each kit: a host without Claude has none of Anthropic's), its host front (with the Host gateway, an endpoint through it, or Kubernetes), its agents' HTTPS endpoints and the destinations of its repository. Nothing else gets out. The `shell` workload brings no destination of its own: unlike the old Claude workload, apt's `deb.debian.org` is not open unless the repository's rules add it.
 - **Secrets as placeholders**: the VM sees a placeholder; sbx's proxy on this host swaps it for the real value in HTTPS requests to the service's hosts (an HTTPS endpoint's own host, for its token; sbx 0.55 and later swap nothing in plain HTTP), and only when the VM may reach them.
 - **A front key**, on a host with the Host gateway, an endpoint through the front, or Kubernetes: a random key of that sandbox, in `~/.paseo-sbx-front-key` and the VM's kubeconfig. It opens only that sandbox's host front, on this host's loopback, which no other sandbox may reach; the front takes it off and adds the real credential on this host. **Recreate** makes a new one; **Remove** deletes it.
@@ -127,7 +128,7 @@ Only these, each set from this host:
 - **Ports you publish**, on `127.0.0.1` only.
 - **Kubernetes**, on a host made with it: the API of the single context chosen for that sandbox, through the host's front, with this host's credentials, which stay here (see [Kubernetes](#kubernetes)).
 
-There are no other mounts: your home, your Claude config and your other projects are not in the VM.
+There are no other mounts: your home, your Claude config and the projects you did not choose are not in the VM.
 
 ### Design decisions
 
@@ -162,19 +163,45 @@ There are no other mounts: your home, your Claude config and your other projects
 - **A destination the agent needs** shows under **Blocked** in **Network**, with **Allow**, which adds it to the repository's rules. Never allow your Paseo daemon's port or a whole host address: the VM could then reach this host.
 - **Where an agent's login comes from**: see [Agents and their credentials](#agents-and-their-credentials).
 
+## Workspace mode and extra folders
+
+Each sandbox gets its workspace folder in one of two modes, chosen when it is created and fixed for its life (to change it, create another sandbox):
+
+| | **Clone** (the default) | **Direct** |
+| --- | --- | --- |
+| What the VM sees | The staging clone: tracked files and history. Untracked files such as `.env` stay on this host. | Your folder itself, read-write at its own path: untracked files included, and changes land on this host at once. A folder inside a repository gives the VM the whole repository, from its top, as clone mode does. |
+| Folder | A git repository or worktree, on a branch with a commit | Any folder: a repository (on whatever is checked out, a detached HEAD or no commit yet included), or a folder outside git, such as the parent folder of several repositories |
+| Branch | The one you pick, or a new one cut in the clone | Whatever is checked out; the plugin never switches branches in your folder |
+| Recreate | Brings the VM's commits into the staging clone first | Nothing to save: the work is in the folder |
+| Remove | Deletes the VM and the staging clone | Deletes the VM; your folder is never touched |
+
+A worktree other than the main one keeps its git data in the main repository's `.git`: in direct mode the plugin mounts that folder too, read-write at its own path, so git works in the VM (unless an extra folder already mounts it read-write). It is found when the sandbox is created, from the folder's `.git` file, and taken only if it names the folder back (a worktree's entry in the main repository, a submodule's `core.worktree`): a `.git` file pointing anywhere else, as a VM that had the folder may write, is refused. It is checked like an extra folder, and kept: **Recreate** never reads it again from the folder, which the VM can change. For the same reason the plugin runs no `git status` in a direct-mode folder (its filters would run what the VM configured on this host).
+
+**Extra folders** are mounted directly in both modes (sbx never clones them): each a folder on this host, at its own path in the VM or at the path you give, read-write unless you mark it read-only. They suit a multi-repository project: the other repositories, shared libraries, docs. Paseo opens a workspace on the sandbox host for the workspace folder only; to work in an extra folder from Paseo, open a workspace on the sandbox host the usual way, with its path. An extra folder that is itself a non-main worktree has the same need for its repository's `.git`: add that folder as another extra.
+
+The plugin refuses, before anything is made:
+
+- in either mode, an extra folder that is the workspace folder, holds it or is inside it (in clone mode it would show the VM what the clone leaves out), and an extra folder that is, holds or is inside another one (the VM would reach the inner one through the outer one, read-only or not);
+- for an extra folder, and for the workspace folder in direct mode: a path that is not an existing folder or has a colon; `/`; your home folder itself; and any folder that holds or is inside the plugin's state, Paseo's home (`$PASEO_HOME`, else `~/.paseo`) or your own sbx's state (`~/.local/state/sandboxes`, `~/.config/sandboxes`, `~/.config/com.docker.sandboxes`, `~/.cache/sandboxes`, `~/.sbx`), compared after following symlinks;
+- a path in the VM that is not absolute, has a colon or `..`, is `/`, is `/home/agent` or a folder above it (the agents are installed there) or inside `/home/agent/.paseo` (B's setup empties it), overlaps `/run/sandbox/source`, the workspace folder, the plugin's state or the repository's git folder, or overlaps the path of another extra folder. A trailing slash is fine.
+
+Your repository's last mode and extra folders are kept in the plugin's settings (`hostWorkspaceMode`, `hostMounts`) for the next sandbox. **Recreate** checks the host's extra folders (or the new ones given) again before anything changes, and in direct mode refuses a workspace folder or git folder that now leads elsewhere (swapped for a symlink); **Start** (and the plugin's start, for running hosts) checks that every folder the VM mounts is still there: a folder that is gone, no longer a folder, unreadable or now leading elsewhere (swapped for a symlink) stops either, named. **Recreate** can leave out an extra folder that is gone, not the workspace folder nor the git folder: for those, put them back or remove the host.
+
+**What direct mode and read-write extra folders give the agents.** They read everything in those folders (`.env` files, keys) and can change or delete any file in them. In a repository they can also write `.git/hooks` and `.git/config` (`core.fsmonitor`, for one), which git on this host runs the next time you use that repository there. Clone mode keeps both out of reach. Two sandboxes may share a folder in direct mode: sbx allows it, and so does the plugin.
+
 ## Recreate
 
-A host's agents are fixed when its VM is made. **Recreate**, in a host's **Agents**, makes the VM again with the agents chosen there, at this release's versions; it also moves a host created before the catalog ("Claude (old base)") to the `shell` workload. It keeps the host's name, port, repository, branch, memory and CPUs, and staging clone, and your repository's choice for new sandboxes does not change.
+A host's agents are fixed when its VM is made. **Recreate**, in a host's **Agents**, makes the VM again with the agents chosen there, at this release's versions; it also moves a host created before the catalog ("Claude (old base)") to the `shell` workload. It keeps the host's name, port, repository, branch, workspace mode, memory and CPUs, and staging clone, and your repository's choice for new sandboxes does not change. Its extra folders are the ones given, else the recorded ones, checked again first. A direct-mode host has no step 1 below: its work is in its folder.
 
 1. B stops, and the VM's commits come into the staging clone: every branch of the VM is fetched from `sandbox-<sandbox>`, and each branch of the staging clone moves forward to the VM's (or is created). Only refs move: nothing is checked out, and git runs without your global config or any hook. The staging clone's files stay as they were, so `git status` there shows the VM's changes as missing; the new VM is cloned from its commits. A stopped host's VM is started for this. If the fetch fails, a branch there moved apart from the VM's, or you **Cancel** here, nothing changes: B starts again (or the VM stops again, if it was stopped).
-2. B's registration and the VM go, and with the VM its uncommitted work, B's agents and their history, and the host's own secrets. The screen lists those secrets by name: a key a chosen agent's card asks for can be typed there again; store the others again in **Secrets** once it is recreated.
-3. The VM is made again from the staging clone, as at creation: each agent's access (the Host gateway, an endpoint, a key), the repository's MCP servers and network rules, B with its agents on or off, and its workspace. The ports the host had published are published again.
+2. B's registration and the VM go, and with the VM its uncommitted work (in direct mode that work is in your folder, and stays), B's agents and their history, and the host's own secrets. The screen lists those secrets by name: a key a chosen agent's card asks for can be typed there again; store the others again in **Secrets** once it is recreated.
+3. The VM is made again from the staging clone (clone mode) or over your folder (direct mode), as at creation: each agent's access (the Host gateway, an endpoint, a key), the repository's MCP servers and network rules, B with its agents on or off, and its workspace. The ports the host had published are published again.
 
 On the screen, the agent cards start from the host's recorded access: each agent's mode, and an endpoint's URL, header, API type and model, never its token. An HTTPS endpoint needs its token again, since sbx drops a sandbox's secrets with its VM: its card asks for it, and **Recreate VM…** waits, saying why, until it is given. An endpoint through the host front with the same URL needs none: the server reuses the token stored on this host.
 
 Through the plugin's RPC, an agent kept without an access chosen for it keeps its recorded endpoint; without an HTTPS endpoint's token, Recreate is refused before step 1. If a front endpoint's token is no longer stored (a Recreate that failed after removing the old VM), Recreate asks for it again.
 
-If step 3 fails, or you **Cancel** it, what it made is taken away and the host is left failed, with its staging clone and the VM's commits in it: **Recreate** again from its **Details**, or **Remove** it. Only a host a Recreate left failed can be recreated: one that failed while being created or removed is finished with **Remove**.
+If step 3 fails, or you **Cancel** it, what it made is taken away and the host is left failed, with its staging clone and the VM's commits in it (clone mode) or your folder as it was (direct mode): **Recreate** again from its **Details**, or **Remove** it. Only a host a Recreate left failed can be recreated: one that failed while being created or removed is finished with **Remove**.
 
 ## Kubernetes
 

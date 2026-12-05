@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID } from "./catalog";
+import { hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
 
 /**
  * A sandbox host: one Docker Sandboxes microVM running its own Paseo daemon (host B), registered on
@@ -23,7 +24,10 @@ export type KubeSelection = z.infer<typeof kubeSelectionSchema>;
 export const hostRecordSchema = z.object({
   /** sbx sandbox name. */
   name: z.string(),
-  /** The repository or worktree the user picked, on the host. */
+  /**
+   * The repository or worktree the user picked, on the host (its top folder); in direct mode, the
+   * folder the VM mounts, which need not be a repository.
+   */
   source: z.string(),
   /**
    * The settings key of its repository (`repositoryKey`), shared by every worktree of it: its
@@ -31,10 +35,24 @@ export const hostRecordSchema = z.object({
    * worked out from `source` then.
    */
   repository: z.string().nullable().default(null),
-  /** Branch the clone is on: the new branch when one was asked for, else the base branch. */
-  branch: z.string(),
-  /** Host-side staging clone given to `sbx create --clone` (tracked files and history). */
-  staging: z.string(),
+  /**
+   * Clone mode: the branch the clone is on (the new branch when one was asked for, else the base
+   * branch). Direct mode: the branch checked out in the folder at creation, null outside git or
+   * on a detached HEAD.
+   */
+  branch: z.string().nullable(),
+  /** How the VM gets the workspace (`shared/workspace.ts`); fixed for the host's life. */
+  mode: workspaceModeSchema.default("clone"),
+  /** Clone mode: the host-side staging clone given to `sbx create --clone` (tracked files and history). Null in direct mode. */
+  staging: z.string().nullable(),
+  /** Extra folders mounted directly in the VM, as checked at creation or the last Recreate. */
+  mounts: z.array(hostMountSchema).default([]),
+  /**
+   * Direct mode: the repository's git folder outside the workspace (a worktree's), found on this host
+   * at creation and kept, never read again from the folder the VM writes. Mounted read-write at its
+   * own path unless an extra folder already mounts it so.
+   */
+  gitDir: z.string().nullable().default(null),
   /** Host loopback port B is published on. */
   port: z.number().int(),
   /** Connected-host registration on this daemon, once added. */
@@ -145,12 +163,16 @@ const operationViewSchema = z.object({
 export const createHostRpc = defineRpc({
   name: "hosts.create",
   input: z.object({
-    /** Absolute path of a git repository or worktree on the host. */
+    /** Absolute path of a git repository or worktree on the host; in direct mode, any folder. */
     source: z.string().min(1),
-    /** Branch to start from; the source's current branch when omitted. */
+    /** Clone (the default, as before) or direct (`shared/workspace.ts`). */
+    mode: workspaceModeSchema.optional(),
+    /** Clone mode only: the branch to start from; the source's current branch when omitted. */
     branch: z.string().min(1).optional(),
-    /** A new branch cut from `branch` in the sandbox's clone; the source repository is not touched. */
+    /** Clone mode only: a new branch cut from `branch` in the sandbox's clone; the source repository is not touched. */
     newBranch: z.string().min(1).optional(),
+    /** Extra folders mounted directly in the VM, in both modes; none when omitted. */
+    mounts: z.array(mountInputSchema).optional(),
     memoryMiB: z.number().int().min(512).optional(),
     /** 0 or omitted: sbx's default. */
     cpus: z.number().int().min(0).optional(),
@@ -268,6 +290,8 @@ export const recreateHostRpc = defineRpc({
      * anything changes); any other mode follows the defaults of `hosts.create`.
      */
     access: accessMapSchema.optional(),
+    /** Its extra folders from now on; omitted keeps the recorded ones (checked again). */
+    mounts: z.array(mountInputSchema).optional(),
   }),
   output: operationViewSchema,
 });
@@ -279,17 +303,29 @@ export const cancelHostRpc = defineRpc({
   output: z.object({ cancelled: z.boolean() }),
 });
 
-/** The branches a sandbox host can start from in a repository on this host. */
+/**
+ * The branches a sandbox host can start from in a repository on this host. With `folders`, a folder
+ * outside git (`git: false`) or a repository with no commit (no branches) is answered too, for
+ * direct mode, instead of an error.
+ */
 export const hostBranchesRpc = defineRpc({
   name: "hosts.branches",
-  input: z.object({ source: z.string().min(1) }),
+  input: z.object({ source: z.string().min(1), folders: z.boolean().optional() }),
   output: z.object({
     root: z.string(),
+    /** A git repository; false only with `folders`. */
+    git: z.boolean(),
+    /**
+     * Its git folder is outside it (a non-main worktree, a submodule): mounted as an extra folder,
+     * git does not work in it unless that folder is mounted too. Answered with `folders` only
+     * (false without it, as the UI before direct mode never asks).
+     */
+    gitDirOutside: z.boolean(),
     /** Its settings key (`repositoryKey`): where the agents last chosen for it are kept. */
     repository: z.string(),
     current: z.string().nullable(),
     branches: z.array(z.string()),
-    /** Tracked files with uncommitted changes: they stay out of the sandbox. */
+    /** Tracked files with uncommitted changes: they stay out of a clone. 0 with `folders`, which does not count them. */
     uncommitted: z.number(),
   }),
 });

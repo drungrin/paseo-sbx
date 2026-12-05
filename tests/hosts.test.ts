@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -93,7 +93,10 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     source: "/src/app",
     repository: null,
     branch: "main",
+    mode: "clone",
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
+    mounts: [],
+    gitDir: null,
     port: 40123,
     workload: null,
     mix: [],
@@ -2080,7 +2083,7 @@ exec "${realGit}" "$@"
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const created = await createHost(deps, hostsApi, { source: repo, newBranch: "feat/try" });
     expect(created.record.branch).toBe("feat/try");
-    expect(gitRun(created.record.staging, "branch", "--show-current")).toBe("feat/try");
+    expect(gitRun(created.record.staging!, "branch", "--show-current")).toBe("feat/try");
     expect(gitRun(repo, "branch", "--list", "feat/try")).toBe("");
     expect(hostsApi.added).toMatchObject([{ label: "sbx · app/feat/try" }]);
     await expect(createHost(deps, hostsApi, { source: repo, newBranch: "bad..name" })).rejects.toThrow(/not a valid branch name/);
@@ -2427,7 +2430,8 @@ exec "${realGit}" "$@"
     /** A Claude host, with its VM's clone a commit ahead of the staging clone. */
     async function hostWithWork() {
       const created = await createHost(deps, hostsApi, { source: repo });
-      const { name, staging } = created.record;
+      const { name } = created.record;
+      const staging = created.record.staging!;
       vm = join(root, "vm");
       execFileSync("git", ["clone", "-q", staging, vm]);
       writeFileSync(join(vm, "work.txt"), "from the VM\n");
@@ -2443,21 +2447,21 @@ exec "${realGit}" "$@"
 
     it("refuses conflicting kits before stopping or changing an active host", async () => {
       const before = await hostWithWork();
-      const refs = gitRun(before.staging, "show-ref");
+      const refs = gitRun(before.staging!, "show-ref");
       daemons.stop.mockClear();
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "pi"] })).rejects.toThrow(/Claude Code and Pi.*anthropic/);
       expect(calls).toEqual([]);
       expect(daemons.stop).not.toHaveBeenCalled();
       expect(hostsApi.removed).toEqual([]);
       expect(readRecord(paths, before.name)).toEqual(before);
-      expect(gitRun(before.staging, "show-ref")).toBe(refs);
+      expect(gitRun(before.staging!, "show-ref")).toBe(refs);
     });
 
     it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
       const before = await hostWithWork();
       credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\n";
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets: [{ service: "openai", value: "sk-test-2" }] });
-      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       const verbs = calls.map((args) => args.slice(0, 2).join(" "));
       // The old VM goes before the new one's secret is stored (it would take it along), then the new VM.
       expect(verbs.indexOf("rm -f")).toBeLessThan(verbs.indexOf("secret set"));
@@ -2465,14 +2469,14 @@ exec "${realGit}" "$@"
       const create = calls.find((args) => args[0] === "create")!;
       expect(create).toEqual(expect.arrayContaining(["--name", before.name, "-p", `127.0.0.1:${before.port}:6767`, "--memory", "4096m", "--cpus", "2"]));
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("codex")!.ref]);
-      expect(create.slice(-3)).toEqual([WORKLOAD.ref, before.staging, `${paths.paseoRuntime}:ro`]);
+      expect(create.slice(-3)).toEqual([WORKLOAD.ref, before.staging!, `${paths.paseoRuntime}:ro`]);
       expect(calls.flat()).not.toContain("sk-test-2");
       expect(hostsApi.removed).toEqual(["hst_1"]);
       expect(hostsApi.added).toHaveLength(1);
       expect(after).toMatchObject({
         name: before.name,
         port: before.port,
-        staging: before.staging,
+        staging: before.staging!,
         state: "active",
         step: null,
         error: null,
@@ -2495,11 +2499,11 @@ exec "${realGit}" "$@"
       listed = [{ name: before.name, status: "stopped" }];
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
       expect(calls[calls.findIndex((args) => args[0] === "ls") + 1]).toEqual(["exec", before.name, "true"]);
-      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       expect(after.state).toBe("active");
 
       writeRecord(paths, { ...readRecord(paths, before.name)!, state: "stopped" });
-      gitRun(before.staging, "remote", "remove", `sandbox-${before.name}`);
+      gitRun(before.staging!, "remote", "remove", `sandbox-${before.name}`);
       calls = [];
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/Nothing was changed/);
       expect(calls.filter((args) => args[0] === "exec" || args[0] === "stop" || args[0] === "rm")).toEqual([
@@ -2520,9 +2524,9 @@ exec "${realGit}" "$@"
     it("changes nothing when the VM's commits cannot be brought in", async () => {
       const before = await hostWithWork();
       // The staging clone moved on its own: the VM's main is apart from it.
-      writeFileSync(join(before.staging, "other.txt"), "x\n");
-      gitRun(before.staging, "add", "other.txt");
-      gitRun(before.staging, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "other");
+      writeFileSync(join(before.staging!, "other.txt"), "x\n");
+      gitRun(before.staging!, "add", "other.txt");
+      gitRun(before.staging!, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "other");
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["codex"] })).rejects.toThrow(/Nothing was changed: .*main moved apart/);
       expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
       expect(hostsApi.removed).toEqual([]);
@@ -2539,8 +2543,8 @@ exec "${realGit}" "$@"
       );
       const failed = readRecord(paths, before.name)!;
       expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null, recreating: true });
-      expect(existsSync(before.staging)).toBe(true);
-      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      expect(existsSync(before.staging!)).toBe(true);
+      expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       // Its new secret went again with the undo.
       expect(calls).toContainEqual(["secret", "rm", "openai", "--sandbox", before.name, "-f"]);
       // sbx has no VM for it now: nothing to bring in, Recreate builds it.
@@ -2567,7 +2571,7 @@ exec "${realGit}" "$@"
       await expect(removing).rejects.toThrow(/still being created/);
       expect(calls).toContainEqual(["rm", "-f", before.name]);
       expect(readRecord(paths, before.name)).toMatchObject({ state: "failed", recreating: true, step: null });
-      expect(gitRun(before.staging, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
+      expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
     });
 
     it("changes nothing when cancelled while it brings the commits in", async () => {
@@ -2600,7 +2604,7 @@ exec "${realGit}" "$@"
       writeRecord(paths, { ...readRecord(paths, before.name)!, state: "provisioning" });
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/being created/);
       writeRecord(paths, { ...readRecord(paths, before.name)!, state: "active" });
-      rmSync(before.staging, { recursive: true, force: true });
+      rmSync(before.staging!, { recursive: true, force: true });
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/staging clone .* is gone/);
       expect(calls.some((args) => args[0] === "rm")).toBe(false);
     });
@@ -3215,6 +3219,257 @@ exec "${realGit}" "$@"
       "hosts.remove",
     ]);
   });
+  describe("workspace mode and extra folders", () => {
+    let multi: string;
+    let libs: string;
+    let lone: string;
+    const runtimeMount = () => ({ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true });
+    const own = (path: string, readOnly = false) => ({ host_path: path, container_target: path, read_only: readOnly });
+    const createArgs = () => calls.filter((args) => args[0] === "create").at(-1)!;
+
+    beforeEach(() => {
+      multi = join(root, "multi");
+      makeRepo(join(multi, "api"));
+      writeFileSync(join(multi, ".env"), "FAKE=1\n");
+      libs = join(root, "libs");
+      mkdirSync(libs);
+      lone = makeRepo(join(root, "lone"));
+    });
+
+    it("creates a direct-mode host over a folder outside git, with its extras, and Remove leaves the folder", async () => {
+      inspectMounts = [own(multi), own(libs, true), { host_path: lone, container_target: "/work/lone", read_only: false }, runtimeMount()];
+      const created = await createHost(deps, hostsApi, {
+        source: multi,
+        mode: "direct",
+        mounts: [{ path: libs, readOnly: true }, { path: lone, target: "/work/lone/" }],
+      });
+      const name = created.record.name;
+      expect(createArgs()).not.toContain("--clone");
+      expect(createArgs().slice(-5)).toEqual([WORKLOAD.ref, multi, `${libs}:ro`, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
+      expect(created.uncommitted).toBe(0);
+      expect(created.record).toMatchObject({
+        mode: "direct",
+        source: multi,
+        staging: null,
+        branch: null,
+        gitDir: null,
+        state: "active",
+        mounts: [
+          { path: libs, target: null, readOnly: true },
+          { path: lone, target: "/work/lone", readOnly: false },
+        ],
+      });
+      expect(hostsApi.added).toMatchObject([{ label: "sbx · multi" }]);
+      expect(hostsApi.workspaceCreates).toEqual([{ source: { kind: "directory", path: multi }, title: "multi" }]);
+      expect(existsSync(join(paths.stagingDir, name))).toBe(false);
+
+      await removeHost(deps, hostsApi, name);
+      expect(readRecord(paths, name)).toBeNull();
+      expect(readFileSync(join(multi, ".env"), "utf8")).toBe("FAKE=1\n");
+      expect(existsSync(join(multi, "api", "README.md"))).toBe(true);
+      expect(existsSync(join(lone, "README.md"))).toBe(true);
+    });
+
+    it("undoes a direct-mode creation sbx mounted wrong, and leaves the folder", async () => {
+      inspectMounts = [own(multi), own(libs, false), runtimeMount()];
+      await expect(createHost(deps, hostsApi, { source: multi, mode: "direct", mounts: [{ path: libs, readOnly: true }] })).rejects.toThrow(
+        `${libs} is mounted writable`,
+      );
+      expect(listRecords(paths)).toEqual([]);
+      expect(readFileSync(join(multi, ".env"), "utf8")).toBe("FAKE=1\n");
+    });
+
+    it("mounts a direct worktree's git folder, and names the host after its branch", async () => {
+      const worktree = join(root, "lone-wt");
+      gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
+      inspectMounts = [own(worktree), own(join(lone, ".git")), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: worktree, mode: "direct" });
+      expect(createArgs().slice(-3)).toEqual([worktree, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
+      expect(created.record).toMatchObject({ branch: "wt", gitDir: join(lone, ".git"), staging: null });
+      expect(hostsApi.added).toMatchObject([{ label: "sbx · lone-wt/wt" }]);
+    });
+
+    it("gives a clone-mode host its extras next to the clone", async () => {
+      inspectMounts = [own(libs), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: repo, mounts: [{ path: libs }] });
+      expect(createArgs()).toContain("--clone");
+      expect(createArgs().slice(-3)).toEqual([created.record.staging, libs, `${paths.paseoRuntime}:ro`]);
+      expect(created.record).toMatchObject({ mode: "clone", branch: "main", mounts: [{ path: libs, target: null, readOnly: false }] });
+    });
+
+    it("refuses, before anything is made, a branch in direct mode and the folders no VM may get", async () => {
+      mkdirSync(paths.root, { recursive: true });
+      mkdirSync(join(root, "home"), { recursive: true });
+      const app = makeRepo(join(root, "project", "app"));
+      symlinkSync(paths.root, join(root, "plugin-link"));
+      const refused: [Parameters<typeof createHost>[2], RegExp][] = [
+        [{ source: multi, mode: "direct", branch: "main" }, /choose no branch/],
+        [{ source: multi, mode: "direct", newBranch: "x" }, /choose no branch/],
+        [{ source: repo, mounts: [{ path: join(root, "plugin-link") }] }, /is the plugin's state/],
+        [{ source: app, mounts: [{ path: join(root, "project") }] }, /holds the workspace folder .* such as \.env/],
+        [{ source: multi, mode: "direct", mounts: [{ path: libs, target: "/home/agent/.paseo/libs" }] }, /empties it/],
+        [{ source: join(root, "home"), mode: "direct" }, /your home folder/],
+        [{ source: paths.root, mode: "direct" }, /plugin's state/],
+      ];
+      for (const [input, error] of refused) await expect(createHost(deps, hostsApi, input)).rejects.toThrow(error);
+      expect(calls.some((args) => args[0] === "create" || args[0] === "rm")).toBe(false);
+      expect(listRecords(paths)).toEqual([]);
+    });
+
+    it("recreates a direct-mode host with other extras and no commits to save, and refuses one that is gone before anything changes", async () => {
+      inspectMounts = [own(multi), own(libs, true), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: multi, mode: "direct", mounts: [{ path: libs, readOnly: true }] });
+      const name = created.record.name;
+      const base = deps.run;
+      deps.run = async (args, options) =>
+        args[0] === "ls" && args[1] === "--json" ? ok(JSON.stringify([{ name, status: "stopped", memory_mib: 4096, cpus: 2, ports: [] }])) : base(args, options);
+      inspectMounts = [own(multi), { host_path: lone, container_target: "/work/lone", read_only: false }, runtimeMount()];
+      calls = [];
+      const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"], mounts: [{ path: lone, target: "/work/lone" }] });
+      // A stopped clone-mode VM is started to read its commits; a direct one has none to read.
+      expect(calls.some((args) => args[0] === "exec" && args.at(-1) === "true")).toBe(false);
+      expect(createArgs()).not.toContain("--clone");
+      expect(createArgs().slice(-3)).toEqual([multi, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
+      expect(after).toMatchObject({ mode: "direct", state: "active", mounts: [{ path: lone, target: "/work/lone", readOnly: false }] });
+
+      // Omitted mounts are the recorded ones, checked again: one that is gone stops it before B or the VM.
+      rmSync(lone, { recursive: true, force: true });
+      daemons.stop.mockClear();
+      calls = [];
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(`${lone} does not exist`);
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
+      expect(readRecord(paths, name)).toMatchObject({ state: "active", error: null });
+    });
+
+    it("refuses to start a host whose folder is gone, naming it, before B or the VM", async () => {
+      const name = "paseo-host-multi-0000000c";
+      const gone = join(root, "gone");
+      writeRecord(paths, record({ name, mode: "direct", source: multi, staging: null, branch: null, mounts: [{ path: gone, target: null, readOnly: false }], state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`cannot start ${name}: ${gone} (an extra folder) is gone: put it back, or Recreate the host without it`);
+      rmSync(multi, { recursive: true, force: true });
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${multi} (its workspace folder) is gone; ${gone} (an extra folder) is gone: put it back, or remove the host`);
+      // Recreate cannot leave out the git folder either.
+      mkdirSync(multi);
+      mkdirSync(gone);
+      writeRecord(paths, { ...readRecord(paths, name)!, gitDir: join(root, "moved", ".git") });
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${join(root, "moved", ".git")} (its repository's git folder) is gone: put it back, or remove the host`);
+      expect(daemons.start).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+    });
+
+    it("never takes the git folder from the folder the VM writes, and checks the one found at creation", async () => {
+      // Creation: a `.git` file pointing at another repository (as a VM that had the folder may
+      // write) is refused, and so is a real worktree whose git folder is inside the plugin's state.
+      const pointing = join(root, "pointing");
+      mkdirSync(pointing);
+      writeFileSync(join(pointing, ".git"), `gitdir: ${join(lone, ".git")}\n`);
+      await expect(createHost(deps, hostsApi, { source: pointing, mode: "direct" })).rejects.toThrow(/does not name .* back as its working tree/);
+      const inside = makeRepo(join(paths.root, "evil"));
+      gitRun(inside, "worktree", "add", "-q", join(root, "evil-wt"), "-b", "wt");
+      await expect(createHost(deps, hostsApi, { source: join(root, "evil-wt"), mode: "direct" })).rejects.toThrow(/is inside the plugin's state/);
+      expect(calls.some((args) => args[0] === "create")).toBe(false);
+
+      // Recreate: the VM turns the folder into a "worktree" of another repository; nothing of it is mounted.
+      inspectMounts = [own(multi), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: multi, mode: "direct" });
+      writeFileSync(join(multi, ".git"), `gitdir: ${join(lone, ".git")}\n`);
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" && args[1] === "--json" ? ok("[]") : base(args, options));
+      calls = [];
+      const after = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
+      expect(after.gitDir).toBeNull();
+      expect(createArgs().slice(-2)).toEqual([multi, `${paths.paseoRuntime}:ro`]);
+      expect(calls.flat()).not.toContain(join(lone, ".git"));
+    });
+
+    it("refuses to Recreate a host whose recorded git folder now leads elsewhere, before anything changes", async () => {
+      const worktree = join(root, "lone-wt");
+      gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
+      inspectMounts = [own(worktree), { host_path: lone, container_target: "/main", read_only: false }, own(join(lone, ".git")), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: worktree, mode: "direct", mounts: [{ path: lone, target: "/main" }] });
+      const name = created.record.name;
+      const base = deps.run;
+      deps.run = async (args, options) =>
+        args[0] === "ls" && args[1] === "--json" ? ok(JSON.stringify([{ name, status: "stopped", memory_mib: 4096, cpus: 2, ports: [] }])) : base(args, options);
+      // Intact, the recorded path is the one mounted.
+      calls = [];
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      expect(createArgs().slice(-4)).toEqual([worktree, `${lone}:/main`, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
+
+      // The VM, through /main, swaps the git folder for a symlink to another repository's, or the plugin's state.
+      const other = makeRepo(join(root, "other"));
+      renameSync(join(lone, ".git"), join(lone, ".git.old"));
+      for (const [target, error] of [
+        [join(other, ".git"), `the repository's git folder ${join(lone, ".git")} now leads to ${join(other, ".git")}`],
+        [paths.root, `now leads to ${paths.root}`],
+      ]) {
+        rmSync(join(lone, ".git"), { force: true });
+        symlinkSync(target, join(lone, ".git"));
+        daemons.stop.mockClear();
+        calls = [];
+        await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(error);
+        expect(daemons.stop).not.toHaveBeenCalled();
+        expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
+      }
+      // Start and the plugin's start refuse it too: sbx would mount what the path leads to now.
+      writeRecord(paths, { ...readRecord(paths, name)!, state: "stopped" });
+      daemons.start.mockClear();
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${join(lone, ".git")} (its repository's git folder) now leads to ${paths.root}: put it back, or remove the host`);
+      writeRecord(paths, { ...readRecord(paths, name)!, state: "active" });
+      await bringUpHosts(deps);
+      expect(daemons.start).not.toHaveBeenCalled();
+      expect(readRecord(paths, name)?.error).toMatch(/now leads to/);
+    });
+
+    it("brings up no host whose folder is gone at plugin start, and says why", async () => {
+      const name = "paseo-host-multi-0000000d";
+      const gone = join(root, "gone");
+      writeRecord(paths, record({ name, mode: "direct", source: multi, staging: null, branch: null, mounts: [{ path: gone, target: null, readOnly: true }], state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+      await bringUpHosts(deps);
+      expect(daemons.start).not.toHaveBeenCalled();
+      expect(readRecord(paths, name)?.error).toBe(`this host was not started, a folder its VM mounts is unavailable: ${gone} (an extra folder) is gone: put it back and Start it, or Recreate the host without it`);
+      mkdirSync(gone);
+      await bringUpHosts(deps);
+      expect(daemons.start).toHaveBeenCalledOnce();
+      expect(readRecord(paths, name)?.error).toBeNull();
+    });
+
+    it("answers hosts.branches for folders outside git or with no commit only when asked", async () => {
+      const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+      registerHostHandlers(
+        { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+        deps,
+        new HostObserver(deps, async () => 30),
+        () => {
+          throw new Error("not in this test");
+        },
+        async () => ({}),
+      );
+      const branches = handlers.get("hosts.branches")!;
+      await expect(branches({ source: multi }, {})).rejects.toThrow(/not a git repository/);
+      expect(await branches({ source: multi, folders: true }, {})).toEqual({
+        root: multi,
+        git: false,
+        gitDirOutside: false,
+        repository: `dir:${multi}`,
+        current: null,
+        branches: [],
+        uncommitted: 0,
+      });
+      const fresh = join(root, "fresh");
+      mkdirSync(fresh);
+      gitRun(fresh, "init", "-q", "-b", "main");
+      await expect(branches({ source: fresh }, {})).rejects.toThrow(/has no commit yet/);
+      expect(await branches({ source: fresh, folders: true }, {})).toMatchObject({ git: true, branches: [], current: "main" });
+      gitRun(lone, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
+      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, current: "wt" });
+      // Without `folders` (the UI before direct mode) nothing more is asked of git.
+      expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: false, current: "wt" });
+      expect(await branches({ source: repo }, {})).toMatchObject({ git: true, gitDirOutside: false, branches: ["main"], current: "main" });
+    });
+  });
+
 });
 
 
