@@ -273,12 +273,13 @@ export async function setHostMcp(
   if (!WITH_SANDBOX.has(record.state)) throw new Error(`sandbox host ${name} is ${record.state}: its MCP servers change once it is made`);
   const wanted = [...new Set(servers)];
   for (const server of wanted) if (!MCP_NAME_PATTERN.test(server)) throw new Error(`not an MCP server name: ${JSON.stringify(server)}`);
-  const added = wanted.filter((server) => !record.mcp.includes(server));
-  if (added.length > 0) {
-    const known = new Set(await registeredHostMcp(deps.run));
-    const unknown = added.filter((server) => !known.has(server));
-    if (unknown.length > 0) throw new Error(`not registered: ${unknown.join(", ")}`);
-  }
+  const known = wanted.some((server) => !record.mcp.includes(server)) ? new Set(await registeredHostMcp(deps.run)) : null;
+  // Checked again with nothing awaited before the write: a Recreate that started meanwhile has read
+  // the choice already, so a later one is refused rather than lost.
+  const current = readRecord(deps.paths, name);
+  if (!current || !WITH_SANDBOX.has(current.state)) throw new Error(`sandbox host ${name} is ${current?.state ?? "gone"}: its MCP servers change once it is made`);
+  const unknown = wanted.filter((server) => !current.mcp.includes(server) && !known?.has(server));
+  if (unknown.length > 0) throw new Error(`not registered: ${unknown.join(", ")}`);
   updateRecord(deps.paths, name, { mcp: wanted });
   try {
     await applyHostMcp(deps.run, deps.paths, name);

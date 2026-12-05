@@ -271,7 +271,16 @@ export async function setHostSkills(
   }
   if (record.skills === null) throw new Error(`${name} was made before per-sandbox skills and sees the whole library: Recreate it to choose its skills`);
   // Checked and recorded between library changes: a skill removed meanwhile is not recorded.
-  const updated = await libraryTurn(async () => updateRecord(deps.paths, name, { skills: await checkSkills(deps.run, skills) }));
+  const updated = await libraryTurn(async () => {
+    const chosen = await checkSkills(deps.run, skills);
+    // Checked again with nothing awaited before the write: a Recreate that started meanwhile has read
+    // the choice already, so a later one is refused rather than lost.
+    const current = readRecord(deps.paths, name);
+    if (!current || (current.state !== "active" && current.state !== "stopped" && current.state !== "archived")) {
+      throw new Error(`sandbox host ${name} is ${current?.state ?? "gone"}: its skills change once it is made`);
+    }
+    return updateRecord(deps.paths, name, { skills: chosen });
+  });
   // The choice is recorded: a copy that fails is kept for its screen (`skillsSyncError`) and retried at Start.
   await syncSkills(deps, name).catch(() => undefined);
   return updated;

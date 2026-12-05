@@ -230,11 +230,13 @@ describe("a host's skills folder", () => {
     host(A, { skills: ["one"] });
     await syncSkills({ paths, run }, A);
     skill("one", { "SKILL.md": "v2", "ref.md": "r2" });
-    chmodSync(join(store, "one", "ref.md"), 0o000);
+    // The new copy cannot be written where copies are made: one written in the mounted folder would get through.
+    const work = join(paths.root, "skills-work");
+    chmodSync(work, 0o500);
     try {
       await expect(syncSkills({ paths, run }, A)).rejects.toThrow(/EACCES|permission/);
     } finally {
-      chmodSync(join(store, "one", "ref.md"), 0o644);
+      chmodSync(work, 0o700);
     }
     expect(readdirSync(join(skillsDir(paths, A), "one")).sort()).toEqual(["SKILL.md", "ref.md"]);
     expect(readFileSync(join(skillsDir(paths, A), "one", "SKILL.md"), "utf8")).toBe("v1");
