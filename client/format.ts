@@ -27,7 +27,12 @@ export function formatSize(bytes: number): string {
 }
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (!(error instanceof Error)) return String(error);
+  // Paseo's client adds the request's type and code to a handler's message, and keeps the message
+  // itself in `userMessage`, after "Request failed: ".
+  const user = (error as Error & { userMessage?: unknown }).userMessage;
+  const message = typeof user === "string" && user.trim() ? user : error.message;
+  return message.replace(/^Request failed:\s*/, "");
 }
 
 /** Whether the catalog this release ships pins other versions than the host was made with. */

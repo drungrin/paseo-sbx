@@ -6,7 +6,7 @@ import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scrip
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "../server/hosts/agents";
 import { approveCredentials, bindingsFile } from "../server/hosts/bindings";
 import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, signedIn, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
-import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
+import { errorMessage, hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
 import { CATALOG, catalogAgent, knownMix, logoUri, mixCredentialConflict, serviceDomains, signInOf, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
@@ -314,6 +314,17 @@ describe("credential bindings", () => {
     expect(() => approveCredentials(paths, [{ service: "openai", domains: ["api.openai.com"], oauthDomains: null }])).toThrow(/bindings that are not an object/);
     // Nothing to approve: the file is not even read.
     expect(() => approveCredentials(paths, [])).not.toThrow();
+  });
+});
+
+describe("error messages on screen", () => {
+  it("shows a handler's own message, without the client's request details", () => {
+    const rpc = Object.assign(new Error("Request failed: That address belongs to another sign-in requestType=plugin.rpc.invoke.request code=handler_error"), {
+      userMessage: "Request failed: That address belongs to another sign-in",
+    });
+    expect(errorMessage(rpc)).toBe("That address belongs to another sign-in");
+    expect(errorMessage(new Error("plain"))).toBe("plain");
+    expect(errorMessage("text")).toBe("text");
   });
 });
 
