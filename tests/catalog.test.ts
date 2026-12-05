@@ -4,10 +4,10 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "../server/hosts/agents";
-import { approveApiKeys, bindingsFile } from "../server/hosts/bindings";
-import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { approveCredentials, bindingsFile } from "../server/hosts/bindings";
+import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, signedIn, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
-import { CATALOG, catalogAgent, knownMix, logoUri, mixCredentialConflict, serviceDomains, WORKLOAD } from "../shared/catalog";
+import { CATALOG, catalogAgent, knownMix, logoUri, mixCredentialConflict, serviceDomains, signInOf, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
 
 const PIN = /^docker\.io\/sbx\/[a-z0-9-]+:[0-9][^@]*@sha256:[0-9a-f]{64}$/;
@@ -21,7 +21,20 @@ describe("the catalog this release ships", () => {
       expect(agent.ref).toContain(`:${agent.version}@`);
     }
     expect(new Set(CATALOG.map((agent) => agent.provider)).size).toBe(CATALOG.length);
-    expect(catalogAgent("codex")?.credential).toEqual({ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], label: "OpenAI API key" });
+    expect(catalogAgent("codex")?.credential).toEqual({
+      service: "openai",
+      apiKeyDomains: ["api.openai.com", "openai.com"],
+      oauthDomains: ["auth.openai.com", "chatgpt.com"],
+      label: "OpenAI API key",
+    });
+    // Only ChatGPT's sign-in is offered: Claude's kit declares one too, which the plugin does not offer.
+    expect(CATALOG.map((agent) => [agent.id, signInOf(agent)?.label ?? null])).toEqual([
+      ["claude", null],
+      ["codex", "ChatGPT"],
+      ["pi", null],
+      ["antigravity", null],
+    ]);
+    expect(signInOf(catalogAgent("codex")!)?.domains).toEqual(["auth.openai.com", "chatgpt.com"]);
     // Each agent is offered with one credential service, and its key's domains are in its network allow list.
     expect(CATALOG.map((agent) => [agent.id, agent.credential?.service])).toEqual([
       ["claude", "anthropic"],
@@ -31,7 +44,7 @@ describe("the catalog this release ships", () => {
     ]);
     for (const agent of CATALOG) {
       const hosts = new Set(agent.hosts.map((host) => host.replace(/:\d+$/, "")));
-      for (const domain of agent.credential?.apiKeyDomains ?? []) expect(hosts.has(domain)).toBe(true);
+      for (const domain of [...(agent.credential?.apiKeyDomains ?? []), ...(agent.credential?.oauthDomains ?? [])]) expect(hosts.has(domain)).toBe(true);
     }
   });
 
@@ -67,16 +80,29 @@ describe("the catalog script's checks", () => {
     expect(checked).toMatchObject({
       version: "1.0.0",
       hosts: ["api.openai.com:443", "openai.com:443"],
-      credentials: [{ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] }],
+      credentials: [{ service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], oauthDomains: [] }],
     });
     expect(checked.capabilitiesDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("keeps a sign-in's token endpoint and resource hosts, which must be in the network policy", () => {
+    const signIn = { network: { type: "com.docker.sandbox/network-policy@1", config: { runtime: { allow: [...network.config.runtime.allow, "auth.openai.com:443", "chatgpt.com:443"] } } } };
+    const oauth = { tokenEndpoint: { host: "auth.openai.com", path: "/oauth/token" }, resourceHosts: ["chatgpt.com"] };
+    expect(checkDescriptor("m", "mixin", mixin(signIn.network, credential({ apiKey, oauth }))).credentials[0].oauthDomains).toEqual([
+      "auth.openai.com",
+      "chatgpt.com",
+    ]);
+    expect(() => checkDescriptor("m", "mixin", mixin(network, credential({ apiKey, oauth })))).toThrow(/auth.openai.com is not in its network policy/);
+    expect(() => checkDescriptor("m", "mixin", mixin(signIn.network, credential({ apiKey, oauth: { resourceHosts: ["chatgpt.com"] } })))).toThrow(
+      /without a token endpoint host/,
+    );
   });
 
   it("checks every credential of a mixin that declares more than one", () => {
     const github = { name: "GH_TOKEN", proxyManaged: true, inject: [{ domain: "api.openai.com" }] };
     expect(checkDescriptor("m", "mixin", mixin(network, credential({ apiKey }), credential({ service: "github", apiKey: github }))).credentials).toEqual([
-      { service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"] },
-      { service: "github", apiKeyDomains: ["api.openai.com"] },
+      { service: "openai", apiKeyDomains: ["api.openai.com", "openai.com"], oauthDomains: [] },
+      { service: "github", apiKeyDomains: ["api.openai.com"], oauthDomains: [] },
     ]);
     // One that could carry a real key into the VM refuses the kit, even if it is not the one offered.
     expect(() =>
@@ -117,10 +143,14 @@ describe("the catalog script's checks", () => {
 
 describe("agents of a host", () => {
   it("binds a service once, with the domains of every catalog agent that uses it", () => {
-    const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] };
+    const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"], oauthDomains: null };
     expect(approvalsOf(mixOf(["claude"]), false)).toEqual([anthropic]);
     // The binding holds for the instance: Pi alone writes the same one as Claude, so it takes nothing from a Claude sandbox.
-    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([anthropic, { service: "openai", domains: ["api.openai.com", "openai.com"] }]);
+    // Choosing Codex approves its ChatGPT sign-in's domains as well as its API key's.
+    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([
+      anthropic,
+      { service: "openai", domains: ["api.openai.com", "openai.com"], oauthDomains: ["auth.openai.com", "chatgpt.com"] },
+    ]);
     // Only Claude uses the gateway; a separate Pi sandbox still needs its key.
     expect(approvalsOf(mixOf(["pi"]), true)).toEqual([anthropic]);
     expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
@@ -157,7 +187,7 @@ describe("agents of a host", () => {
     const states = agentStates(mix, { openai: "none" }, true);
     expect(states).toEqual([
       { id: "claude", enabled: true, reason: null },
-      { id: "codex", enabled: false, reason: "no OpenAI API key when it was created" },
+      { id: "codex", enabled: false, reason: "no OpenAI API key or ChatGPT sign-in when it was created" },
     ]);
     expect(guestProviders(mix, states)).toEqual({
       claude: { enabled: true },
@@ -175,9 +205,10 @@ describe("agents of a host", () => {
       muse: { enabled: false },
     });
     expect(agentStates(mixOf(["claude"]), { anthropic: "apikey" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
-    // An OAuth sign-in is not offered yet (the binding approves the API key only), and an unknown mode is not trusted.
+    // Codex's ChatGPT sign-in turns it on; a sign-in the plugin does not offer (Claude's) does not, nor does an unknown mode.
+    expect(agentStates(mixOf(["codex"]), { openai: "oauth" }, false)).toEqual([{ id: "codex", enabled: true, reason: null }]);
     expect(agentStates(mixOf(["claude", "codex"]), { anthropic: "oauth", openai: "api_key" }, false)).toEqual([
-      { id: "claude", enabled: false, reason: "its stored credential is a sign-in, which this version does not offer yet" },
+      { id: "claude", enabled: false, reason: "its stored credential is a sign-in, which the plugin does not offer for this agent" },
       { id: "codex", enabled: false, reason: 'sbx gave its credential as "api_key", which this version does not know' },
     ]);
     // No mode at all is not read as "no key".
@@ -257,7 +288,7 @@ describe("credential bindings", () => {
         remembered: { "/w": { github: "github" } },
       }),
     );
-    approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com", "openai.com"] }]);
+    approveCredentials(paths, [{ service: "openai", domains: ["api.openai.com", "openai.com"], oauthDomains: null }]);
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
       bindings: {
         openai: { apiKey: { domains: ["api.openai.com", "openai.com"] } },
@@ -265,18 +296,24 @@ describe("credential bindings", () => {
       },
       remembered: { "/w": { github: "github" } },
     });
+    // A service whose sign-in the plugin offers gets exactly the catalog's sign-in domains as well.
+    approveCredentials(paths, [{ service: "openai", domains: ["api.openai.com", "openai.com"], oauthDomains: ["auth.openai.com", "chatgpt.com"] }]);
+    expect(JSON.parse(readFileSync(file, "utf8")).bindings.openai).toEqual({
+      apiKey: { domains: ["api.openai.com", "openai.com"] },
+      oauth: { domains: ["auth.openai.com", "chatgpt.com"] },
+    });
   });
 
   it("creates the file when there is none, and refuses one written outside the plugin", () => {
     const paths = { sbxConfig: root };
-    approveApiKeys(paths, [{ service: "anthropic", domains: ["api.anthropic.com"] }]);
+    approveCredentials(paths, [{ service: "anthropic", domains: ["api.anthropic.com"], oauthDomains: null }]);
     expect(JSON.parse(readFileSync(bindingsFile(paths), "utf8"))).toEqual({ bindings: { anthropic: { apiKey: { domains: ["api.anthropic.com"] } } } });
     writeFileSync(bindingsFile(paths), "bindings:\n  github:\n    apiKey:\n      domains: [api.github.com]\n");
-    expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/changed outside the plugin/);
+    expect(() => approveCredentials(paths, [{ service: "openai", domains: ["api.openai.com"], oauthDomains: null }])).toThrow(/changed outside the plugin/);
     writeFileSync(bindingsFile(paths), JSON.stringify({ bindings: ["github"] }));
-    expect(() => approveApiKeys(paths, [{ service: "openai", domains: ["api.openai.com"] }])).toThrow(/bindings that are not an object/);
+    expect(() => approveCredentials(paths, [{ service: "openai", domains: ["api.openai.com"], oauthDomains: null }])).toThrow(/bindings that are not an object/);
     // Nothing to approve: the file is not even read.
-    expect(() => approveApiKeys(paths, [])).not.toThrow();
+    expect(() => approveCredentials(paths, [])).not.toThrow();
   });
 });
 
@@ -304,6 +341,18 @@ describe("the agent cards' credential rules", () => {
     expect(claudeBlocked(both, listed(true))).toBe(false);
     expect(claudeBlocked(both, "failed")).toBe(false);
     expect(claudeBlocked(both, undefined)).toBe(false);
+  });
+
+  it("asks for no OpenAI key once ChatGPT is signed in, since sbx would give the sign-in instead", () => {
+    const signed: AgentCredentials = { gateway: false, gatewayError: null, global: ["openai"], signIns: ["openai"] };
+    expect(signedIn(catalogAgent("codex")!, signed)).toBe(true);
+    expect(signedIn(catalogAgent("codex")!, listed(false))).toBe(false);
+    expect(signedIn(catalogAgent("codex")!, "failed")).toBe(false);
+    expect(keyServices(["codex"], signed)).toEqual([]);
+    expect(typedSecrets(["codex"], signed, { codex: "test-o" })).toEqual([]);
+    expect(badKey(["codex"], signed, { codex: "test-o\nmore" })).toBe(false);
+    // Only the sign-in's own service: Claude's card still asks for an Anthropic key.
+    expect(keyServices(["claude"], { gateway: false, gatewayError: null, global: ["openai"], signIns: ["openai", "anthropic"] })).toEqual(["anthropic"]);
   });
 
   it("does not carry a typed key from one agent card to another that uses the same service", () => {

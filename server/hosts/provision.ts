@@ -6,7 +6,7 @@ import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog"
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
-import { approveApiKeys } from "./bindings";
+import { approveCredentials } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
@@ -275,7 +275,7 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
 
   step("Creating the VM");
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
-  approveApiKeys(deps.paths, approvalsOf(mix, gateway !== null));
+  approveCredentials(deps.paths, approvalsOf(mix, gateway !== null));
   undo.push(() => removeSandbox(deps.run, name));
   const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
   if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);

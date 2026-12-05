@@ -166,6 +166,8 @@ export const agentCredentialsRpc = defineRpc({
     gatewayError: z.string().nullable(),
     /** The global secrets' services; null when they could not be listed (`globalError`). */
     global: z.array(z.string()).nullable(),
+    /** Those of them that are a sign-in (ChatGPT for `openai`) rather than a key; null with `global`. */
+    signIns: z.array(z.string()).nullable(),
     globalError: z.string().nullable(),
   }),
 });
@@ -322,6 +324,52 @@ export const dockerSignInCancelRpc = defineRpc({
   output: z.object({ cancelled: z.boolean() }),
 });
 
+/**
+ * The sandbox instance's ChatGPT sign-in for Codex: open `url`, sign in, then paste the address the
+ * browser ends on (`hosts.chatgpt-sign-in-finish`). `state` follows it to the end.
+ */
+export const chatGptSignInViewSchema = z.object({
+  id: z.string(),
+  state: z.enum(["waiting", "done", "failed", "cancelled"]),
+  url: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type ChatGptSignInView = z.infer<typeof chatGptSignInViewSchema>;
+
+/** The ChatGPT sign-in under way or the last one's outcome. */
+export const chatGptSignInStatusRpc = defineRpc({
+  name: "hosts.chatgpt-sign-in-status",
+  input: z.object({}),
+  output: z.object({ signIn: chatGptSignInViewSchema.nullable() }),
+});
+
+/** Starts the ChatGPT sign-in, or returns the one under way. Replaces a global OpenAI key once it completes. */
+export const chatGptSignInRpc = defineRpc({
+  name: "hosts.chatgpt-sign-in",
+  input: z.object({}),
+  output: chatGptSignInViewSchema,
+});
+
+/** Finishes the sign-in with the address the browser ended on (`http://localhost:1455/auth/callback?…`). */
+export const chatGptSignInFinishRpc = defineRpc({
+  name: "hosts.chatgpt-sign-in-finish",
+  input: z.object({ address: z.string().max(8192) }),
+  output: chatGptSignInViewSchema,
+});
+
+export const chatGptSignInCancelRpc = defineRpc({
+  name: "hosts.chatgpt-sign-in-cancel",
+  input: z.object({}),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
+/** Removes the instance's global OpenAI credential: new sandboxes then use an OpenAI API key. */
+export const chatGptSignOutRpc = defineRpc({
+  name: "hosts.chatgpt-sign-out",
+  input: z.object({}),
+  output: z.object({}),
+});
+
 const mcpServerSchema = z.object({
   name: z.string(),
   url: z.string().nullable(),
@@ -404,6 +452,8 @@ export const hostSecretsRpc = defineRpc({
   output: z.object({
     sandbox: z.array(z.string()),
     global: z.array(z.string()),
+    /** The global ones that are a sign-in rather than a key. */
+    signIns: z.array(z.string()),
     /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
     instanceEnv: z.string(),
   }),

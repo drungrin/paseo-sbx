@@ -1,15 +1,27 @@
-import { CATALOG, type CatalogAgent } from "../shared/catalog";
+import { CATALOG, signInOf, type CatalogAgent } from "../shared/catalog";
 
 /**
  * What the agent cards know about the credentials: Claude's gateway (or why the Claude settings
- * cannot be read), and the global secrets by service (null: not listed). `failed`: none of it could
- * be checked. Apart from the cards, with no React Native, so the rules below are tested.
+ * cannot be read), the global secrets by service, and those that are a sign-in (null: not listed).
+ * `failed`: none of it could be checked. Apart from the cards, with no React Native, so the rules
+ * below are tested.
  */
-export type AgentCredentials = { gateway: boolean; gatewayError: string | null; global: readonly string[] | null } | "failed";
+export type AgentCredentials =
+  | { gateway: boolean; gatewayError: string | null; global: readonly string[] | null; signIns?: readonly string[] | null }
+  | "failed";
 
 /** Claude gets its credential from the gateway: no key is asked for or sent for it. */
 export function hasGateway(agent: CatalogAgent, credentials: AgentCredentials | undefined): boolean {
   return agent.provider === "claude" && typeof credentials === "object" && credentials.gateway;
+}
+
+/**
+ * The agent's service has a global sign-in the plugin offers (Codex with ChatGPT): sbx gives it in
+ * place of any API key, a sandbox's own included, so no key is asked for or sent for it.
+ */
+export function signedIn(agent: CatalogAgent, credentials: AgentCredentials | undefined): boolean {
+  const signIn = signInOf(agent);
+  return signIn !== null && typeof credentials === "object" && (credentials.signIns ?? []).includes(signIn.service);
 }
 
 /** Claude is chosen but its settings cannot be read: the creation would be refused, and no key helps. */
@@ -19,13 +31,13 @@ export function claudeBlocked(mix: readonly string[], credentials: AgentCredenti
 
 function keyChoices(mix: readonly string[], credentials: AgentCredentials | undefined) {
   return CATALOG.flatMap((agent) =>
-    mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials)
+    mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials) && !signedIn(agent, credentials)
       ? [{ id: agent.id, service: agent.credential.service }]
       : [],
   );
 }
 
-/** Distinct services eligible for typed keys; excludes Claude when it uses a gateway. */
+/** Distinct services eligible for typed keys; excludes Claude with a gateway and a signed-in agent. */
 export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
   return [...new Set(keyChoices(mix, credentials).map(({ service }) => service))];
 }

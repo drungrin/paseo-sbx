@@ -1,7 +1,8 @@
 import { Alert, Badge, ChoiceCard, Disclosure, Field, Input, useKitTokens, type Tone } from "@drungrin/paseo-ui-kit";
 import { Image, Platform, Text, View } from "react-native";
-import { CATALOG, logoUri, mixCredentialConflict, serviceDomains, type CatalogAgent } from "../shared/catalog";
-import { claudeBlocked, hasGateway, type AgentCredentials } from "./agent-credentials";
+import { CATALOG, logoUri, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../shared/catalog";
+import { claudeBlocked, hasGateway, signedIn, type AgentCredentials } from "./agent-credentials";
+import { ChatGptSignIn } from "./chatgpt-signin";
 import { HelperText, MonoText } from "./frame";
 
 function hostsOf(agent: CatalogAgent): string {
@@ -28,6 +29,14 @@ function credentialStatus(
   }
   if (hasGateway(agent, credentials)) {
     return { badge: "Claude gateway", tone: "success", detail: "Signs in through your host Claude gateway." };
+  }
+  const signIn = signInOf(agent);
+  if (signIn && signedIn(agent, credentials)) {
+    return {
+      badge: `${signIn.label} sign-in`,
+      tone: "success",
+      detail: `Uses your ${signIn.label} sign-in, shared by every sandbox host. It takes precedence over any ${agent.credential.label}, so none is asked for.`,
+    };
   }
   const approval = `Allows the sandbox to use this key on ${hostsOf(agent)}.`;
   if (typed) {
@@ -90,7 +99,10 @@ function AgentCard({
     agent.credential &&
     credentials &&
     !hasGateway(agent, credentials) &&
+    !signedIn(agent, credentials) &&
     !claudeBlocked([agent.id], credentials);
+  // The sign-in needs to know whether one is stored already: not offered while that is unknown.
+  const offersSignIn = selected && signInOf(agent) !== null && typeof credentials === "object" && Array.isArray(credentials.signIns);
   const keyError = /[\r\n]/.test(keyValue.trim()) ? "Key must be a single line." : null;
 
   return (
@@ -124,6 +136,12 @@ function AgentCard({
                 invalid={Boolean(keyError)}
               />
             </Field>
+          ) : null}
+          {offersSignIn && typeof credentials === "object" ? (
+            <ChatGptSignIn
+              signedIn={signedIn(agent, credentials)}
+              replacesKey={!signedIn(agent, credentials) && (credentials.global ?? []).includes(agent.credential!.service)}
+            />
           ) : null}
           <Disclosure title="Allowed network hosts" summary={`${agent.hosts.length} hosts`}>
             <MonoText muted>{agent.hosts.join(", ")}</MonoText>

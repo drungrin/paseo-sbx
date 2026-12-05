@@ -14,8 +14,9 @@ import {
 } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { View } from "react-native";
-import { catalogAgent } from "../shared/catalog";
+import { catalogAgent, signInOf } from "../shared/catalog";
 import { SECRET_SERVICES, type HostRecord } from "../shared/hosts";
+import { ChatGptSignIn } from "./chatgpt-signin";
 import { errorMessage } from "./format";
 import { Actions, Divider, HelperText, ItemRow } from "./frame";
 import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-queries";
@@ -47,6 +48,9 @@ export function HostSecretsSection({ record }: { record: HostRecord }) {
   const ready = value.trim() !== "" && !/[\r\n]/.test(value);
   const sandboxSecrets = secrets.data?.sandbox ?? [];
   const globalSecrets = secrets.data?.global ?? [];
+  const signIns = secrets.data?.signIns ?? [];
+  // The sign-in a chosen agent offers (ChatGPT for Codex), managed here too since it is global.
+  const signIn = record.mix.map((entry) => catalogAgent(entry.id)).flatMap((agent) => (agent ? [signInOf(agent)] : [])).find(Boolean) ?? null;
 
   function store() {
     if (!ready || set.isPending) return;
@@ -144,11 +148,15 @@ export function HostSecretsSection({ record }: { record: HostRecord }) {
                   first={index === 0}
                   title={name}
                   monospace
-                  badge={<Badge label="Global" tone="neutral" />}
+                  badge={signIns.includes(name) ? <Badge label={name === signIn?.service ? `${signIn.label} sign-in` : "Sign-in"} tone="success" /> : <Badge label="Global" tone="neutral" />}
                 />
               ))}
             </View>
           )}
+
+          {secrets.data && signIn ? (
+            <ChatGptSignIn signedIn={signIns.includes(signIn.service)} replacesKey={globalSecrets.includes(signIn.service)} />
+          ) : null}
 
           {secrets.data ? (
             <Disclosure title="Add a global secret via terminal" summary="Copy sbx command">
