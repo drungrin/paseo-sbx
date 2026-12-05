@@ -69,7 +69,10 @@ export function mountPayload(drafts: readonly MountDraft[]): MountInput[] {
   return drafts
     .filter((draft) => !blank(draft))
     .map((draft) => {
-      const target = draft.target.trim();
+      // Normalised as the server keeps it (`/work/x/` is `/work/x`), so settings and summaries match the record.
+      const raw = draft.target.trim();
+      const checked = raw ? checkTarget(raw) : null;
+      const target = checked && "target" in checked ? checked.target : raw;
       return { path: draft.path.trim(), ...(target ? { target } : {}), ...(draft.readOnly ? { readOnly: true } : {}) };
     });
 }
