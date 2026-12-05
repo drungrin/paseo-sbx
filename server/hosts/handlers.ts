@@ -3,6 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   CAPTURING_COMMITS,
   addHostMcpRpc,
+  addSkillsRpc,
   agentCredentialsRpc,
   cancelHostRpc,
   checkHostAccessRpc,
@@ -20,6 +21,8 @@ import {
   hostDetailsRpc,
   hostMcpRpc,
   hostSecretsRpc,
+  hostSkillsRpc,
+  importSkillsRpc,
   kubeContextsRpc,
   listHostsRpc,
   publishHostPortRpc,
@@ -28,10 +31,15 @@ import {
   removeHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
+  removeSkillRpc,
+  setHostMcpRpc,
   setHostSecretRpc,
+  setHostSkillsRpc,
+  skillsLibraryRpc,
   startHostRpc,
   stopHostRpc,
   unpublishHostPortRpc,
+  updateSkillsRpc,
   type DockerSignInView,
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
@@ -41,7 +49,8 @@ import { getOperation, runOperation } from "../operations";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
 import { pluginRulesOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
-import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
+import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp, setHostMcp } from "./mcp";
+import { addSkills, importSkills, libraryView, removeSkill, setHostSkills, skillsSyncError, updateSkills } from "./skills";
 import type { HostObserver } from "./observer";
 import {
   cancelChatGptSignIn,
@@ -64,6 +73,7 @@ import {
   isCreating,
   prepareHost,
   recreateHost,
+  refreshHostSkills,
   removeHost,
   resumeHosts,
   startHost,
@@ -91,8 +101,6 @@ export function registerHostHandlers(
   deps: HostDeps,
   observer: HostObserver,
   spawnLogin: LoginSpawner,
-  /** Every repository's MCP servers (plugin settings, `hostMcp`). */
-  mcpChoices: () => Promise<Record<string, string[]>>,
   spawnChatGpt: SignInSpawner = sbxChatGptSpawner(deps.paths),
 ): void {
   server.handle(getOperationRpc, ({ id }) => getOperation(id));
@@ -210,10 +218,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts, mcp, skills }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts, mcp, skills });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
@@ -260,15 +268,35 @@ export function registerHostHandlers(
     return {
       source: record.source,
       ...registry,
-      loaded: record.mcp,
+      wanted: record.mcp,
+      loaded: record.mcpLoaded,
       applyError: mcpApplyError(name),
       instanceEnv: instanceEnv(deps.paths),
     };
   });
   server.handle(addHostMcpRpc, async (input) => addHostMcp(deps.run, input));
   server.handle(removeHostMcpRpc, async ({ name }) => {
-    await removeHostMcp(deps, name, await mcpChoices());
+    await removeHostMcp(deps, name);
     return { removed: true };
+  });
+  server.handle(setHostMcpRpc, async ({ name, servers }) => {
+    existingRecord(deps, name);
+    return setHostMcp(deps, name, servers);
+  });
+  server.handle(skillsLibraryRpc, async () => ({ ...(await libraryView(deps)), instanceEnv: instanceEnv(deps.paths) }));
+  // The library's changes run as operations: a clone of a skills repository can outlast an RPC.
+  server.handle(addSkillsRpc, async (input) => runOperation("skills-add", SKILLS_LIBRARY, () => addSkills(deps, input)));
+  server.handle(importSkillsRpc, async ({ replace }) => runOperation("skills-import", SKILLS_LIBRARY, () => importSkills(deps, replace)));
+  server.handle(updateSkillsRpc, async ({ skills }) => runOperation("skills-update", SKILLS_LIBRARY, () => updateSkills(deps, skills)));
+  server.handle(removeSkillRpc, async ({ skill }) => {
+    await removeSkill(deps, skill);
+    return { removed: true };
+  });
+  server.handle(hostSkillsRpc, async ({ name }) => ({ skills: existingRecord(deps, name).skills, syncError: skillsSyncError(name) }));
+  server.handle(setHostSkillsRpc, async ({ name, skills }) => {
+    existingRecord(deps, name);
+    const record = await setHostSkills(deps, name, skills);
+    return { skills: record.skills ?? [], syncError: skillsSyncError(name) };
   });
   server.handle(hostSecretsRpc, async ({ name }) => {
     existingRecord(deps, name);
@@ -292,6 +320,9 @@ export function registerHostHandlers(
     });
   });
 }
+
+/** The operations' target for the skills library's changes (no host name looks like it). */
+const SKILLS_LIBRARY = "skills library";
 
 function existingRecord(deps: HostDeps, name: string) {
   const record = readRecord(deps.paths, checkedName(name));
@@ -443,6 +474,8 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
         console.warn(`[paseo-sbx] ${record.name}: not started, ${missing.map((folder) => folder.problem).join("; ")}`);
         continue;
       }
+      // Its skills first, as Start does (`resumeHosts` does not go through it).
+      if (current.state === "active") await refreshHostSkills(deps, current);
       resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);

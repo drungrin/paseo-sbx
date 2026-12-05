@@ -54,16 +54,11 @@ export default function contribute(server: PluginServerContext) {
     freePort: freeLoopbackPort,
     waitHealthy: (port) => waitHealthy(port),
     networkRules: async (repository) => (await readSettings()).hostNetwork[repository] ?? [],
+    // The pre-selection of a repository's next sandbox; each sandbox then has its own.
     mcpServers: async (repository) => (await readSettings()).hostMcp[repository] ?? [],
   };
   const hostObserver = new HostObserver(hostDeps, async () => (await readSettings()).hostKeepAliveMinutes);
-  registerHostHandlers(
-    server,
-    hostDeps,
-    hostObserver,
-    sbxLoginSpawner(hosts),
-    async () => (await readSettings()).hostMcp,
-  );
+  registerHostHandlers(server, hostDeps, hostObserver, sbxLoginSpawner(hosts));
   void startHostRuntime(hostDeps);
 
   // A repository's network rules reach its sandbox hosts as soon as they change (and once at start,
@@ -81,17 +76,11 @@ export default function contribute(server: PluginServerContext) {
     networking = networking.then(() => reconcileNetwork(hostDeps, (repository) => next[repository] ?? [], changed));
   }
 
-  // The same for each repository's MCP servers, through sbx's gateway (stopped sandboxes included).
-  let hostMcp: Record<string, string[]> | null = null;
-  let mcpLoading = Promise.resolve();
-  function applyHostMcp(next: Record<string, string[]>) {
-    const before = hostMcp;
-    hostMcp = next;
-    const changed = before === null ? undefined : changedKeys(before, next);
-    if (changed && changed.size === 0) return;
-    if (!changed) mcpLoading = mcpLoading.then(() => instanceReady().catch(() => undefined));
-    mcpLoading = mcpLoading.then(() => reconcileMcp(hostDeps, (repository) => next[repository] ?? [], changed));
-  }
+  // Each sandbox's MCP servers are its own (`record.mcp`): a change sbx refused, or one the plugin
+  // stopped in the middle of, is tried again once the instance is ready.
+  void instanceReady()
+    .catch(() => undefined)
+    .then(() => reconcileMcp(hostDeps));
 
   // Changed Kubernetes settings reach the running fronts (and their VMs' kubeconfigs) at once.
   let kubernetes: SandboxSettings["kubernetes"] | null = null;
@@ -106,13 +95,11 @@ export default function contribute(server: PluginServerContext) {
   void settings.read().then((state) => {
     if (state.status !== "ready") return;
     if (hostNetwork === null) applyHostNetwork(state.values.hostNetwork);
-    if (hostMcp === null) applyHostMcp(state.values.hostMcp);
     if (kubernetes === null) applyKubernetes(state.values);
   });
   const unsubscribe = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     applyHostNetwork(state.values.hostNetwork);
-    applyHostMcp(state.values.hostMcp);
     applyKubernetes(state.values);
   });
   return () => {

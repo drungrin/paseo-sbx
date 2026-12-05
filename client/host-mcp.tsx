@@ -19,21 +19,23 @@ import { repositoryRoot, type ListedHost } from "../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/mcp";
 import { errorMessage } from "./format";
 import { HelperText, ItemRow } from "./frame";
-import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp } from "./host-queries";
+import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useRepositoryMcp, useSetHostMcp } from "./host-queries";
 
 /**
- * A sandbox host's MCP servers: toggle registered servers per repository, copy auth commands when
- * needed, and register new HTTP MCP servers in a clean dialog.
+ * A sandbox host's MCP servers: toggle registered servers for this sandbox (its repository's next
+ * sandboxes start with the same choice), copy auth commands when needed, and register new HTTP MCP
+ * servers in a clean dialog.
  */
 export function HostMcpSection({ record }: { record: ListedHost }) {
   const mcp = useHostMcp(record.name);
+  const set = useSetHostMcp(record.name, mcp.data?.wanted);
   const repository = useRepositoryMcp(record.repository);
   const remove = useRemoveHostMcp();
   const [addOpen, setAddOpen] = useState(false);
   const [removing, setRemoving] = useState<{ name: string; apiKey: boolean } | null>(null);
 
-  const on = repository.servers;
-  const pending = repository.save.isPending;
+  const on = mcp.data?.wanted ?? [];
+  const pending = set.isPending || repository.save.isPending || !mcp.data;
   const loaded = new Set(mcp.data?.loaded ?? []);
   const applyError = mcp.data?.applyError ?? null;
   const servers = mcp.data?.servers ?? [];
@@ -42,7 +44,13 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
 
   const turn = (name: string, wanted: boolean) => {
     remove.reset();
-    repository.save.mutate((current) => (wanted ? [...current, name] : current.filter((entry) => entry !== name)));
+    const change = (current: string[]) => (wanted ? [...current, name] : current.filter((entry) => entry !== name));
+    set.mutate(change, {
+      // The repository's next sandboxes start with this choice too.
+      onSuccess: () => {
+        if (record.repository) repository.save.mutate(change);
+      },
+    });
   };
 
   function statusBadge(name: string, status: string): { label: string; tone: Tone } {
@@ -61,13 +69,14 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       {applyError ? (
         <Alert
           tone="destructive"
-          title="Repository MCP servers could not be applied"
-          description={`${applyError}. They will be retried on the next change.`}
+          title="This sandbox's MCP servers could not be applied"
+          description={`${applyError}. They are tried again with the next change and when the plugin starts.`}
         />
       ) : null}
       {mcp.data?.unrecognized ? <Alert tone="destructive" title="MCP gateway warning" description={mcp.data.unrecognized} /> : null}
+      {set.error ? <Alert tone="destructive" title="Could not update MCP selection" description={errorMessage(set.error)} /> : null}
       {repository.save.error ? (
-        <Alert tone="destructive" title="Could not update MCP selection" description={errorMessage(repository.save.error)} />
+        <Alert tone="destructive" title="Could not save the repository's MCP pre-selection" description={errorMessage(repository.save.error)} />
       ) : null}
       {remove.error ? (
         <Alert tone="destructive" title="Could not remove server" description={errorMessage(remove.error)} />
@@ -82,8 +91,8 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       >
         <Card>
           <HelperText>
-            Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. Toggling a server applies to every sandbox of{" "}
-            {record.repository ? repositoryRoot(record.repository) : record.source}.
+            Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. Toggling a server applies to this sandbox
+            at once; new sandboxes of {record.repository ? repositoryRoot(record.repository) : record.source} start with the same choice.
           </HelperText>
 
           {mcp.data?.listed && servers.length === 0 && missing.length === 0 ? (
@@ -110,7 +119,7 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
                           <Switch
                             value={enabled}
                             disabled={pending}
-                            accessibilityLabel={`Enable ${server.name} for this repository`}
+                            accessibilityLabel={`Enable ${server.name} for this sandbox`}
                             onValueChange={(next) => turn(server.name, next)}
                           />
                           <Button
@@ -146,7 +155,7 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
                   first={servers.length === 0 && index === 0}
                   title={name}
                   monospace
-                  detail="Enabled for this repository, but no longer registered for sandbox hosts."
+                  detail="Enabled for this sandbox, but no longer registered for sandbox hosts."
                   badge={<Badge label="Missing" tone="warning" />}
                   aside={<Button label="Turn off" size="sm" variant="secondary" busy={pending} onPress={() => turn(name, false)} />}
                 />
@@ -174,7 +183,7 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
           <>
             <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
             <Button
-              label="Remove for all repos"
+              label="Remove from sandbox hosts"
               variant="danger"
               busy={remove.isPending}
               onPress={() => {
@@ -189,8 +198,8 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       >
         <HelperText>
           {removing?.apiKey
-            ? `This removes ${removing.name} and its stored API key from the sandbox hosts' sbx instance for every repository.`
-            : `This removes ${removing?.name ?? "this server"} from the sandbox hosts' sbx instance for every repository.`}
+            ? `This removes ${removing.name} and its stored API key from the sandbox hosts' sbx instance. It is refused while a sandbox has it turned on.`
+            : `This removes ${removing?.name ?? "this server"} from the sandbox hosts' sbx instance. It is refused while a sandbox has it turned on.`}
         </HelperText>
       </Dialog>
     </View>

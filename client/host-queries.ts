@@ -24,6 +24,7 @@ import {
   publishHostPortRpc,
   recreateHostRpc,
   removeHostMcpRpc,
+  setHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
   setHostSecretRpc,
@@ -323,8 +324,24 @@ export function useRemoveHostMcp() {
 }
 
 /**
- * The MCP servers of a sandbox host's repository (plugin settings, `hostMcp`, by repository key),
- * and a save that replaces them; the server applies them to every sandbox host of that repository.
+ * Chooses a sandbox host's MCP servers (`hosts.mcp-set`): the server records them and loads or
+ * unloads them in its gateway. `change` gets the servers it wants now.
+ */
+export function useSetHostMcp(name: string, wanted: readonly string[] | undefined) {
+  const set = useRpc(setHostMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (change: (current: string[]) => string[]) => {
+      if (!wanted) throw new Error("its MCP servers are not known yet: try again");
+      return set({ name, servers: [...new Set(change([...wanted]))] });
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp", name] }),
+  });
+}
+
+/**
+ * The MCP pre-selection of a repository's next sandbox (plugin settings, `hostMcp`, by repository
+ * key), and a save that replaces it. Sandboxes already made keep their own servers.
  */
 export function useRepositoryMcp(repository: string | null) {
   const settings = useSettings(sandboxSettings);

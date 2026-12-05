@@ -22,24 +22,36 @@ export function inspectedMounts(inspectStdout: string): InspectedMount[] {
 /**
  * Problems with what sbx actually mounted, from `sbx inspect --json`. sbx 0.54 can lose `:ro` and
  * mangle the target (a path ending in `.0`), so every requested mount must appear at its target
- * (its own path unless it asked for another) with the requested mode, and no host path may be
- * writable unless requested writable. sbx's own mounts (its skills store, the clone's read-only
- * source) pass as long as they are read-only.
+ * (its own path unless it asked for another) with the requested mode, each host path only at the
+ * targets asked for it (one folder may be asked at several, as a sandbox's skills are), and no host
+ * path may be writable unless requested writable. sbx's own mounts (its skills store, the clone's
+ * read-only source) pass as long as they are read-only.
  */
 export function mountProblems(mounts: readonly InspectedMount[], requested: readonly RequestedMount[]): string[] {
   const problems: string[] = [];
+  const targets = new Map<string, Set<string>>();
   for (const want of requested) {
-    const found = mounts.filter((mount) => mount.host_path === want.path);
-    if (found.length === 0) {
+    const at = targets.get(want.path) ?? new Set<string>();
+    at.add(want.target ?? want.path);
+    targets.set(want.path, at);
+  }
+  for (const want of requested) {
+    const at = want.target ?? want.path;
+    const asked = targets.get(want.path)!;
+    const same = mounts.filter((mount) => mount.host_path === want.path);
+    if (same.length === 0) {
       problems.push(`${want.path} is not mounted`);
       continue;
     }
-    for (const mount of found) {
-      const target = want.target ?? want.path;
-      if (mount.container_target !== target) problems.push(`${want.path} is mounted at ${mount.container_target}`);
-      if (mount.read_only !== want.readOnly) {
-        problems.push(`${want.path} is mounted ${mount.read_only ? "read-only" : "writable"}`);
+    for (const mount of same) {
+      if (!asked.has(mount.container_target)) problems.push(`${want.path} is mounted at ${mount.container_target}`);
+      else if (mount.container_target === at && mount.read_only !== want.readOnly) {
+        problems.push(`${want.path} is mounted ${mount.read_only ? "read-only" : "writable"}${at === want.path ? "" : ` at ${at}`}`);
       }
+    }
+    // Mounted elsewhere is said above; mounted only at its other requested targets, here.
+    if (!same.some((mount) => mount.container_target === at) && same.every((mount) => asked.has(mount.container_target))) {
+      problems.push(`${want.path} is not mounted at ${at}`);
     }
   }
   const writable = new Set(requested.filter((want) => !want.readOnly).map((want) => want.path));

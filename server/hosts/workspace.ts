@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
-import { checkTarget, isInside, overlaps, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
+import { checkTarget, GUEST_SKILL_DIRS, isInside, overlaps, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { RequestedMount } from "./mounts";
 import type { HostPaths } from "./paths";
 import type { SourceInfo } from "./staging";
@@ -228,27 +228,33 @@ export function mountInputOf(mount: HostMount): MountInput {
   return { path: mount.path, ...(mount.target ? { target: mount.target } : {}), readOnly: mount.readOnly };
 }
 
-/** `sbx create`'s workspace arguments: the workspace, the extras (`PATH[:TARGET][:ro]`), the git folder and the Paseo runtime. */
-export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: string): string[] {
+/**
+ * `sbx create`'s workspace arguments: the workspace, the extras (`PATH[:TARGET][:ro]`), the git
+ * folder, the Paseo runtime and the sandbox's skills folder, read-only where its agents read skills
+ * (`GUEST_SKILL_DIRS`; the VM is made with `--skills off`).
+ */
+export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: string, skills: string): string[] {
   return [
     primary,
     ...planned.mounts.map((mount) => [mount.path, ...(mount.target ? [mount.target] : []), ...(mount.readOnly ? ["ro"] : [])].join(":")),
     ...(planned.gitDir ? [planned.gitDir] : []),
     `${runtime}:ro`,
+    ...GUEST_SKILL_DIRS.map((dir) => `${skills}:${dir}:ro`),
   ];
 }
 
 /**
- * What `sbx inspect` must show (`mountProblems`): the Paseo runtime read-only, each extra, and in
- * direct mode the workspace and the git folder, writable at their own paths. In clone mode sbx's
- * read-only mount of the source is its own.
+ * What `sbx inspect` must show (`mountProblems`): the Paseo runtime read-only, the skills folder
+ * read-only at both skills paths, each extra, and in direct mode the workspace and the git folder,
+ * writable at their own paths. In clone mode sbx's read-only mount of the source is its own.
  */
-export function requestedMounts(mode: WorkspaceMode, primary: string, planned: PlannedMounts, runtime: string): RequestedMount[] {
+export function requestedMounts(mode: WorkspaceMode, primary: string, planned: PlannedMounts, runtime: string, skills: string): RequestedMount[] {
   return [
     ...(mode === "direct" ? [{ path: primary, target: null, readOnly: false }] : []),
     ...planned.mounts,
     ...(planned.gitDir ? [{ path: planned.gitDir, target: null, readOnly: false }] : []),
     { path: runtime, target: null, readOnly: true },
+    ...GUEST_SKILL_DIRS.map((dir) => ({ path: skills, target: dir, readOnly: true })),
   ];
 }
 
