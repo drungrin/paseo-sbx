@@ -73,7 +73,7 @@ import {
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
-import { externalGitDir, inspectFolder } from "./workspace";
+import { externalGitDir, inspectFolder, missingFolders } from "./workspace";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -356,6 +356,7 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
 
 const NOT_STARTED = "the sandbox instance could not be secured, so this host was not started: ";
 const OLD_SBX = "this host was not started: ";
+const MISSING = "this host was not started, a folder its VM mounts is gone: ";
 
 /** Shown with each active host whose B a bring-up held back; its next Start (or bring-up) tries again. */
 function holdBack(deps: HostDeps, why: string): void {
@@ -434,7 +435,14 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
   for (const record of listRecords(deps.paths)) {
     try {
       // The reason an earlier bring-up gave no longer holds.
-      const current = record.error?.startsWith(NOT_STARTED) || record.error?.startsWith(OLD_SBX) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      const current = record.error?.startsWith(NOT_STARTED) || record.error?.startsWith(OLD_SBX) || record.error?.startsWith(MISSING) ? updateRecord(deps.paths, record.name, { error: null }) : record;
+      // As Start refuses: no B on a VM without a folder it mounts.
+      const missing = current.state === "active" ? missingFolders(current) : [];
+      if (missing.length > 0) {
+        updateRecord(deps.paths, record.name, { error: `${MISSING}${missing.join("; ")}: put it back and Start it, or Recreate it without it` });
+        console.warn(`[paseo-sbx] ${record.name}: not started, ${missing.join("; ")}`);
+        continue;
+      }
       resumeHosts(deps, [current]);
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: bringing the host up: ${error instanceof Error ? error.message : error}`);

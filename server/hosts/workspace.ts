@@ -1,10 +1,29 @@
+import { execFile } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
 import { checkTarget, isInside, overlaps, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { RequestedMount } from "./mounts";
 import type { HostPaths } from "./paths";
-import { git, inspectSource, type SourceInfo } from "./staging";
+import type { SourceInfo } from "./staging";
+
+/**
+ * Runs git for a folder a VM may write (a direct-mode workspace), with its exit code and stderr:
+ * only commands that run nothing the repository's config names (no `status`, whose clean filters
+ * would run on this host what the VM configured), with fsmonitor off.
+ */
+function probe(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile("git", ["-c", "core.fsmonitor=false", ...args], { timeout: 60_000, encoding: "utf8" }, (error, stdout, stderr) => {
+      const code = error ? (typeof (error as NodeJS.ErrnoException).code === "number" ? Number((error as NodeJS.ErrnoException).code) : -1) : 0;
+      resolve({ code, stdout: stdout.trim(), stderr: `${stderr}`.trim() || (error && code === -1 ? error.message : "") });
+    });
+  });
+}
+
+function probeFailed(what: string, result: { code: number; stderr: string }): Error {
+  return new Error(`cannot ${what}: ${result.stderr || `git exited with ${result.code}`}`);
+}
 
 /** A path's canonical form, even when it does not exist (yet): its nearest existing folder resolved. */
 export function canonicalPath(path: string): string {
@@ -65,9 +84,9 @@ export function checkFolder(raw: string, paths: HostPaths): string {
  * Null when the git folder is inside the working tree, or git cannot tell.
  */
 export async function externalGitDir(root: string): Promise<string | null> {
-  const common = await git(["-C", root, "rev-parse", "--git-common-dir"]);
-  if (!common) return null;
-  const dir = canonicalPath(resolve(root, common));
+  const common = await probe(["-C", root, "rev-parse", "--git-common-dir"]);
+  if (common.code !== 0 || !common.stdout) throw probeFailed(`find the git folder of ${root}`, common);
+  const dir = canonicalPath(resolve(root, common.stdout));
   return isInside(dir, root) ? null : dir;
 }
 
@@ -81,23 +100,29 @@ export interface FolderInfo extends SourceInfo {
 /**
  * The workspace folder of a direct-mode sandbox: the top of the repository it is in (as for clone
  * mode), or the folder itself outside git. A repository with no commit or on a detached HEAD is
- * fine here: nothing is cloned.
+ * fine here: nothing is cloned. Uncommitted changes are not counted (0): the VM sees them, and
+ * counting them (`git status`) would run the repository's filters, which a VM that had the folder
+ * may have set. A git that fails for another reason than "not a git repository" (ownership, a
+ * timeout) is an error, not a folder outside git.
  */
 export async function inspectFolder(source: string): Promise<FolderInfo> {
   if (!isAbsolute(source) || !existsSync(source)) throw new Error(`${source} is not an existing absolute path`);
   const real = realpathSync(source);
   if (!statSync(real).isDirectory()) throw new Error(`${source} is not a folder`);
-  if ((await git(["-C", real, "rev-parse", "--is-inside-work-tree"])) !== "true") {
-    return { root: real, branch: null, uncommitted: 0, git: false, gitDir: null };
-  }
-  const info = await inspectSource(real);
-  return { ...info, git: true, gitDir: await externalGitDir(info.root) };
+  const inside = await probe(["-C", real, "rev-parse", "--is-inside-work-tree"]);
+  if (inside.code !== 0 && !/not a git repository/i.test(inside.stderr)) throw probeFailed(`tell whether ${source} is in a git repository`, inside);
+  if (inside.stdout !== "true") return { root: real, branch: null, uncommitted: 0, git: false, gitDir: null };
+  const top = await probe(["-C", real, "rev-parse", "--show-toplevel"]);
+  if (top.code !== 0 || !top.stdout) throw probeFailed(`find the top of ${source}`, top);
+  const root = realpathSync(top.stdout);
+  const head = await probe(["-C", root, "symbolic-ref", "--short", "-q", "HEAD"]);
+  return { root, branch: head.code === 0 && head.stdout ? head.stdout : null, uncommitted: 0, git: true, gitDir: await externalGitDir(root) };
 }
 
 export interface PlannedMounts {
   /** The extra folders, canonical and checked. */
   mounts: HostMount[];
-  /** The workspace's external git folder to mount read-write at its own path, unless an extra already does. */
+  /** The workspace's external git folder to mount read-write at its own path: null when there is none, or an extra already does. */
   gitDir: string | null;
 }
 
@@ -141,6 +166,11 @@ export function planMounts(input: {
     if (overlaps(at, primary)) throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps the workspace folder ${primary}`);
     if (overlaps(at, stateRoot)) {
       throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps the plugin's state ${stateRoot}, where the Paseo runtime and the clones are mounted`);
+    }
+    // The git folder itself (or a folder in it) is mounted read-write at its own path anyway: as an
+    // extra, only that way, which then covers it.
+    if (gitDir !== null && isInside(real, gitDir) && !(real === gitDir && target === null && !(mount.readOnly ?? false))) {
+      throw new Error(`${mount.path} is ${real === gitDir ? "" : "inside "}the repository's git folder ${gitDir}, which the worktree needs mounted writable at its own path: leave it out`);
     }
     // An extra at its own path holding the git folder covers it (below); any other overlap hides or splits it.
     const covers = gitDir !== null && target === null && isInside(gitDir, real);

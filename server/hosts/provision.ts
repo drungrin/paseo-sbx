@@ -119,7 +119,9 @@ export interface CreatedHost {
 export interface PreparedHost {
   source: SourceInfo;
   mode: WorkspaceMode;
-  /** The extra folders, checked, and in direct mode the git folder a worktree needs. */
+  /** Direct mode: the workspace's external git folder (a worktree's), checked like an extra folder. */
+  gitDir: string | null;
+  /** The extra folders, checked, and the git folder to mount. */
   folders: PlannedMounts;
   /** The settings key of the source's repository, shared by all its worktrees. */
   repository: string;
@@ -157,7 +159,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
     const folder = await inspectFolder(input.source);
     checkFolder(folder.root, deps.paths);
     source = { root: folder.root, branch: folder.branch, uncommitted: 0 };
-    gitDir = folder.gitDir;
+    gitDir = folder.gitDir && checkFolder(folder.gitDir, deps.paths);
   } else {
     source = await inspectSource(input.source);
   }
@@ -169,7 +171,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, mode, folders, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
+  return { source, mode, gitDir, folders, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -512,7 +514,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, mode, folders, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
+  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
   const base = mode === "clone" ? (input.branch ?? source.branch) : null;
   if (mode === "clone" && !base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
@@ -544,7 +546,7 @@ export async function createHost(
       mode,
       staging,
       mounts: folders.mounts,
-      gitDir: folders.gitDir,
+      gitDir,
       port,
       workload: WORKLOAD.ref,
       mix: mixRecord(mix),
@@ -715,11 +717,11 @@ export interface RecreateHostInput {
  *    nothing to save: its work is in the folder.
  * 2. B's registration and the VM go (with the VM: uncommitted work, B's agents and their history,
  *    the host's own secrets and its sandbox-scoped rules).
- * 3. The VM is made again from the staging clone (`buildSandbox`), with the same resources, and the
- *    ports the record keeps are published again.
+ * 3. The VM is made again from the staging clone (clone mode) or over the folder (direct mode)
+ *    (`buildSandbox`), with the same resources, and the ports the record keeps are published again.
  *
  * Past step 1, a failure (or Cancel) takes away what the new build made and leaves the record
- * failed, with the staging clone: Recreate again, or Remove.
+ * failed, with the staging clone or the folder as they were: Recreate again, or Remove.
  */
 export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string, input: RecreateHostInput): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -732,10 +734,15 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   let folders: PlannedMounts;
   const mounts = input.mounts ?? record.mounts.map(mountInputOf);
   if (record.mode === "direct") {
+    // What the folder says about itself is the VM's to change (its `.git` too): its top and git
+    // folder are the ones found at creation, checked again here as folders.
     if (!existsSync(record.source)) throw new Error(`the workspace folder ${record.source} is gone: put it back, or remove the host`);
-    const folder = await inspectFolder(record.source);
-    checkFolder(folder.root, deps.paths);
-    folders = planMounts({ mode: "direct", primary: folder.root, gitDir: folder.gitDir, mounts, paths: deps.paths });
+    checkFolder(record.source, deps.paths);
+    if (record.gitDir) {
+      if (!existsSync(record.gitDir)) throw new Error(`the repository's git folder ${record.gitDir} is gone: put it back, or remove the host`);
+      checkFolder(record.gitDir, deps.paths);
+    }
+    folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths });
   } else {
     if (!record.staging || !existsSync(record.staging)) {
       throw new Error(`the staging clone ${record.staging ?? ""} is gone: nothing to build from, remove the host`);
@@ -827,7 +834,6 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         agents: [],
         mcp: servers,
         mounts: folders.mounts,
-        gitDir: folders.gitDir,
       });
       const built = await buildSandbox(deps, hosts, {
         name,

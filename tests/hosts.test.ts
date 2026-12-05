@@ -3353,6 +3353,41 @@ exec "${realGit}" "$@"
       expect(calls).toEqual([]);
     });
 
+    it("never takes the git folder from the folder the VM writes, and checks the one found at creation", async () => {
+      // Creation: a worktree-like folder whose git folder is inside the plugin's state is refused.
+      const inside = makeRepo(join(paths.root, "evil"));
+      const pointing = join(root, "pointing");
+      mkdirSync(pointing);
+      writeFileSync(join(pointing, ".git"), `gitdir: ${join(inside, ".git")}\n`);
+      await expect(createHost(deps, hostsApi, { source: pointing, mode: "direct" })).rejects.toThrow(/is inside the plugin's state/);
+      expect(calls.some((args) => args[0] === "create")).toBe(false);
+
+      // Recreate: the VM turns the folder into a "worktree" of another repository; nothing of it is mounted.
+      inspectMounts = [own(multi), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: multi, mode: "direct" });
+      writeFileSync(join(multi, ".git"), `gitdir: ${join(lone, ".git")}\n`);
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" && args[1] === "--json" ? ok("[]") : base(args, options));
+      calls = [];
+      const after = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
+      expect(after.gitDir).toBeNull();
+      expect(createArgs().slice(-2)).toEqual([multi, `${paths.paseoRuntime}:ro`]);
+      expect(calls.flat()).not.toContain(join(lone, ".git"));
+    });
+
+    it("brings up no host whose folder is gone at plugin start, and says why", async () => {
+      const name = "paseo-host-multi-0000000d";
+      const gone = join(root, "gone");
+      writeRecord(paths, record({ name, mode: "direct", source: multi, staging: null, branch: null, mounts: [{ path: gone, target: null, readOnly: true }], state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+      await bringUpHosts(deps);
+      expect(daemons.start).not.toHaveBeenCalled();
+      expect(readRecord(paths, name)?.error).toBe(`this host was not started, a folder its VM mounts is gone: ${gone} (an extra folder) is gone: put it back and Start it, or Recreate it without it`);
+      mkdirSync(gone);
+      await bringUpHosts(deps);
+      expect(daemons.start).toHaveBeenCalledOnce();
+      expect(readRecord(paths, name)?.error).toBeNull();
+    });
+
     it("answers hosts.branches for folders outside git or with no commit only when asked", async () => {
       const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
       registerHostHandlers(

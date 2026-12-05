@@ -47,7 +47,11 @@ export const hostRecordSchema = z.object({
   staging: z.string().nullable(),
   /** Extra folders mounted directly in the VM, as checked at creation or the last Recreate. */
   mounts: z.array(hostMountSchema).default([]),
-  /** Direct mode: the repository's git folder outside the workspace (a worktree's), mounted read-write at its own path. */
+  /**
+   * Direct mode: the repository's git folder outside the workspace (a worktree's), found on this host
+   * at creation and kept, never read again from the folder the VM writes. Mounted read-write at its
+   * own path unless an extra folder already mounts it so.
+   */
   gitDir: z.string().nullable().default(null),
   /** Host loopback port B is published on. */
   port: z.number().int(),
@@ -320,7 +324,7 @@ export const hostBranchesRpc = defineRpc({
     repository: z.string(),
     current: z.string().nullable(),
     branches: z.array(z.string()),
-    /** Tracked files with uncommitted changes: they stay out of the sandbox. */
+    /** Tracked files with uncommitted changes: they stay out of a clone. 0 with `folders`, which does not count them. */
     uncommitted: z.number(),
   }),
 });

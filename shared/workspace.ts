@@ -13,7 +13,8 @@ export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
 
 /**
  * An extra folder as asked for: a host path, the path in the sandbox (the host path when omitted)
- * and whether the VM may only read it. sbx always mounts extras directly, in both modes.
+ * and whether the VM may only read it (omitted: false, the VM may write and delete in it, as sbx
+ * mounts a folder without `:ro`). sbx always mounts extras directly, in both modes.
  */
 export const mountInputSchema = z.object({
   path: z.string().min(1),

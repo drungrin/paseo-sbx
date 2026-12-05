@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -134,6 +134,27 @@ describe("workspace folders (inspectFolder)", () => {
     expect(await inspectFolder(dir("detached", "sub"))).toMatchObject({ root: detached });
   });
 
+  it("runs no filter the repository configures (a VM may have set them)", async () => {
+    const folder = repo(join(root, "filtered"));
+    const marker = join(root, "filter-ran");
+    git(folder, "config", "filter.x.clean", `sh -c 'touch ${marker}; cat'`);
+    writeFileSync(join(folder, ".gitattributes"), "* filter=x\n");
+    writeFileSync(join(folder, "README.md"), "changed\n");
+    expect(await inspectFolder(folder)).toMatchObject({ root: folder, git: true, uncommitted: 0 });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("fails, rather than calling a repository a plain folder, when git cannot answer", async () => {
+    const folder = repo(join(root, "any"));
+    const path = process.env.PATH;
+    process.env.PATH = dir("no-git");
+    try {
+      await expect(inspectFolder(folder)).rejects.toThrow(/cannot tell whether .* is in a git repository/);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
   it("finds a worktree's git folder outside it", async () => {
     const main = repo(join(root, "lone"));
     git(main, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
@@ -190,6 +211,15 @@ describe("extra folders (planMounts)", () => {
     const gitDir = join(root, "lone", ".git");
     dir("lone", ".git");
     expect(() => plan([{ path: join(root, "libs"), target: gitDir }], { gitDir })).toThrow(/git folder/);
+  });
+
+  it("refuses the git folder, or a folder in it, as an extra other than writable at its own path", () => {
+    const gitDir = dir("lone", ".git");
+    dir("lone", ".git", "hooks");
+    expect(plan([{ path: gitDir }], { gitDir })).toEqual({ mounts: [{ path: gitDir, target: null, readOnly: false }], gitDir: null });
+    expect(() => plan([{ path: gitDir, readOnly: true }], { gitDir })).toThrow(/is the repository's git folder/);
+    expect(() => plan([{ path: gitDir, target: "/work/git" }], { gitDir })).toThrow(/is the repository's git folder/);
+    expect(() => plan([{ path: join(gitDir, "hooks"), target: "/work/hooks" }], { gitDir })).toThrow(/is inside the repository's git folder/);
   });
 
   it("leaves the git folder to a writable extra that mounts it at its own path", () => {
