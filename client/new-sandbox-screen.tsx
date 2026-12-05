@@ -596,6 +596,7 @@ function WorkspaceSummaryCard({
                   onPress={() => onConfigureAgent(agent.id)}
                   style={{
                     flexDirection: "row",
+                    flexWrap: "wrap",
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 8,
@@ -607,14 +608,17 @@ function WorkspaceSummaryCard({
                     backgroundColor: tokens.muted,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 150 }}>
                     <AgentLogo agent={agent} size={20} />
                     <Text numberOfLines={1} style={{ color: tokens.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
                       {agent.displayName}
                     </Text>
                     <Text style={{ color: tokens.mutedForeground, fontSize: 11 }}>{agent.version}</Text>
                   </View>
-                  <Badge label={status.badge} tone={status.tone} />
+                  {/* An endpoint's badge is long: it wraps under the name rather than push it out. */}
+                  <View style={{ flexShrink: 1, maxWidth: "100%" }}>
+                    <Badge label={status.badge} tone={status.tone} />
+                  </View>
                 </Pressable>
               );
             })}
