@@ -280,12 +280,16 @@ describe("creating from a template", () => {
     expect(same.secrets).toEqual([{ service: "github", value: "ghp-given-0002" }, { service: "openai", value: "sk-given" }]);
     const moved = await applyTemplate(deps, { source: "/s", template: "t-0123456789ab", access: { claude: { mode: "endpoint", url: "https://moved.example.com/v1" } } });
     expect(moved.access).toEqual({ claude: { mode: "endpoint", url: "https://moved.example.com/v1" } });
+    // Null drops the template's secrets, even one it lacks a value for; given ones still count.
+    writeTemplate(paths, template({ secrets: ["github", "openai"] }), credentials);
+    expect((await applyTemplate(deps, { source: "/s", template: "t-0123456789ab", secrets: null })).secrets).toEqual([]);
+    await expect(applyTemplate(deps, { source: "/s", template: "t-0123456789ab" })).rejects.toThrow(/lacks the openai secret/);
   });
 
   it("asks for a value the template lacks, naming it", async () => {
     writeTemplate(paths, template(), { secrets: {}, endpoints: {} });
     await expect(applyTemplate(deps, { source: "/s", template: "t-0123456789ab" })).rejects.toThrow(
-      /the template "Base" has no Claude Code's endpoint token, the github secret: give them to create from it/,
+      /the template "Base" lacks Claude Code's endpoint token, the github secret: give them to create from it/,
     );
     const given = await applyTemplate(deps, {
       source: "/s",

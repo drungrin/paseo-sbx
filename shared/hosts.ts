@@ -220,9 +220,10 @@ export const createHostRpc = defineRpc({
     kubeAccess: kubeSelectionSchema.nullable().optional(),
     /**
      * Secrets for this sandbox only, stored before the VM is created so its agents start with them.
-     * Only the services of its agents' credentials; the values go to sbx through stdin.
+     * Any service sbx keeps secrets for (`SECRET_SERVICES`), one value each; the values go to sbx
+     * through stdin. With a template: merged over its secrets by service; null drops its secrets.
      */
-    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
+    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).nullable().optional(),
     /**
      * How each agent reaches its model, by catalog id (`shared/access.ts`). An agent left out (or
      * no map at all) gets what it got before endpoints existed: Claude the Host gateway when the
@@ -239,10 +240,12 @@ export const createHostRpc = defineRpc({
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
     /**
      * A template (`templates.list`) to start from. A field left out comes from it: agents, access,
-     * secrets, skills, MCP, memory and CPUs, workspace mode and extra folders; `null` or `[]` clears
-     * one. `access` and `secrets` are merged by agent and by service, what is given winning; a token
-     * or secret value not given comes from the template's credentials (a token only for the same
-     * URL), and one the template lacks is refused, named. A skill or MCP server of the template that
+     * secrets, skills, MCP, memory and CPUs, workspace mode and extra folders. `null` or `[]` clears
+     * memory, CPUs, skills, MCP, extra folders and Kubernetes; `access` and `secrets` are merged by
+     * agent and by service instead, what is given winning (`secrets: null` drops the template's
+     * secrets; an agent left out of `agents` drops its access). A token or secret value not given
+     * comes from the template's credentials (a token only for the same URL), and one the template
+     * lacks is refused, named. A skill or MCP server of the template that
      * is gone refuses the creation, named. Kubernetes: see `kubeAccess`.
      */
     template: z.string().regex(TEMPLATE_ID).optional(),
@@ -914,9 +917,11 @@ export const saveTemplateFromHostRpc = defineRpc({
 });
 
 /**
- * Saves New sandbox's choices as a template. With `fromTemplateId` (the template the form started
- * from), a secret listed without a value and an endpoint without a token take that template's (a
- * token only for the same URL). A value neither given nor inherited is saved as missing.
+ * Saves New sandbox's choices as a template: what it says is what a creation from it gets (skills
+ * or MCP servers omitted are none, not the defaults of a creation without a template). With
+ * `fromTemplateId` (the template the form started from), a secret listed without a value and an
+ * endpoint without a token take that template's (a token only for the same URL). A value neither
+ * given nor inherited is saved as missing.
  */
 export const saveTemplateRpc = defineRpc({
   name: "templates.save",

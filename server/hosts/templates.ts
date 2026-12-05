@@ -402,9 +402,12 @@ export async function applyTemplate(deps: TemplateDeps, input: CreateRpcInput & 
 
   const secrets: Record<string, string> = {};
   for (const service of template.secrets) if (credentials.secrets[service]) secrets[service] = credentials.secrets[service];
+  // Null drops the template's secrets; a list is merged over them.
+  const inherited = input.secrets === null ? [] : template.secrets;
+  for (const service of Object.keys(secrets)) if (!inherited.includes(service)) delete secrets[service];
   for (const { service, value } of input.secrets ?? []) secrets[service] = value;
-  for (const service of template.secrets) if (!(service in secrets)) missing.push(`the ${service} secret`);
-  if (missing.length > 0) throw new Error(`${named} has no ${missing.join(", ")}: give ${missing.length > 1 ? "them" : "it"} to create from it`);
+  for (const service of inherited) if (!(service in secrets)) missing.push(`the ${service} secret`);
+  if (missing.length > 0) throw new Error(`${named} lacks ${missing.join(", ")}: give ${missing.length > 1 ? "them" : "it"} to create from it`);
 
   let skills = input.skills;
   if (skills === undefined && template.skills.length > 0) {

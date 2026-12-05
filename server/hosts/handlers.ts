@@ -69,7 +69,7 @@ import {
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
-import { keepHostSecret } from "./credentials";
+import { keepHostSecret, readHostCredentials } from "./credentials";
 import { applyTemplate, deleteTemplate, editTemplate, listTemplateViews, saveTemplate, saveTemplateFromHost } from "./templates";
 import { sbxVersionMessage } from "../../shared/sbx-version";
 import { readSbxVersion } from "./sbx-version";
@@ -313,6 +313,8 @@ export function registerHostHandlers(
   });
   server.handle(setHostSecretRpc, async ({ name, service, value }) => {
     existingRecord(deps, name);
+    // Its copy is read first: one that cannot be read refuses this before sbx changes.
+    readHostCredentials(deps.paths, name);
     await setHostSecret(deps.run, name, service, value);
     // Its copy follows, so that Recreate and "turn into a template" have it.
     keepHostSecret(deps.paths, name, service, value.trim());
@@ -320,6 +322,7 @@ export function registerHostHandlers(
   });
   server.handle(removeHostSecretRpc, async ({ name, service }) => {
     existingRecord(deps, name);
+    readHostCredentials(deps.paths, name);
     await removeHostSecret(deps.run, name, service);
     keepHostSecret(deps.paths, name, service, null);
     return { removed: true };

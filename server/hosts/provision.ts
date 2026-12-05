@@ -73,7 +73,7 @@ export interface CreateHostInput {
   /** Null or omitted: no Kubernetes. */
   kubeAccess?: KubeSelection | null;
   /** Secrets for this sandbox only, stored before its VM is created. */
-  secrets?: { service: string; value: string }[];
+  secrets?: { service: string; value: string }[] | null;
   /** How each agent reaches its model, by catalog id (`shared/access.ts`); an agent left out gets the default. */
   access?: Record<string, AccessInput>;
   /** Its MCP servers (registered names); omitted: the repository's pre-selection, registered ones only. */
@@ -959,12 +959,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       // The old VM had the old key; the new one gets a new key, a host with no front none.
       removeFrontKey(deps.paths, name);
       // The new VM's values join the copy before it is built (the front reads its tokens when B
-      // starts); nothing it held is dropped until the new VM is up, so Recreate again still has it.
+      // starts); nothing else it held is dropped until the new VM is up, so Recreate again with the
+      // same choices still has it. An agent's token for an endpoint URL the new VM replaces is
+      // replaced here (the record takes the new URL as the build starts).
       const planned = credentialsOf(secrets, plan);
-      writeHostCredentials(deps.paths, name, {
-        secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets },
-        endpoints: { ...currentCopy(deps.paths, name, copy).endpoints, ...planned.endpoints },
-      });
+      const held = currentCopy(deps.paths, name, copy);
+      writeHostCredentials(deps.paths, name, { secrets: { ...held.secrets, ...planned.secrets }, endpoints: { ...held.endpoints, ...planned.endpoints } });
       current = updateRecord(deps.paths, name, {
         registrationId: null,
         serverId: null,
@@ -1012,7 +1012,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       if (signal.aborted) throw new Cancelled();
       // Up: the copy now holds exactly the new VM's tokens, and every secret it was given (a secret
       // set in its Secrets tab meanwhile stays).
-      writeHostCredentials(deps.paths, name, { secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets }, endpoints: planned.endpoints });
+      try {
+        writeHostCredentials(deps.paths, name, { secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets }, endpoints: planned.endpoints });
+      } catch (trimming) {
+        // The copy written before the build still holds every value the new VM uses.
+        console.warn(`[paseo-sbx] ${name}: trimming its credentials copy after Recreate: ${message(trimming)}`);
+      }
       // The ports the record keeps: sbx made the VM without them. One that cannot be published is
       // dropped, with why; the host is up.
       let error: string | null = null;

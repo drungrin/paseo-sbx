@@ -8,7 +8,7 @@ import { hostTitle } from "../../shared/workspace";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
-import { templatesWithSkill } from "./template-store";
+import { listTemplates, templatesWithSkill } from "./template-store";
 
 /**
  * Skills of sandbox hosts. The library is sbx's skills store of the sandbox-host instance, which sbx
@@ -304,12 +304,13 @@ export interface LibraryView {
 export async function libraryView(deps: { paths: HostPaths; run: SbxRunner }): Promise<LibraryView> {
   try {
     const lib = await readLibrary(deps.run);
+    const templates = listTemplates(deps.paths);
     return {
       store: lib.store,
       skills: lib.skills.map((skill) => ({
         name: skill,
         hosts: usersOf(deps.paths, skill).map(({ name, title }) => ({ name, title })),
-        templates: templatesWithSkill(deps.paths, skill),
+        templates: templates.filter((template) => template.skills.includes(skill)).map(({ id, name }) => ({ id, name })),
       })),
       error: null,
     };

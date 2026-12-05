@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TEMPLATE_ID, templateSchema, type Template } from "../../shared/hosts";
 import { readCredentials, templateCredentialsFile, writeCredentials, type Credentials } from "./credentials";
@@ -84,7 +84,7 @@ export function readTemplateCredentials(paths: HostPaths, id: string): Credentia
 
 export function removeTemplate(paths: HostPaths, id: string): boolean {
   const file = templateFile(paths, id);
-  const existed = readTemplate(paths, id) !== null;
+  const existed = existsSync(file);
   rmSync(file, { force: true });
   rmSync(templateCredentialsFile(paths, id), { force: true });
   return existed;

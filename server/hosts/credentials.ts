@@ -27,8 +27,6 @@ const credentialsSchema = z.object({
 });
 export type Credentials = z.infer<typeof credentialsSchema>;
 
-export const NO_CREDENTIALS: Credentials = Object.freeze({ secrets: {}, endpoints: {} }) as Credentials;
-
 /** The file kept for a host, or a template's (`credentials/templates/<id>.json`). */
 export function hostCredentialsFile(paths: HostPaths, name: string): string {
   return join(paths.root, "credentials", `${name}.json`);
@@ -133,7 +131,9 @@ export function frontToken(paths: HostPaths, name: string, id: string, recordedU
   if (!recordedUrl) return null;
   try {
     return keptToken(readHostCredentials(paths, name), id, recordedUrl, recordedUrl);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof CredentialsUnreadable)) throw error;
+    console.warn(`[paseo-sbx] ${name}: ${error.message}: fix or remove it, then Recreate the host with its tokens`);
     return null;
   }
 }

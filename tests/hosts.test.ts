@@ -952,11 +952,13 @@ describe("secrets", () => {
     const set = await setHostSecret(run, "s", "github", " ghp-fake-value-0001 ").catch((error: Error) => error);
     expect(String(set)).toMatch(/bad value '\*\*\*'/);
     expect(String(set)).not.toContain("ghp-fake-value-0001");
+    result = { code: 1, stdout: "rejected tok-fake-value-0002", stderr: "" };
     const custom = await setCustomSecret(run, "s", "api.example.com", "sbx-cs-1", "tok-fake-value-0002").catch((error: Error) => error);
+    expect(String(custom)).toMatch(/rejected \*\*\*/);
     result = { code: 1, stdout: "", stderr: "tok-fake-value-0002 refused" };
     const again = await setCustomSecret(run, "s", "api.example.com", "sbx-cs-1", "tok-fake-value-0002").catch((error: Error) => error);
-    expect(String(custom)).not.toContain("tok-fake-value-0002");
     expect(String(again)).toMatch(/\*\*\* refused/);
+    expect(`${custom} ${again}`).not.toContain("tok-fake-value-0002");
   });
 
   it("removes a sandbox's own secret only", async () => {
@@ -3509,6 +3511,12 @@ exec "${realGit}" "$@"
       await handlers.get("hosts.secret-set")!({ name, service: "openai", value: " sk-fake-5 " });
       await handlers.get("hosts.secret-remove")!({ name, service: "github" });
       expect(readHostCredentials(paths, name).secrets).toEqual({ openai: "sk-fake-5" });
+      // A copy that cannot be read refuses the change before sbx is asked.
+      writeFileSync(hostCredentialsFile(paths, name), "{broken");
+      const before = calls.length;
+      await expect(handlers.get("hosts.secret-set")!({ name, service: "openai", value: "sk-fake-6" })).rejects.toThrow(/not valid JSON/);
+      await expect(handlers.get("hosts.secret-remove")!({ name, service: "openai" })).rejects.toThrow(/not valid JSON/);
+      expect(calls.slice(before).filter((args) => args[0] === "secret")).toEqual([]);
     } finally {
       observer.stop();
     }
