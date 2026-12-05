@@ -73,6 +73,7 @@ import {
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
+import { externalGitDir, inspectFolder } from "./workspace";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -141,11 +142,20 @@ export function registerHostHandlers(
     });
   });
   server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
-  server.handle(hostBranchesRpc, async ({ source }) => {
-    const info = await inspectSource(source);
-    const branches = await listBranches(info.root);
-    if (branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
-    return { root: info.root, repository: await repositoryKey(info.root), current: info.branch, branches, uncommitted: info.uncommitted };
+  server.handle(hostBranchesRpc, async ({ source, folders }) => {
+    // Without `folders` (the UI before direct mode), a folder outside git or with no commit is an error, as before.
+    const info = folders ? await inspectFolder(source) : { ...(await inspectSource(source)), git: true };
+    const branches = info.git ? await listBranches(info.root) : [];
+    if (!folders && branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
+    return {
+      root: info.root,
+      git: info.git,
+      gitDirOutside: info.git ? (await externalGitDir(info.root)) !== null : false,
+      repository: await repositoryKey(info.root),
+      current: info.branch,
+      branches,
+      uncommitted: info.uncommitted,
+    };
   });
   server.handle(agentCredentialsRpc, async () => {
     let gateway = false;
@@ -200,10 +210,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
@@ -333,7 +343,9 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
           ? "the plugin stopped while creating it"
           : record.step === CAPTURING_COMMITS
             ? "the plugin stopped while recreating it, before the VM went: the VM was not removed and still has its commits and uncommitted work; Recreate again"
-            : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
+            : record.mode === "direct"
+              ? "the plugin stopped while recreating it: the work is in the folder, Recreate again or Remove"
+              : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
       });
     } catch (error) {
       console.warn(`[paseo-sbx] ${record.name}: at plugin start: ${error instanceof Error ? error.message : error}`);

@@ -1,0 +1,263 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { hostRecordSchema } from "../shared/hosts";
+import { checkTarget, isInside, overlaps } from "../shared/workspace";
+import { mountProblems } from "../server/hosts/mounts";
+import { hostPaths, type HostPaths } from "../server/hosts/paths";
+import { readRecord } from "../server/hosts/records";
+import {
+  canonicalPath,
+  checkFolder,
+  externalGitDir,
+  inspectFolder,
+  missingFolders,
+  planMounts,
+  requestedMounts,
+  workspaceArgs,
+} from "../server/hosts/workspace";
+
+let root: string;
+let paths: HostPaths;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "paseo-sbx-workspace-")));
+  paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: "/tmp" }, join(root, "home"));
+  mkdirSync(join(root, "home"), { recursive: true });
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+function dir(...parts: string[]): string {
+  const path = join(root, ...parts);
+  mkdirSync(path, { recursive: true });
+  return path;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+}
+
+function repo(path: string, commit = true): string {
+  mkdirSync(path, { recursive: true });
+  git(path, "init", "-q", "-b", "main");
+  if (commit) {
+    writeFileSync(join(path, "README.md"), "x\n");
+    git(path, "add", ".");
+    git(path, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+  }
+  return path;
+}
+
+describe("paths in the sandbox (checkTarget)", () => {
+  it("normalises what sbx would report and refuses what sbx or the VM cannot take", () => {
+    expect(checkTarget("/work/docs/")).toEqual({ target: "/work/docs" });
+    expect(checkTarget("//work/./docs//")).toEqual({ target: "/work/docs" });
+    expect(checkTarget("/home/agent/work")).toEqual({ target: "/home/agent/work" });
+    expect(checkTarget("work")).toEqual({ error: expect.stringMatching(/absolute/) });
+    expect(checkTarget("/a:b")).toEqual({ error: expect.stringMatching(/colon/) });
+    expect(checkTarget("/a\0b")).toEqual({ error: expect.stringMatching(/NUL/) });
+    expect(checkTarget("/work/a/..")).toEqual({ error: expect.stringMatching(/\.\./) });
+    expect(checkTarget("/./")).toEqual({ error: "cannot be /" });
+    expect(checkTarget("/home")).toEqual({ error: expect.stringMatching(/\/home\/agent or a folder above it/) });
+    expect(checkTarget("/home/agent/")).toEqual({ error: expect.stringMatching(/\/home\/agent or a folder above it/) });
+    expect(checkTarget("/home/agent/.paseo")).toEqual({ error: expect.stringMatching(/inside \/home\/agent\/\.paseo/) });
+    expect(checkTarget("/home/agent/.paseo/data")).toEqual({ error: expect.stringMatching(/empties it/) });
+    expect(checkTarget("/run/sandbox/source/x")).toEqual({ error: expect.stringMatching(/\/run\/sandbox\/source/) });
+    expect(checkTarget("/run")).toEqual({ error: expect.stringMatching(/\/run\/sandbox\/source/) });
+  });
+
+  it("tells inside from a sibling with the same prefix", () => {
+    expect(isInside("/a/b", "/a")).toBe(true);
+    expect(isInside("/ab", "/a")).toBe(false);
+    expect(overlaps("/a", "/a/b")).toBe(true);
+    expect(overlaps("/a/c", "/a/b")).toBe(false);
+  });
+});
+
+describe("folders a VM gets (checkFolder)", () => {
+  it("accepts an existing folder and gives its canonical path", () => {
+    const libs = dir("libs");
+    symlinkSync(libs, join(root, "libs-link"));
+    expect(checkFolder(join(root, "libs-link"), paths)).toBe(libs);
+  });
+
+  it("refuses what is not an absolute, existing folder sbx can parse", () => {
+    writeFileSync(join(root, "file"), "");
+    expect(() => checkFolder(join(root, "missing"), paths)).toThrow(/does not exist/);
+    expect(() => checkFolder(join(root, "file"), paths)).toThrow(/is not a folder/);
+    expect(() => checkFolder("libs", paths)).toThrow(/not an absolute path/);
+    expect(() => checkFolder(dir("a:b"), paths)).toThrow(/colon/);
+  });
+
+  it("refuses /, the home itself, and anything inside or holding the plugin's state, Paseo's home or sbx's", () => {
+    expect(() => checkFolder("/", paths)).toThrow(/root folder/);
+    expect(() => checkFolder(join(root, "home"), paths)).toThrow(/your home folder/);
+    expect(() => checkFolder(dir("state", "paseo-sbx", "hosts", "staging"), paths)).toThrow(/is inside the plugin's state/);
+    expect(() => checkFolder(join(root, "state"), paths)).toThrow(/holds the plugin's state/);
+    expect(() => checkFolder(dir("home", ".paseo", "x"), paths)).toThrow(/Paseo's home/);
+    expect(() => checkFolder(dir("home", ".sbx"), paths)).toThrow(/sbx's own state/);
+    expect(() => checkFolder(dir("home", ".config", "com.docker.sandboxes"), paths)).toThrow(/sbx's own state/);
+    // A folder holding the home holds the plugin's state too.
+    expect(() => checkFolder(root, paths)).toThrow(/holds/);
+  });
+
+  it("is not fooled by a symlink into a forbidden folder", () => {
+    const hosts = dir("state", "paseo-sbx", "hosts");
+    symlinkSync(hosts, join(root, "innocent"));
+    expect(() => checkFolder(join(root, "innocent"), paths)).toThrow(/is inside the plugin's state/);
+  });
+
+  it("compares with the forbidden folders' canonical paths, when they are reached through a symlink", () => {
+    const real = dir("volume", "paseo");
+    symlinkSync(real, join(root, "home", ".paseo"));
+    expect(() => checkFolder(real, paths)).toThrow(/Paseo's home/);
+    expect(canonicalPath(join(root, "home", ".paseo", "not-yet"))).toBe(join(real, "not-yet"));
+  });
+});
+
+describe("workspace folders (inspectFolder)", () => {
+  it("takes a folder outside git, a repository with no commit and a detached HEAD", async () => {
+    const multi = dir("multi");
+    repo(join(multi, "api"));
+    expect(await inspectFolder(multi)).toEqual({ root: multi, branch: null, uncommitted: 0, git: false, gitDir: null });
+    const fresh = repo(join(root, "fresh"), false);
+    expect(await inspectFolder(fresh)).toMatchObject({ root: fresh, branch: "main", git: true, gitDir: null });
+    const detached = repo(join(root, "detached"));
+    git(detached, "checkout", "-q", "--detach");
+    expect(await inspectFolder(detached)).toMatchObject({ root: detached, branch: null, git: true });
+    expect(await inspectFolder(dir("detached", "sub"))).toMatchObject({ root: detached });
+  });
+
+  it("finds a worktree's git folder outside it", async () => {
+    const main = repo(join(root, "lone"));
+    git(main, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
+    expect(await externalGitDir(main)).toBeNull();
+    expect(await inspectFolder(join(root, "lone-wt"))).toMatchObject({ root: join(root, "lone-wt"), branch: "wt", git: true, gitDir: join(main, ".git") });
+  });
+});
+
+describe("extra folders (planMounts)", () => {
+  const plan = (mounts: Parameters<typeof planMounts>[0]["mounts"], options: { mode?: "clone" | "direct"; primary?: string; gitDir?: string | null } = {}) =>
+    planMounts({ mode: options.mode ?? "direct", primary: options.primary ?? join(root, "multi"), gitDir: options.gitDir ?? null, mounts, paths });
+
+  beforeEach(() => {
+    dir("multi", "api");
+    dir("libs");
+    dir("docs");
+  });
+
+  it("records each extra canonical, with its normalised path in the sandbox", () => {
+    expect(
+      plan([
+        { path: join(root, "libs"), readOnly: true },
+        { path: join(root, "docs"), target: "/work/docs/" },
+      ]),
+    ).toEqual({
+      mounts: [
+        { path: join(root, "libs"), target: null, readOnly: true },
+        { path: join(root, "docs"), target: "/work/docs", readOnly: false },
+      ],
+      gitDir: null,
+    });
+    // A target equal to the host path is the default.
+    expect(plan([{ path: join(root, "libs"), target: `${join(root, "libs")}/` }]).mounts).toEqual([{ path: join(root, "libs"), target: null, readOnly: false }]);
+  });
+
+  it("refuses an extra that is, holds or is inside the workspace folder", () => {
+    expect(() => plan([{ path: join(root, "multi") }])).toThrow(/is the workspace folder/);
+    expect(() => plan([{ path: join(root, "multi", "api") }])).toThrow(/is inside the workspace folder/);
+    const app = dir("project", "app");
+    expect(() => plan([{ path: join(root, "project") }], { mode: "clone", primary: app })).toThrow(/holds the workspace folder .*such as \.env/);
+  });
+
+  it("refuses the same folder twice, even through a symlink, and two extras at one path", () => {
+    symlinkSync(join(root, "libs"), join(root, "libs-link"));
+    expect(() => plan([{ path: join(root, "libs") }, { path: join(root, "libs-link") }])).toThrow(/listed twice/);
+    expect(() => plan([{ path: join(root, "libs"), target: "/work/a" }, { path: join(root, "docs"), target: "/work/a/" }])).toThrow(/cannot both be mounted at \/work\/a/);
+  });
+
+  it("refuses paths in the sandbox over the workspace, the plugin's state, B's home or the git folder", () => {
+    expect(() => plan([{ path: join(root, "libs"), target: join(root, "multi", "libs") }])).toThrow(/overlaps the workspace folder/);
+    expect(() => plan([{ path: join(root, "libs"), target: paths.paseoRuntime }])).toThrow(/overlaps the plugin's state/);
+    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.paseo/libs" }])).toThrow(/empties it/);
+    expect(() => plan([{ path: join(root, "libs"), target: "relative" }])).toThrow(/its path in the sandbox relative must be an absolute path/);
+    const gitDir = join(root, "lone", ".git");
+    dir("lone", ".git");
+    expect(() => plan([{ path: join(root, "libs"), target: gitDir }], { gitDir })).toThrow(/git folder/);
+  });
+
+  it("leaves the git folder to a writable extra that mounts it at its own path", () => {
+    const gitDir = dir("lone", ".git");
+    expect(plan([{ path: join(root, "lone") }], { gitDir }).gitDir).toBeNull();
+    expect(plan([{ path: join(root, "lone"), readOnly: true }], { gitDir }).gitDir).toBe(gitDir);
+    expect(plan([], { gitDir }).gitDir).toBe(gitDir);
+    expect(() => plan([{ path: join(root, "lone"), target: "/work/lone" }], { gitDir })).not.toThrow();
+  });
+
+  it("gives sbx the workspace, the extras, the git folder and the runtime, and checks the same", () => {
+    const planned = { mounts: [{ path: "/l", target: null, readOnly: true }, { path: "/d", target: "/work/d", readOnly: false }, { path: "/e", target: "/work/e", readOnly: true }], gitDir: "/g/.git" };
+    expect(workspaceArgs("/p", planned, "/rt")).toEqual(["/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/rt:ro"]);
+    expect(requestedMounts("direct", "/p", planned, "/rt")).toEqual([
+      { path: "/p", target: null, readOnly: false },
+      ...planned.mounts,
+      { path: "/g/.git", target: null, readOnly: false },
+      { path: "/rt", target: null, readOnly: true },
+    ]);
+    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null }, "/rt")).toEqual([{ path: "/rt", target: null, readOnly: true }]);
+  });
+});
+
+describe("mount verification with paths in the sandbox", () => {
+  it("expects each mount at its path in the sandbox, or its own path", () => {
+    const requested = [
+      { path: "/p", target: null, readOnly: false },
+      { path: "/lone", target: "/work/lone", readOnly: false },
+      { path: "/libs", readOnly: true },
+    ];
+    expect(
+      mountProblems(
+        [
+          { host_path: "/p", container_target: "/p", read_only: false },
+          { host_path: "/lone", container_target: "/work/lone", read_only: false },
+          { host_path: "/libs", container_target: "/libs", read_only: true },
+        ],
+        requested,
+      ),
+    ).toEqual([]);
+    expect(
+      mountProblems(
+        [
+          { host_path: "/p", container_target: "/p", read_only: false },
+          { host_path: "/lone", container_target: "/lone", read_only: false },
+          { host_path: "/libs", container_target: "/libs", read_only: false },
+        ],
+        requested,
+      ),
+    ).toEqual(["/lone is mounted at /lone", "/libs is mounted writable"]);
+  });
+});
+
+describe("records", () => {
+  it("reads a record from before workspace modes as a clone-mode host with no extra folder", () => {
+    const old = { name: "paseo-host-app-0123abcd", source: "/s", branch: "main", staging: "/st", port: 1, registrationId: null, serverId: null, state: "active", error: null, createdAt: 1 };
+    expect(hostRecordSchema.parse(old)).toMatchObject({ mode: "clone", mounts: [], gitDir: null, staging: "/st", branch: "main" });
+    mkdirSync(paths.recordsDir, { recursive: true });
+    writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify(old));
+    expect(readRecord(paths, old.name)).toMatchObject({ mode: "clone", mounts: [], gitDir: null });
+  });
+
+  it("lists the folders a host mounts that are gone", () => {
+    const here = dir("here");
+    const record = { mode: "direct" as const, source: join(root, "gone"), mounts: [{ path: here, target: null, readOnly: false }, { path: join(root, "away"), target: "/w", readOnly: true }], gitDir: join(root, "git") };
+    expect(missingFolders(record)).toEqual([
+      `${join(root, "gone")} (its workspace folder) is gone`,
+      `${join(root, "away")} (an extra folder) is gone`,
+      `${join(root, "git")} (its repository's git folder) is gone`,
+    ]);
+    expect(missingFolders({ ...record, mode: "clone", gitDir: null })).toEqual([`${join(root, "away")} (an extra folder) is gone`]);
+  });
+});

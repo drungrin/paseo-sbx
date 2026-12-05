@@ -1,0 +1,68 @@
+import { z } from "zod";
+
+/**
+ * How a sandbox host gets its workspace folder, fixed for its life:
+ * - `clone`: the plugin's staging clone (tracked files and history), which sbx clones again into the
+ *   VM (`sbx create --clone`). Untracked files such as `.env` stay on this host.
+ * - `direct`: the folder itself, mounted read-write at its own path. The agents see everything in
+ *   it and change it in place.
+ */
+export const WORKSPACE_MODES = ["clone", "direct"] as const;
+export const workspaceModeSchema = z.enum(WORKSPACE_MODES);
+export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
+
+/**
+ * An extra folder as asked for: a host path, the path in the sandbox (the host path when omitted)
+ * and whether the VM may only read it. sbx always mounts extras directly, in both modes.
+ */
+export const mountInputSchema = z.object({
+  path: z.string().min(1),
+  target: z.string().min(1).optional(),
+  readOnly: z.boolean().optional(),
+});
+export type MountInput = z.infer<typeof mountInputSchema>;
+
+/** An extra folder as a host record keeps it: the canonical host path and the normalised target (null: the host path). */
+export const hostMountSchema = z.object({
+  path: z.string(),
+  target: z.string().nullable().default(null),
+  readOnly: z.boolean().default(false),
+});
+export type HostMount = z.infer<typeof hostMountSchema>;
+
+/** The VM user's home: kits install the agents there. */
+export const GUEST_HOME = "/home/agent";
+/** B's home in the VM, which its setup empties on every create and Recreate (`prepareGuest`). */
+export const GUEST_PASEO_HOME = `${GUEST_HOME}/.paseo`;
+/** Where sbx mounts the source of a clone-mode sandbox, read-only. */
+export const CLONE_SOURCE = "/run/sandbox/source";
+
+/** `path` is `parent` or inside it (both normalised absolute POSIX paths). */
+export function isInside(path: string, parent: string): boolean {
+  return path === parent || path.startsWith(parent === "/" ? "/" : `${parent}/`);
+}
+
+/** One path is the other, or inside it. */
+export function overlaps(a: string, b: string): boolean {
+  return isInside(a, b) || isInside(b, a);
+}
+
+/**
+ * A path in the sandbox as sbx takes it, normalised (`.` and repeated or trailing slashes dropped,
+ * so it matches what `sbx inspect` reports), or why it cannot be one. Pure, so the UI can show the
+ * reason as the user types; the server checks it again, and so does sbx.
+ */
+export function checkTarget(raw: string): { target: string } | { error: string } {
+  if (raw.includes("\0")) return { error: "has a NUL byte" };
+  if (!raw.startsWith("/")) return { error: "must be an absolute path (starting with /)" };
+  // sbx reads `PATH:TARGET[:ro]`: a colon would split it.
+  if (raw.includes(":")) return { error: "cannot have a colon" };
+  const parts = raw.split("/").filter((part) => part !== "" && part !== ".");
+  if (parts.includes("..")) return { error: "cannot have .." };
+  const target = `/${parts.join("/")}`;
+  if (target === "/") return { error: "cannot be /" };
+  if (isInside(GUEST_HOME, target)) return { error: `cannot be ${GUEST_HOME} or a folder above it: the agents are installed there` };
+  if (isInside(target, GUEST_PASEO_HOME)) return { error: `cannot be inside ${GUEST_PASEO_HOME}: Paseo's setup in the VM empties it` };
+  if (overlaps(target, CLONE_SOURCE)) return { error: `cannot overlap ${CLONE_SOURCE}, where sbx mounts a clone's source` };
+  return { target };
+}

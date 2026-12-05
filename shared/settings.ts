@@ -2,6 +2,7 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AGENT_ID, DEFAULT_MIX } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
+import { mountInputSchema, workspaceModeSchema } from "./workspace";
 
 /**
  * A network rule or destination as sbx takes it: one host pattern, `host:port` or URL, with no
@@ -48,6 +49,10 @@ export const sandboxSettingsSchema = z.object({
   hostAgents: z.record(z.string(), z.array(z.string().regex(AGENT_ID))).default({}),
   /** The agents last chosen on New sandbox workspace for any repository: a repository without its own starts from them. */
   hostAgentsDefault: z.array(z.string().regex(AGENT_ID)).default([...DEFAULT_MIX]),
+  /** The extra folders last chosen on New sandbox workspace for each repository, keyed like `hostNetwork`. */
+  hostMounts: z.record(z.string(), z.array(mountInputSchema)).default({}),
+  /** The workspace mode last chosen for each repository, keyed like `hostNetwork`; clone without one. */
+  hostWorkspaceMode: z.record(z.string(), workspaceModeSchema).default({}),
 });
 export type SandboxSettings = z.infer<typeof sandboxSettingsSchema>;
 
