@@ -81,3 +81,26 @@ export function lostSignIns(access: ReadonlyArray<{ id: string; mode: AccessMode
     return agent && signIn && !signIns.includes(signIn.service) ? [{ name: agent.displayName, label: signIn.label }] : [];
   });
 }
+
+/**
+ * The services the Secrets tab offers, the host's agents' own first: those of agents that take a
+ * key (an agent on an endpoint, the gateway or a sign-in needs none), in the host's order, then the
+ * rest as `all` lists them; `preferred` is the first of the agents' own (the tab's starting choice),
+ * null when no agent of the host takes a key.
+ */
+export function secretServiceOrder<S extends string>(
+  all: readonly S[],
+  mix: readonly { id: string }[],
+  access: readonly { id: string; mode: AccessMode }[],
+  service: (id: string) => string | undefined,
+): { order: S[]; preferred: S | null } {
+  const keyed = mix
+    .filter((entry) => {
+      const mode = access.find((item) => item.id === entry.id)?.mode;
+      return mode === undefined || mode === "key";
+    })
+    .map((entry) => service(entry.id))
+    .filter((name): name is S => name !== undefined && (all as readonly string[]).includes(name));
+  const first = [...new Set(keyed)];
+  return { order: [...first, ...all.filter((name) => !first.includes(name))], preferred: first[0] ?? null };
+}

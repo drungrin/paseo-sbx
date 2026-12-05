@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blankMount, mountDrafts, mountPayload, mountProblems, mountsInvalid, recreateMounts, sameMounts } from "../client/mount-drafts";
+import { blankMount, mountDrafts, mountPayload, mountProblems, mountsInvalid, recreateMounts, sameMounts, worktreeNotice } from "../client/mount-drafts";
 import { hostTitle, mountLine } from "../shared/workspace";
 import { hostLabel } from "../server/hosts/provision";
 
@@ -81,5 +81,41 @@ describe("mount drafts", () => {
     expect(recreateMounts([blankMount()], recorded)).toEqual([]);
     expect(recreateMounts([row("/w/libs")], recorded)).toEqual([{ path: "/w/libs" }]);
     expect(recreateMounts([], [])).toBeUndefined();
+  });
+});
+
+describe("worktreeNotice", () => {
+  const folder = (root: string, repository: string, top = true) => ({ root, top, repository });
+  const clone = { mode: "clone" as const, root: "/work/app", repository: "git:/work/app/.git" };
+  const direct = { ...clone, mode: "direct" as const };
+
+  it("asks for the top folder when the extra is inside a worktree", () => {
+    const notice = worktreeNotice(folder("/work/wt", "git:/work/app/.git", false), clone);
+    expect(notice.tone).toBe("warning");
+    expect(notice.text).toContain("Use its top folder, /work/wt");
+  });
+
+  it("says git will not work in clone mode for a worktree of the workspace's repository", () => {
+    const notice = worktreeNotice(folder("/work/wt", "git:/work/app/.git"), clone);
+    expect(notice.tone).toBe("warning");
+    expect(notice.text).toContain("Git will not work in this folder inside the VM");
+    expect(notice.text).toContain("/work/app/.git");
+  });
+
+  it("says the workspace mounts it read-write in direct mode", () => {
+    const inside = worktreeNotice(folder("/work/wt", "git:/work/app/.git"), direct);
+    expect(inside.tone).toBe("neutral");
+    expect(inside.text).toContain("mounted read-write with the workspace folder");
+    // The workspace is itself a worktree of the same repository: its git folder is mounted read-write.
+    const shared = worktreeNotice(folder("/work/wt", "git:/repos/main/.git"), { mode: "direct", root: "/work/app", repository: "git:/repos/main/.git" });
+    expect(shared.text).toContain("mounted read-write with the workspace folder");
+  });
+
+  it("says the git folder is mounted at its own path otherwise, or while the workspace is not known", () => {
+    for (const workspace of [clone, direct, null]) {
+      const notice = worktreeNotice(folder("/other/wt", "git:/other/main/.git"), workspace);
+      expect(notice.tone).toBe("neutral");
+      expect(notice.text).toContain("/other/main/.git, is mounted with it, at its own path");
+    }
   });
 });

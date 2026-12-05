@@ -98,6 +98,7 @@ export async function hostDetails(run: SbxRunner, record: HostRecord): Promise<H
     disk: disk && (disk.filesystemBytes !== null || disk.dockerBytes !== null) ? disk : null,
     ports: entry ? portsOf(entry, record) : [],
     problems,
+    launchNotices: [],
     kubernetes: null,
   };
 }

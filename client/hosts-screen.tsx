@@ -583,6 +583,13 @@ function HostDetailView({
           <Alert tone="warning" title="Host front issue" description={`${frontRoutesLine(record)} cannot reach this sandbox: ${data.kubernetes.error ?? "the host front failed"}`} />
         ) : null}
         {record.error ? <Alert tone="destructive" title="Host error" description={record.error} /> : null}
+        {(data?.launchNotices ?? []).length > 0 ? (
+          <Alert
+            tone="warning"
+            title="Reported from inside the sandbox"
+            description={`B's launch in the VM said (it still started):\n${(data?.launchNotices ?? []).map((notice) => `• ${notice}`).join("\n")}`}
+          />
+        ) : null}
         {(data?.problems ?? []).map((problem) => (
           <Alert key={problem} tone="warning" title="Sandbox notice" description={problem} />
         ))}
@@ -694,7 +701,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       ) : section === "skills" ? (
         <SkillsLibrarySection />
       ) : section === "mcp" ? (
-        <McpServersSection hosts={hosts} templates={templates.data?.templates ?? null} />
+        <McpServersSection hosts={records.data ? hosts : null} templates={templates.data?.templates ?? null} />
       ) : selectedRecord ? (
         <HostDetailView
           key={selectedRecord.name}

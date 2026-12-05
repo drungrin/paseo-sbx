@@ -8,6 +8,7 @@ import {
   credentialLabel,
   gibText,
   hostRowLine,
+  kubeLabel,
   listLine,
   mcpUsers,
   missingSecrets,
@@ -17,6 +18,7 @@ import {
   sameName,
   storedSecrets,
   templateCredentialsLine,
+  templateKubeAccess,
   templateLine,
   templateName,
   templateRecorded,
@@ -94,6 +96,35 @@ describe("library lines", () => {
     expect(usersLine([], [])).toBe("Not used by any sandbox or template");
     expect(usersLine([{ title: "api" }, { title: "web" }], [{ name: "Base" }])).toBe("Used by 2 sandboxes (api, web) and 1 template (Base)");
     expect(usersLine([], [{ name: "Base" }])).toBe("Used by 1 template (Base)");
+  });
+
+  it("says which side of a server's usage is not known yet, never 'not used' and 'not known' together", () => {
+    expect(usersLine(null, null)).toBe("Usage not known yet (sandboxes and templates are loading or could not be listed)");
+    expect(usersLine(null, [])).toBe("No template uses it; use by sandboxes not known yet");
+    expect(usersLine([], null)).toBe("No sandbox uses it; use by templates not known yet");
+    expect(usersLine(null, [{ name: "Base" }])).toBe("Used by 1 template (Base); use by sandboxes not known yet");
+    expect(usersLine([{ title: "api" }], null)).toBe("Used by 1 sandbox (api); use by templates not known yet");
+  });
+
+  it("labels the Kubernetes summary by what Create waits for", () => {
+    expect(kubeLabel({ available: false, enabled: false })).toBeNull();
+    expect(kubeLabel({ available: true, enabled: false })).toEqual({ label: "K8s: Off", tone: "neutral" });
+    expect(kubeLabel({ available: true, enabled: true, selected: null })).toEqual({ label: "K8s: choose a context", tone: "warning" });
+    expect(kubeLabel({ available: true, enabled: true, selected: "dev" })).toEqual({ label: "K8s: dev", tone: "success" });
+  });
+
+  it("keeps or drops a template's Kubernetes context when saving the form as a template", () => {
+    const kept = { context: "dev", file: "/k/config" };
+    const grant = { context: "prod", file: "/k/other" };
+    // A context granted on the form wins.
+    expect(templateKubeAccess({ available: true, enabled: true }, grant, kept)).toEqual(grant);
+    // The section switched off on the form: the template's context is dropped.
+    expect(templateKubeAccess({ available: true, enabled: false }, null, kept)).toBeNull();
+    // Switched on but no context granted yet: the template's is kept.
+    expect(templateKubeAccess({ available: true, enabled: true }, null, kept)).toBe(kept);
+    // Kubernetes off on this host: the form cannot say, so the template's is kept.
+    expect(templateKubeAccess({ available: false, enabled: false }, null, kept)).toBe(kept);
+    expect(templateKubeAccess({ available: true, enabled: true }, null, null)).toBeNull();
   });
 
   it("finds an MCP server's users: wanted or still loaded, and templates", () => {

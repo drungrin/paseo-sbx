@@ -5,7 +5,7 @@ import { Text, View } from "react-native";
 import type { WorkspaceMode } from "../shared/workspace";
 import { HelperText, ResponsiveRow } from "./frame";
 import { useHostBranches } from "./host-queries";
-import { blankMount, mountProblems, type MountDraft } from "./mount-drafts";
+import { blankMount, mountProblems, worktreeNotice, type MountDraft, type NoticeWorkspace } from "./mount-drafts";
 
 /** What each mode means, in the words New sandbox, Recreate and Details use. */
 export const MODE_TEXT: Record<WorkspaceMode, { title: string; short: string; description: string }> = {
@@ -37,28 +37,17 @@ function useSettled<T>(value: T, ms: number): T {
 }
 
 /**
- * Tells when an extra folder is in a worktree (or submodule) whose git folder lives elsewhere: the
- * server mounts that git folder with the worktree's top folder (`planMounts`), not with a folder
- * inside it.
+ * Tells when an extra folder is in a worktree (or submodule) whose git folder lives elsewhere, and
+ * what the VM then gets of that git folder beside `workspace` (`worktreeNotice`).
  */
-function WorktreeNotice({ path }: { path: string }) {
+function WorktreeNotice({ path, workspace }: { path: string; workspace: NoticeWorkspace | null }) {
   const settled = useSettled(path.trim(), 600);
   const info = useHostBranches(settled.startsWith("/") ? settled : null, true);
   // Hidden until the path has settled: a row that moved up after a removal, or one being typed in,
   // never shows another path's answer.
   if (settled !== path.trim() || !info.data?.gitDirOutside) return null;
-  if (!info.data.top) {
-    return (
-      <HelperText tone="warning">
-        {`This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Use its top folder, ${info.data.root}, instead of this one to have its git folder mounted with it.`}
-      </HelperText>
-    );
-  }
-  return (
-    <HelperText>
-      This folder is a worktree (or submodule) whose git data lives elsewhere: its repository's git folder is mounted with it, at its own path, read-only only when every extra folder that needs it is. Not in clone mode when that git folder is inside the workspace folder: git will not work in this folder inside the VM then.
-    </HelperText>
-  );
+  const notice = worktreeNotice(info.data, workspace);
+  return <HelperText tone={notice.tone === "warning" ? "warning" : undefined}>{notice.text}</HelperText>;
 }
 
 /**
@@ -70,11 +59,14 @@ export function ExtraFolders({
   onDrafts,
   compact,
   disabled = false,
+  workspace,
 }: {
   drafts: readonly MountDraft[];
   onDrafts(next: MountDraft[]): void;
   compact: boolean;
   disabled?: boolean;
+  /** The workspace beside which the folders are mounted, for the worktree notice; null while not known. */
+  workspace: NoticeWorkspace | null;
 }) {
   const tokens = useKitTokens();
   const problems = mountProblems(drafts);
@@ -140,7 +132,7 @@ export function ExtraFolders({
               size="sm"
             />
           </View>
-          <WorktreeNotice path={draft.path} />
+          <WorktreeNotice path={draft.path} workspace={workspace} />
         </View>
       ))}
       {drafts.some((draft) => !draft.readOnly && draft.path.trim() !== "") ? (

@@ -19,7 +19,10 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
   const names = (library.data?.skills ?? []).map((skill) => skill.name);
   const chosen = set.isPending && set.variables ? set.variables : (own.data?.skills ?? null);
   const legacy = own.data !== undefined && own.data.skills === null;
+  // Unreadable library: the sandbox's own choice is still known, so it is listed as it is, without switches.
+  const unreadable = Boolean(library.error || library.data?.error);
   const gone = (chosen ?? []).filter((name) => library.data && !library.data.error && !names.includes(name));
+  const unlisted = unreadable && !legacy ? (chosen ?? []) : [];
   const syncError = set.data?.syncError ?? own.data?.syncError ?? null;
 
   const turn = (name: string, on: boolean) => {
@@ -51,7 +54,7 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
       ) : null}
 
       <Section
-        title={`Skills${chosen ? ` (${chosen.length} of ${names.length})` : ""}`}
+        title={`Skills${chosen ? (unreadable ? ` (${chosen.length} chosen)` : ` (${chosen.length} of ${names.length})`) : ""}`}
         action={onManage ? <Button label="Manage library" size="sm" variant="secondary" onPress={onManage} /> : undefined}
       >
         <Card>
@@ -89,6 +92,19 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
                   />
                 );
               })}
+              {unlisted.map((name, index) => (
+                <ItemRow
+                  key={`chosen:${name}`}
+                  first={index === 0}
+                  title={name}
+                  monospace
+                  detail="Chosen for this sandbox. The library could not be read, so it cannot be changed here until it can."
+                  badge={<Badge label="On" tone="success" />}
+                />
+              ))}
+              {unreadable && !legacy && chosen && chosen.length === 0 ? (
+                <HelperText>No skill is chosen for this sandbox.</HelperText>
+              ) : null}
               {gone.map((name, index) => (
                 <ItemRow
                   key={`gone:${name}`}

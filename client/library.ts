@@ -71,13 +71,22 @@ export function repositoryProblem(text: string): string | null {
   return "Use owner/repository (GitHub) or a git URL (https://…, git@…:…).";
 }
 
-/** Who uses a skill or an MCP server: "Used by 2 sandboxes (api, web) and 1 template (base)", or that none does. */
-export function usersLine(hosts: readonly { title: string }[], templates: readonly { name: string }[]): string {
+/**
+ * Who uses a skill or an MCP server: "Used by 2 sandboxes (api, web) and 1 template (base)", or that
+ * none does. A null side is not known yet (still loading, or could not be listed): the line says so
+ * instead of counting it as none.
+ */
+export function usersLine(hosts: readonly { title: string }[] | null, templates: readonly { name: string }[] | null): string {
   const parts = [
-    hosts.length > 0 ? `${count(hosts.length, "sandbox", "sandboxes")} (${hosts.map((host) => host.title).join(", ")})` : null,
-    templates.length > 0 ? `${count(templates.length, "template")} (${templates.map((template) => template.name).join(", ")})` : null,
+    hosts && hosts.length > 0 ? `${count(hosts.length, "sandbox", "sandboxes")} (${hosts.map((host) => host.title).join(", ")})` : null,
+    templates && templates.length > 0 ? `${count(templates.length, "template")} (${templates.map((template) => template.name).join(", ")})` : null,
   ].filter((part): part is string => part !== null);
-  return parts.length > 0 ? `Used by ${parts.join(" and ")}` : "Not used by any sandbox or template";
+  const unknown = [hosts === null ? "sandboxes" : null, templates === null ? "templates" : null].filter((side): side is string => side !== null);
+  if (unknown.length === 0) return parts.length > 0 ? `Used by ${parts.join(" and ")}` : "Not used by any sandbox or template";
+  const notKnown = `use by ${listLine(unknown)} not known yet`;
+  if (parts.length > 0) return `Used by ${parts.join(" and ")}; ${notKnown}`;
+  if (unknown.length === 2) return `Usage not known yet (sandboxes and templates are loading or could not be listed)`;
+  return `${hosts === null ? "No template uses it" : "No sandbox uses it"}; ${notKnown}`;
 }
 
 /** The hosts that are to have an MCP server, or still have it loaded, and the templates that have it. */
@@ -208,4 +217,41 @@ export function templateSecrets(typed: readonly { service: string; value: string
 export function uncoveredSecrets(typed: readonly { service: string; value: string }[], values: Readonly<Record<string, string>>, missing: readonly string[]): string[] {
   const given = templateSecrets(typed, values, missing);
   return missing.filter((service) => !given.some((secret) => secret.service === service));
+}
+
+/** New sandbox's Kubernetes state, as `useSandboxKubernetes` gives it. */
+export interface KubeFormState {
+  /** Kubernetes is on in the plugin settings. */
+  available: boolean;
+  /** Its switch is on in the form. */
+  enabled: boolean;
+  /** The context chosen in the form, if any. */
+  selected?: string | null;
+}
+
+/**
+ * The Kubernetes words of New sandbox's summaries: the context chosen, that Create waits for one
+ * (the switch is on, none chosen yet, as after picking a template that pre-selects one), or off.
+ * Null when Kubernetes is off in the settings.
+ */
+export function kubeLabel(state: KubeFormState): { label: string; tone: "success" | "warning" | "neutral" } | null {
+  if (!state.available) return null;
+  if (state.selected) return { label: `K8s: ${state.selected}`, tone: "success" };
+  if (state.enabled) return { label: "K8s: choose a context", tone: "warning" };
+  return { label: "K8s: Off", tone: "neutral" };
+}
+
+/**
+ * The Kubernetes context Save as template keeps: the one chosen in the form; else the template's own
+ * (started from one) unless Kubernetes is available and switched off in the form, which drops it.
+ * With Kubernetes off in the settings the form cannot change it, so the template's context stays.
+ */
+export function templateKubeAccess<T extends { context: string; file: string }>(
+  state: KubeFormState,
+  grant: { context: string; file: string } | null,
+  templateKube: T | null,
+): { context: string; file: string } | null {
+  if (grant) return { context: grant.context, file: grant.file };
+  if (!templateKube) return null;
+  return !state.available || state.enabled ? templateKube : null;
 }

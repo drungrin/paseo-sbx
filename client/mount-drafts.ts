@@ -1,4 +1,4 @@
-import { checkTarget, type MountInput } from "../shared/workspace";
+import { checkTarget, isInside, type MountInput, type WorkspaceMode } from "../shared/workspace";
 
 /** An extra folder as typed on New sandbox workspace or Recreate: the host path, its path in the sandbox (empty: the same), read-only. */
 export interface MountDraft {
@@ -94,4 +94,51 @@ export function sameMounts(a: readonly MountInput[], b: readonly MountInput[]): 
   const key = (mounts: readonly MountInput[]) =>
     JSON.stringify(mounts.map((m) => [m.path, m.target && m.target !== m.path ? m.target : "", m.readOnly === true]));
   return key(a) === key(b);
+}
+
+/** The workspace an extra folder is mounted beside: its top folder, repository key and mode. */
+export interface NoticeWorkspace {
+  mode: WorkspaceMode;
+  root: string;
+  repository: string | null;
+}
+
+/**
+ * What New sandbox and Recreate say about an extra folder that is a worktree (or submodule) whose git
+ * folder lives elsewhere, following the server's rule (`plannedGitDirs`): not its top folder, its git
+ * folder is not mounted; one inside the workspace folder is there read-write in direct mode, and out
+ * of the VM's reach in clone mode; any other is mounted at its own path. `folder` is the
+ * `hosts.branches` answer with `folders`; `workspace` is null while it is not known.
+ */
+export function worktreeNotice(
+  folder: { root: string; top: boolean; repository: string },
+  workspace: NoticeWorkspace | null,
+): { tone: "warning" | "neutral"; text: string } {
+  if (!folder.top) {
+    return {
+      tone: "warning",
+      text: `This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Use its top folder, ${folder.root}, instead of this one to have its git folder mounted with it.`,
+    };
+  }
+  const dir = folder.repository.startsWith("git:") ? folder.repository.slice(4) : null;
+  const where = dir ? `its repository's git folder, ${dir},` : "its repository's git folder";
+  if (workspace && dir) {
+    const inWorkspace = isInside(dir, workspace.root);
+    if (workspace.mode === "clone" && inWorkspace) {
+      return {
+        tone: "warning",
+        text: `This folder is a worktree of the workspace's repository: ${where} is inside the workspace folder ${workspace.root}, which the VM only gets as a clone in clone mode. Git will not work in this folder inside the VM; choose direct mode, or a repository outside the workspace folder, to have git there.`,
+      };
+    }
+    if (workspace.mode === "direct" && (inWorkspace || workspace.repository === folder.repository)) {
+      return {
+        tone: "neutral",
+        text: `This folder is a worktree of the workspace's repository: ${where} is mounted read-write with the workspace folder in direct mode, so git works in it inside the VM, and can write that git folder even when this folder is read-only.`,
+      };
+    }
+  }
+  return {
+    tone: "neutral",
+    text: `This folder is a worktree (or submodule) whose git data lives elsewhere: ${where} is mounted with it, at its own path, read-only only when every extra folder that needs it is.`,
+  };
 }
