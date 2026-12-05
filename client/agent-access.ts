@@ -82,14 +82,33 @@ export function chosenModes(mix: readonly string[], credentials: AgentCredential
   );
 }
 
-/** A recorded endpoint of the same agent and URL whose token the plugin keeps on this host: Recreate reuses it when none is typed. */
-export function keptToken(draft: AccessDraft, recorded: AccessEntry | undefined): boolean {
-  if (!recorded || recorded.mode !== "endpoint" || recorded.token !== "host" || !recorded.url) return false;
+/**
+ * An agent's access the drawer starts from: on Recreate, the host's record; in New sandbox, the
+ * template's, with `stored` saying whether the template has the endpoint's token (never its value).
+ */
+export type RecordedAccess = AccessEntry & { stored?: boolean };
+
+function sameUrl(typed: string, recorded: string): boolean {
   try {
-    return new URL(draft.url.trim()).toString() === recorded.url;
+    return new URL(typed.trim()).toString() === recorded;
   } catch {
     return false;
   }
+}
+
+/**
+ * A token the server reuses when none is typed, for the same agent and URL: one the plugin keeps on
+ * this host for a recorded endpoint (Recreate), or one the template stores (creation from it).
+ */
+export function keptToken(draft: AccessDraft, recorded: RecordedAccess | undefined): boolean {
+  if (!recorded || recorded.mode !== "endpoint" || !recorded.url) return false;
+  if (recorded.stored !== undefined) return recorded.stored && sameUrl(draft.url, recorded.url);
+  return recorded.token === "host" && sameUrl(draft.url, recorded.url);
+}
+
+/** Whether the template had this endpoint's token but lacks its value, for the same URL: the token must be typed (HTTP or HTTPS). */
+export function templateLacksToken(draft: AccessDraft, recorded: RecordedAccess | undefined): boolean {
+  return recorded?.stored === false && sameUrl(draft.url, recorded.url ?? "");
 }
 
 /** Where an endpoint's token lives, read from its URL: `sbx` (HTTPS on a DNS name) or `host` (HTTP, IP or loopback); null until it is a URL. */
@@ -107,7 +126,7 @@ export function draftPath(draft: AccessDraft): "sbx" | "host" | null {
  * Recreate, `recorded` is the agent's recorded access: an HTTPS endpoint's token is asked again, a
  * token kept on this host for the same URL is reused.
  */
-export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorded?: AccessEntry): string | null {
+export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorded?: RecordedAccess): string | null {
   const name = agent.displayName;
   if (!draft.url.trim()) return `Enter ${name}'s endpoint URL.`;
   let url: URL;
@@ -126,12 +145,14 @@ export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorde
   const path = endpointPath(url);
   const token = draft.token.trim();
   if (token && !/^[\x21-\x7e]+$/.test(token)) return `${name}'s endpoint token must be one line of visible ASCII characters.`;
-  if (path === "sbx" && !token) {
-    return recorded?.token === "sbx"
+  // A template that had a token (HTTP or HTTPS) but lacks its value: the same URL needs one again.
+  if (!token && templateLacksToken(draft, recorded)) return `Enter ${name}'s endpoint token: the template lacks it.`;
+  if (path === "sbx" && !token && !keptToken(draft, recorded)) {
+    return recorded?.token === "sbx" && recorded.stored === undefined
       ? `Enter ${name}'s endpoint token again: sbx dropped it with the old VM.`
       : `Enter ${name}'s endpoint token: an HTTPS endpoint gets it from sbx.`;
   }
-  if (path === "sbx" && token.length < SBX_TOKEN_MIN) return `${name}'s endpoint token must have at least ${SBX_TOKEN_MIN} characters (sbx's minimum).`;
+  if (path === "sbx" && token && token.length < SBX_TOKEN_MIN) return `${name}'s endpoint token must have at least ${SBX_TOKEN_MIN} characters (sbx's minimum).`;
   if (path === "sbx" && !NETWORK_RULE.test(`${url.hostname.toLowerCase()}:${url.port || "443"}`)) return `${name}'s endpoint host cannot be a network rule.`;
   return null;
 }
@@ -145,7 +166,7 @@ export function accessProblem(
   mix: readonly string[],
   credentials: AgentCredentials | undefined,
   drafts: AccessDrafts,
-  recorded: readonly AccessEntry[] = [],
+  recorded: readonly RecordedAccess[] = [],
 ): string | null {
   for (const id of mix) {
     const agent = catalogAgent(id);
@@ -196,7 +217,7 @@ export function accessPayload(mix: readonly string[], credentials: AgentCredenti
 }
 
 /** An endpoint draft as Details would show it once created ("Endpoint · api.example.com · token hidden by sbx"). */
-export function draftSummary(agent: CatalogAgent, draft: AccessDraft, recorded?: AccessEntry): string {
+export function draftSummary(agent: CatalogAgent, draft: AccessDraft, recorded?: RecordedAccess): string {
   const path = draftPath(draft);
   const token = path === "sbx" ? "sbx" : draft.token.trim() || keptToken(draft, recorded) ? "host" : "none";
   return accessSummary({
@@ -212,8 +233,8 @@ export function draftSummary(agent: CatalogAgent, draft: AccessDraft, recorded?:
   });
 }
 
-/** Recreate starts from the host's recorded access: each agent's mode, and an endpoint's URL and options without its token. */
-export function preloadDrafts(access: readonly AccessEntry[]): Record<string, AccessDraft> {
+/** Recreate starts from the host's recorded access (New sandbox, from a template's): each agent's mode, and an endpoint's URL and options without its token. */
+export function preloadDrafts(access: ReadonlyArray<Pick<AccessEntry, "id" | "mode" | "url" | "auth" | "apiType" | "model">>): Record<string, AccessDraft> {
   return Object.fromEntries(
     access.map((entry) => [
       entry.id,

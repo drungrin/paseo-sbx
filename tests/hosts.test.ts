@@ -3590,6 +3590,7 @@ exec "${realGit}" "$@"
       "hosts.port-unpublish",
       "hosts.check-access",
       "hosts.mcp",
+      "hosts.mcp-registry",
       "hosts.mcp-add",
       "hosts.mcp-remove",
       "hosts.mcp-set",

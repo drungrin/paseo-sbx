@@ -24,7 +24,7 @@ import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, n
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
 import { HostKubernetesSection } from "./host-kubernetes";
-import { HostMcpSection } from "./host-mcp";
+import { HostMcpSection, McpServersSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import {
   useCancelHost,
@@ -35,9 +35,14 @@ import {
   useRemoveHost,
   useStartHost,
   useStopHost,
+  useTemplates,
   useUnpublishHostPort,
 } from "./host-queries";
 import { HostSecretsSection } from "./host-secrets";
+import { HostSkillsSection } from "./host-skills";
+import { hostRowLine } from "./library";
+import { SkillsLibrarySection, TemplatesSection } from "./library-screens";
+import { TurnIntoTemplateDialog } from "./template-dialogs";
 import { MODE_TEXT } from "./workspace-folders";
 
 type HostRow = ListedHost;
@@ -160,7 +165,10 @@ export function InProgressSection({
   );
 }
 
-type DetailTab = "ports" | "agents" | "network" | "kubernetes" | "mcp" | "secrets";
+type DetailTab = "ports" | "agents" | "network" | "kubernetes" | "skills" | "mcp" | "secrets";
+
+/** Sandbox hosts' top-level tabs: the sandboxes, and what new ones start from and choose. */
+type ScreenTab = "sandboxes" | "templates" | "skills" | "mcp";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
@@ -382,9 +390,12 @@ function HostDetailView({
   startBusy,
   stopBusy,
   lifecycleBusy,
+  onManage,
 }: {
   record: ListedHost;
   compact: boolean;
+  /** Opens a top-level tab (the skills library, the MCP servers). */
+  onManage(tab: ScreenTab): void;
   onBack(): void;
   onOpen(): void;
   onStart(): void;
@@ -398,6 +409,9 @@ function HostDetailView({
   const details = useHostDetails(record.name);
   const network = useHostNetwork(record.name);
   const [tab, setTab] = useState<DetailTab>("ports");
+  const [templating, setTemplating] = useState(false);
+  // Only a working sandbox becomes a template (the server checks it again).
+  const usable = (record.state === "active" || record.state === "stopped" || record.state === "archived") && record.serverId !== null;
 
   const data = details.data;
   const status = data?.exists === false ? null : (data?.status ?? null);
@@ -436,9 +450,11 @@ function HostDetailView({
               onPress={onStart}
             />
           ) : null}
+          {usable ? <Button label="Turn into a template" size="sm" variant="secondary" onPress={() => setTemplating(true)} /> : null}
           <Button label="Remove…" size="sm" variant="danger" onPress={onRequestRemove} />
         </Actions>
       </View>
+      {usable ? <TurnIntoTemplateDialog record={record} visible={templating} onClose={() => setTemplating(false)} /> : null}
 
       <Card>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
@@ -499,6 +515,9 @@ function HostDetailView({
             <HelperText>No additional folders.</HelperText>
           )}
           {record.gitDir ? <MonoText muted>{`+ ${record.gitDir} · its git folder, read-write`}</MonoText> : null}
+          <HelperText>
+            {record.template ? `From the template ${record.template.name} (a copy: changes to the template do not change this sandbox).` : "Not from a template."}
+          </HelperText>
         </View>
 
         <View style={{ gap: 4 }}>
@@ -573,7 +592,8 @@ function HostDetailView({
           { value: "agents", label: "Agents", badge: newerVersions(record) ? "Update" : undefined },
           { value: "network", label: "Network", badge: blockedCount > 0 ? `${blockedCount} blocked` : undefined },
           { value: "kubernetes", label: "Kubernetes", badge: record.kubeAccess ? "On" : undefined },
-          { value: "mcp", label: "MCP" },
+          { value: "skills", label: "Skills", badge: record.skills === null ? "All" : String(record.skills.length) },
+          { value: "mcp", label: "MCP", badge: String(record.mcp.length) },
           { value: "secrets", label: "Secrets" },
         ]}
       />
@@ -582,7 +602,10 @@ function HostDetailView({
       {tab === "agents" ? <HostAgentsSection key={record.name} record={record} compact={compact} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} /> : null}
       {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}
-      {tab === "mcp" ? <HostMcpSection record={record} /> : null}
+      {tab === "skills" ? (
+        <HostSkillsSection key={record.name} record={record} onManage={() => onManage("skills")} onRecreate={() => setTab("agents")} />
+      ) : null}
+      {tab === "mcp" ? <HostMcpSection record={record} onManage={() => onManage("mcp")} /> : null}
       {tab === "secrets" ? <HostSecretsSection record={record} /> : null}
     </View>
   );
@@ -597,8 +620,11 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   const start = useStartHost();
   const stop = useStopHost();
   const remove = useRemoveHost();
+  const templates = useTemplates();
   const [selected, setSelected] = useState<string | null>(null);
   const [removing, setRemoving] = useState<ListedHost | null>(null);
+  const [section, setSection] = useState<ScreenTab>("sandboxes");
+  const templateCount = templates.data?.templates.length;
 
   const hosts = records.data?.hosts ?? [];
   const listed = hosts
@@ -621,23 +647,43 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   return (
     <Frame
       title="Sandbox hosts"
-      description="Manage isolated Docker Sandboxes VMs, their ports, agents, network rules, MCP servers and secrets."
+      description="Manage isolated Docker Sandboxes VMs (ports, agents, network rules, skills, MCP servers, secrets), the templates new ones start from, the skills library and the MCP servers."
       notes={[
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
         "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
         "Recreate (under a host's Agents tab) rebuilds the VM with updated agents and additional folders, keeping its name, port and workspace mode; in clone mode also its branch and the commits in the staging clone.",
+        "Templates, the skills library and the MCP servers belong to every sandbox host; each sandbox chooses its own skills and MCP servers, live, in its Details.",
       ]}
       compact={layout.compact}
       theme={theme}
     >
       <DockerSignInSection />
 
-      {selectedRecord ? (
+      <Tabs<ScreenTab>
+        value={section}
+        onChange={setSection}
+        accessibilityLabel="Sandbox hosts areas"
+        tabs={[
+          { value: "sandboxes", label: "Sandboxes", badge: listed.length > 0 ? String(listed.length) : undefined },
+          { value: "templates", label: "Templates", badge: templateCount ? String(templateCount) : undefined },
+          { value: "skills", label: "Skills" },
+          { value: "mcp", label: "MCP servers" },
+        ]}
+      />
+
+      {section === "templates" ? (
+        <TemplatesSection hosts={listed} />
+      ) : section === "skills" ? (
+        <SkillsLibrarySection />
+      ) : section === "mcp" ? (
+        <McpServersSection hosts={hosts} templates={templates.data?.templates ?? null} />
+      ) : selectedRecord ? (
         <HostDetailView
           key={selectedRecord.name}
           record={selectedRecord}
           compact={layout.compact}
+          onManage={setSection}
           onBack={() => setSelected(null)}
           onOpen={() => open(selectedRecord)}
           onStart={() => startAndOpen(selectedRecord.name)}
@@ -665,7 +711,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
 
           <InProgressSection hosts={hosts} onDetails={setSelected} />
 
-          <Section title={`Hosts${listed.length > 0 ? ` (${listed.length})` : ""}`}>
+          <Section title={`Sandboxes${listed.length > 0 ? ` (${listed.length})` : ""}`}>
             <Card>
               {records.data && listed.length === 0 ? (
                 <Empty
@@ -689,13 +735,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
                             {record.kubeAccess ? <Badge label="K8s" tone="neutral" /> : null}
                           </>
                         }
-                        detail={
-                          record.error ? (
-                            <HelperText tone="destructive">{record.error}</HelperText>
-                          ) : (
-                            `${record.mix.length || 1} ${(record.mix.length || 1) === 1 ? "agent" : "agents"} · port ${record.port}`
-                          )
-                        }
+                        detail={record.error ? <HelperText tone="destructive">{record.error}</HelperText> : hostRowLine(record)}
                         aside={
                           <>
                             {record.state === "active" && record.serverId && record.workspaceId ? (

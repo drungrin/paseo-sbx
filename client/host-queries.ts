@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import { useRef } from "react";
 import {
   addHostMcpRpc,
+  addSkillsRpc,
   agentCredentialsRpc,
   cancelHostRpc,
   chatGptSignInCancelRpc,
@@ -17,21 +18,33 @@ import {
   dockerStatusRpc,
   hostBranchesRpc,
   hostDetailsRpc,
+  editTemplateRpc,
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
+  hostSkillsRpc,
+  importSkillsRpc,
   kubeContextsRpc,
   listHostsRpc,
+  listTemplatesRpc,
+  mcpRegistryRpc,
   publishHostPortRpc,
   recreateHostRpc,
   removeHostMcpRpc,
+  removeSkillRpc,
+  removeTemplateRpc,
+  saveTemplateFromHostRpc,
+  saveTemplateRpc,
   setHostMcpRpc,
+  setHostSkillsRpc,
+  skillsLibraryRpc,
   removeHostRpc,
   removeHostSecretRpc,
   setHostSecretRpc,
   startHostRpc,
   stopHostRpc,
   unpublishHostPortRpc,
+  updateSkillsRpc,
 } from "../shared/hosts";
 import { getOperationRpc, type OperationView } from "../shared/operations";
 import { sandboxSettings, type SandboxSettings } from "../shared/settings";
@@ -112,7 +125,8 @@ export function useCreateHost() {
       void client.invalidateQueries({ queryKey: ["hosts"] });
       return (await awaitOperation(await started)) as unknown as CreatedSandboxHost;
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+    // The library and the registry say which hosts use each skill and server.
+    onSettled: () => Promise.all([client.invalidateQueries({ queryKey: ["hosts"] }), client.invalidateQueries({ queryKey: ["skills-library"] })]),
   });
 }
 
@@ -130,7 +144,11 @@ export function useCancelHost() {
 
 /** After a Start, Stop or Remove: the list, and the detail (status, ports) of the host it changed. */
 function invalidateHost(client: QueryClient) {
-  return Promise.all([client.invalidateQueries({ queryKey: ["hosts"] }), client.invalidateQueries({ queryKey: ["host-details"] })]);
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["hosts"] }),
+    client.invalidateQueries({ queryKey: ["host-details"] }),
+    client.invalidateQueries({ queryKey: ["skills-library"] }),
+  ]);
 }
 
 export interface StartedSandboxHost {
@@ -306,12 +324,31 @@ export function useHostMcp(name: string | null) {
   });
 }
 
+/**
+ * The MCP servers registered in the sandbox-host instance, with no host (the MCP servers tab, New
+ * sandbox, the template editor). Each read runs `sbx mcp ls` and one `sbx mcp inspect` per server:
+ * only the MCP servers tab polls (`poll`); changes made in the screens refresh it at once.
+ */
+export function useMcpRegistry(poll = false) {
+  const get = useRpc(mcpRegistryRpc);
+  return useQuery({ queryKey: ["mcp-registry"], queryFn: () => get({}), refetchInterval: poll ? 30_000 : false });
+}
+
+/** After the registry changed: every view of it, and the templates (which flag servers gone). */
+function invalidateMcp(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["host-mcp"] }),
+    client.invalidateQueries({ queryKey: ["mcp-registry"] }),
+    client.invalidateQueries({ queryKey: ["templates"] }),
+  ]);
+}
+
 export function useAddHostMcp() {
   const add = useRpc(addHostMcpRpc);
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: Parameters<typeof add>[0]) => add(input),
-    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+    onSettled: () => invalidateMcp(client),
   });
 }
 
@@ -320,7 +357,7 @@ export function useRemoveHostMcp() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (name: string) => remove({ name }),
-    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+    onSettled: () => invalidateMcp(client),
   });
 }
 
@@ -354,7 +391,7 @@ export function useSetHostMcp(name: string, wanted: readonly string[] | undefine
       }
       return { ...result, preselectionError };
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp", name] }),
+    onSettled: () => Promise.all([client.invalidateQueries({ queryKey: ["host-mcp", name] }), client.invalidateQueries({ queryKey: ["hosts"] })]),
   });
 }
 
@@ -417,5 +454,131 @@ export function useUnpublishHostPort() {
   return useMutation({
     mutationFn: async (input: PortInput) => awaitOperation(await unpublish(input)),
     onSettled: () => client.invalidateQueries({ queryKey: ["host-details"] }),
+  });
+}
+
+/** The skills library (sbx's skills store of the sandbox-host instance), with who uses each skill. */
+export function useSkillsLibrary() {
+  const get = useRpc(skillsLibraryRpc);
+  return useQuery({ queryKey: ["skills-library"], queryFn: () => get({}) });
+}
+
+/** After the library changed: the library, the hosts' own skills (their copies were refreshed) and the templates (which flag skills gone). */
+function invalidateSkills(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["skills-library"] }),
+    client.invalidateQueries({ queryKey: ["host-skills"] }),
+    client.invalidateQueries({ queryKey: ["templates"] }),
+  ]);
+}
+
+/** Adds skills from a git repository; waits for it (a clone can outlast an RPC). */
+export function useAddSkills() {
+  const add = useRpc(addSkillsRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: Parameters<typeof add>[0]) => awaitOperation(await add(input)),
+    onSettled: () => invalidateSkills(client),
+  });
+}
+
+/** Imports this host's own skills into the library. */
+export function useImportSkills() {
+  const start = useRpc(importSkillsRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (replace: boolean) => awaitOperation(await start(replace ? { replace: true } : {})),
+    onSettled: () => invalidateSkills(client),
+  });
+}
+
+/** Updates skills added from repositories: all of them, or the one named. */
+export function useUpdateSkills() {
+  const update = useRpc(updateSkillsRpc);
+  const awaitOperation = useAwaitOperation();
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (skill: string | null) => awaitOperation(await update(skill ? { skills: [skill] } : {})),
+    onSettled: () => invalidateSkills(client),
+  });
+}
+
+export function useRemoveSkill() {
+  const remove = useRpc(removeSkillRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (skill: string) => remove({ skill }),
+    onSettled: () => invalidateSkills(client),
+  });
+}
+
+/** A host's chosen skills (null: it sees the whole library until Recreated) and why its copies last failed. */
+export function useHostSkills(name: string | null) {
+  const get = useRpc(hostSkillsRpc);
+  return useQuery({ queryKey: ["host-skills", name], queryFn: () => get({ name: name! }), enabled: name !== null });
+}
+
+/** Chooses a host's skills: its folder changes at once, a running VM included. */
+export function useSetHostSkills(name: string) {
+  const set = useRpc(setHostSkillsRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (skills: string[]) => set({ name, skills }),
+    onSuccess: (result) => client.setQueryData(["host-skills", name], result),
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ["host-skills", name] }),
+        client.invalidateQueries({ queryKey: ["hosts"] }),
+        client.invalidateQueries({ queryKey: ["skills-library"] }),
+      ]),
+  });
+}
+
+/** The templates, with what each stores or lacks. */
+export function useTemplates() {
+  const list = useRpc(listTemplatesRpc);
+  return useQuery({ queryKey: ["templates"], queryFn: () => list({}) });
+}
+
+/** After a template changed: the list, and the library (which names the templates of each skill). */
+function invalidateTemplates(client: QueryClient) {
+  return Promise.all([client.invalidateQueries({ queryKey: ["templates"] }), client.invalidateQueries({ queryKey: ["skills-library"] })]);
+}
+
+export function useSaveTemplateFromHost() {
+  const save = useRpc(saveTemplateFromHostRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof save>[0]) => save(input),
+    onSettled: () => invalidateTemplates(client),
+  });
+}
+
+export function useSaveTemplate() {
+  const save = useRpc(saveTemplateRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof save>[0]) => save(input),
+    onSettled: () => invalidateTemplates(client),
+  });
+}
+
+export function useEditTemplate() {
+  const edit = useRpc(editTemplateRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof edit>[0]) => edit(input),
+    onSettled: () => invalidateTemplates(client),
+  });
+}
+
+export function useRemoveTemplate() {
+  const remove = useRpc(removeTemplateRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => remove({ id }),
+    onSettled: () => invalidateTemplates(client),
   });
 }

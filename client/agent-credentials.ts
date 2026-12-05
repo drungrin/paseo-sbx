@@ -62,3 +62,8 @@ export function ownSecretsAdvice(own: readonly string[], mix: readonly string[],
   const cards = new Set(keyServices(mix, modes));
   return { onCards: own.filter((service) => cards.has(service)), others: own.filter((service) => !cards.has(service)) };
 }
+
+/** New sandbox from a template: the template stores a key of this agent's service (a sandbox-only secret). */
+export function templateHasKey(agent: CatalogAgent, templateKeys: readonly string[]): boolean {
+  return Boolean(agent.credential) && templateKeys.includes(agent.credential!.service);
+}

@@ -587,6 +587,24 @@ export const setHostMcpRpc = defineRpc({
   output: z.object({ wanted: z.array(z.string()), loaded: z.array(z.string()), applyError: z.string().nullable() }),
 });
 
+/**
+ * The MCP servers registered in the sandbox-host instance, with no host: the MCP servers tab of
+ * Sandbox hosts and New sandbox's choice. Who uses each is in `hosts.list` and `templates.list`.
+ */
+export const mcpRegistryRpc = defineRpc({
+  name: "hosts.mcp-registry",
+  input: z.object({}),
+  output: z.object({
+    servers: z.array(mcpServerSchema),
+    /** False when sbx's list itself could not be read: `servers` then says nothing about what is registered. */
+    listed: z.boolean(),
+    /** What sbx printed that the plugin could not read, if anything. */
+    unrecognized: z.string().nullable(),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
 const hostRefSchema = z.object({ name: z.string(), title: z.string() });
 const templateRefSchema = z.object({ id: z.string(), name: z.string() });
 
