@@ -3,6 +3,7 @@ import type { ChatGptSignInView } from "../../shared/hosts";
 import { loginEnv } from "./docker-signin";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { sbxOk, type SbxRunner } from "./sbx";
+import { listHostSecrets } from "./secrets";
 
 /**
  * The sandbox instance's ChatGPT sign-in for Codex: `sbx secret set openai --oauth` prints OpenAI's
@@ -23,7 +24,8 @@ export const CHATGPT_SIGN_IN_TIMEOUT_MS = 15 * 60_000;
 /** How long Finish waits for sbx to exchange the code and exit; past it, the status poll shows the outcome. */
 const FINISH_WAIT_MS = 20_000;
 
-const PAGE = /(https:\/\/auth\.openai\.com\/oauth\/authorize\?\S+)/;
+/** The trailing space waits for the whole line: a pipe can split the page across chunks. */
+const PAGE = /(https:\/\/auth\.openai\.com\/oauth\/authorize\?\S+)\s/;
 
 export type SignInSpawner = () => ChildProcess;
 
@@ -229,11 +231,17 @@ export function cancelChatGptSignIn(): boolean {
 }
 
 /**
- * Removes the instance's global OpenAI credential (the sign-in, or a key stored in its place).
- * Sandboxes created afterwards use an OpenAI API key again; running ones keep what they were given.
+ * Removes the instance's ChatGPT sign-in (its global `openai` credential), and refuses when that
+ * credential is an API key: a screen that has not caught up must not delete a key. Sandboxes
+ * created afterwards use an OpenAI API key again; Codex in running ones may stop working. The last
+ * sign-in attempt is forgotten, so an old failure does not show again.
  */
 export async function signOutChatGpt(run: SbxRunner): Promise<void> {
+  if (current?.view.state === "waiting") throw new Error("A ChatGPT sign-in is under way: cancel it first");
+  const { signIns } = await listHostSecrets(run, "");
+  if (!signIns.includes("openai")) throw new Error("The instance has no ChatGPT sign-in: its global openai credential, if any, is an API key");
   await sbxOk(run, ["secret", "rm", "openai", "-f"], "sbx secret rm openai");
+  current = null;
 }
 
 /** sbx's own `error: ...` line, without the page it printed before. */

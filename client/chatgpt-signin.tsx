@@ -53,7 +53,6 @@ export function ChatGptSignIn({ signedIn, replacesKey }: { signedIn: boolean; re
                   onChangeText={setAddress}
                   accessibilityLabel="Address from the browser"
                   placeholder="http://localhost:1455/auth/callback?code=…"
-                  secureTextEntry
                   invalid={Boolean(finish.error)}
                   onSubmitEditing={() => address.trim() && finish.mutate(address)}
                 />
@@ -73,7 +72,12 @@ export function ChatGptSignIn({ signedIn, replacesKey }: { signedIn: boolean; re
             </Step>
           </>
         ) : (
-          <HelperText>Waiting for OpenAI's sign-in link…</HelperText>
+          <>
+            <HelperText>Waiting for OpenAI's sign-in link…</HelperText>
+            <Actions>
+              <Button size="sm" variant="quiet" label="Cancel" busy={cancel.isPending} onPress={() => cancel.mutate()} />
+            </Actions>
+          </>
         )}
       </View>
     );
@@ -106,7 +110,7 @@ export function ChatGptSignIn({ signedIn, replacesKey }: { signedIn: boolean; re
         >
           <HelperText>
             Removes the ChatGPT sign-in of every sandbox host. Sandboxes created afterwards use an OpenAI API key, global or typed on
-            Codex's card. Running sandboxes keep the sign-in they were given until they are recreated.
+            Codex's card. Codex in running sandboxes created with the sign-in may stop working: recreate them with an API key.
           </HelperText>
         </Dialog>
       </View>
@@ -132,6 +136,8 @@ export function ChatGptSignIn({ signedIn, replacesKey }: { signedIn: boolean; re
             start.mutate();
           }}
         />
+        {/* Until sbx prints OpenAI's page, the poll may not know the sign-in yet: it can be cancelled from here. */}
+        {start.isPending ? <Button size="sm" variant="quiet" label="Cancel" busy={cancel.isPending} onPress={() => cancel.mutate()} /> : null}
       </Actions>
     </View>
   );

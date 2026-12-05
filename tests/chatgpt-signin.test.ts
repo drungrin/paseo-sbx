@@ -156,12 +156,39 @@ describe("ChatGPT sign-in", () => {
     }
     expect(readFileSync(out, "utf8").trim()).toBe(`args=secret set openai --oauth -f|display=unset|nobrowser=1|state=${paths.sbxStateLink}`);
 
-    const calls: string[][] = [];
-    await signOutChatGpt(async (args) => {
+    // Signs out only a sign-in: a global openai API key is left alone.
+    const listing = (secret: string) => JSON.stringify({ secrets: [{ type: "service", name: "openai", scope: "global", secret }] });
+    const sbxWith = (secret: string, calls: string[][], rm = 0) => async (args: string[]) => {
       calls.push(args);
-      return { code: 0, stdout: "", stderr: "" };
-    });
-    expect(calls).toEqual([["secret", "rm", "openai", "-f"]]);
-    await expect(signOutChatGpt(async () => ({ code: 1, stdout: "", stderr: "error: boom" }))).rejects.toThrow();
+      if (args[1] === "ls") return { code: 0, stdout: listing(secret), stderr: "" };
+      return { code: rm, stdout: "", stderr: rm ? "error: boom" : "" };
+    };
+    const calls: string[][] = [];
+    await signOutChatGpt(sbxWith("(oauth configured)", calls));
+    expect(calls).toEqual([["secret", "ls", "--json"], ["secret", "rm", "openai", "-f"]]);
+    const keyCalls: string[][] = [];
+    await expect(signOutChatGpt(sbxWith("(stored)", keyCalls))).rejects.toThrow(/no ChatGPT sign-in/);
+    expect(keyCalls).toEqual([["secret", "ls", "--json"]]);
+    await expect(signOutChatGpt(sbxWith("(oauth configured)", [], 1))).rejects.toThrow();
+  });
+
+  it("waits for the whole page when the pipe splits it, and forgets an old failure on sign-out", async () => {
+    const child = fakeSbx();
+    const starting = startChatGptSignIn(() => child as never);
+    const cut = PROMPT.indexOf("&state=") + 4;
+    child.stdout.emit("data", Buffer.from(PROMPT.slice(0, cut)));
+    expect(chatGptSignInView()).toMatchObject({ state: "waiting", url: null });
+    child.stdout.emit("data", Buffer.from(PROMPT.slice(cut)));
+    expect(await starting).toMatchObject({ state: "waiting", url: page() });
+
+    child.stderr.emit("data", Buffer.from("error: start oauth flow: boom\n"));
+    child.emit("close", 1);
+    expect(chatGptSignInView()).toMatchObject({ state: "failed" });
+    await signOutChatGpt(async (args) => ({
+      code: 0,
+      stdout: args[1] === "ls" ? JSON.stringify({ secrets: [{ type: "service", name: "openai", secret: "(oauth configured)" }] }) : "",
+      stderr: "",
+    }));
+    expect(chatGptSignInView()).toBeNull();
   });
 });

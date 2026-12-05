@@ -117,7 +117,6 @@ export function registerHostHandlers(
   server.handle(chatGptSignInFinishRpc, async ({ address }) => finishChatGptSignIn(address));
   server.handle(chatGptSignInCancelRpc, async () => ({ cancelled: cancelChatGptSignIn() }));
   server.handle(chatGptSignOutRpc, async () => {
-    if (chatGptSignInView()?.state === "waiting") throw new Error("A ChatGPT sign-in is under way: cancel it first");
     await signOutChatGpt(deps.run);
     return {};
   });
