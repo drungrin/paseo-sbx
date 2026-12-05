@@ -19,7 +19,7 @@ import {
 } from "@drungrin/paseo-ui-kit";
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
@@ -98,13 +98,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
-  // What the creation under way would make this folder's next default, saved once it is made.
-  const choices = useRef<{ repository: string; agents: string[]; mode: WorkspaceMode; mounts: ReturnType<typeof mountPayload> } | null>(null);
-  const create = useCreateHost(() => {
-    const chosen = choices.current;
-    choices.current = null;
-    if (chosen) void remember(chosen.repository, chosen.agents, chosen.mode, chosen.mounts);
-  });
+  const create = useCreateHost();
   const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source, true);
@@ -210,10 +204,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     const secrets = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
     const mounts = mountPayload(extras);
-    // Saved only once the server made the host, by `useCreateHost`'s callback, which runs even if this
-    // screen was left. The mode kept is the choice (`mode`), not `effectiveMode`: a folder forced to
-    // Direct opens in Clone again once it can be cloned.
-    choices.current = repository ? { repository, agents: mix, mode, mounts } : null;
+    // Saved as the creation starts, as the agents always were: a creation takes minutes and the
+    // screen may be left (or reloaded) meanwhile. A sibling worktree saved as an extra is left out when
+    // preloaded (see the preload above). The mode kept is the choice (`mode`), not `effectiveMode`: a
+    // folder forced to Direct opens in Clone again once it can be cloned.
+    if (repository) void remember(repository, mix, mode, mounts);
     create.mutate(
       {
         source,

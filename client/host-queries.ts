@@ -99,16 +99,11 @@ export interface CreatedSandboxHost {
 }
 
 /** Creates a sandbox host and waits for it, however long the first image download takes. */
-/**
- * Creates a sandbox host and waits for it. `onCreated` runs once it is made, even when the screen that
- * asked has been left meanwhile (a per-call `onSuccess` would not).
- */
-export function useCreateHost(onCreated?: () => void) {
+export function useCreateHost() {
   const create = useRpc(createHostRpc);
   const awaitOperation = useAwaitOperation();
   const client = useQueryClient();
   return useMutation({
-    onSuccess: () => onCreated?.(),
     mutationFn: async (input: Parameters<typeof create>[0]) => {
       const started = create(input);
       // The record appears as soon as the creation starts; show its steps meanwhile.
