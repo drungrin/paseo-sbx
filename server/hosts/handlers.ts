@@ -312,7 +312,7 @@ export function registerHostHandlers(
     return { ...(await listHostSecrets(deps.run, name)), instanceEnv: instanceEnv(deps.paths) };
   });
   server.handle(setHostSecretRpc, async ({ name, service, value }) => {
-    existingRecord(deps, name);
+    notBeingMade(deps, name);
     // Its copy is read first: one that cannot be read refuses this before sbx changes.
     readHostCredentials(deps.paths, name);
     await setHostSecret(deps.run, name, service, value);
@@ -321,7 +321,7 @@ export function registerHostHandlers(
     return { stored: true };
   });
   server.handle(removeHostSecretRpc, async ({ name, service }) => {
-    existingRecord(deps, name);
+    notBeingMade(deps, name);
     readHostCredentials(deps.paths, name);
     await removeHostSecret(deps.run, name, service);
     keepHostSecret(deps.paths, name, service, null);
@@ -343,6 +343,13 @@ export function registerHostHandlers(
 
 /** The operations' target for the skills library's changes (no host name looks like it). */
 const SKILLS_LIBRARY = "skills library";
+
+/** A host whose own secrets may change: not while a creation or Recreate reads and rewrites them. */
+function notBeingMade(deps: HostDeps, name: string) {
+  const record = existingRecord(deps, name);
+  if (isCreating(name) || record.state === "provisioning") throw new Error(`sandbox host ${name} is being made: its secrets change once it is up`);
+  return record;
+}
 
 function existingRecord(deps: HostDeps, name: string) {
   const record = readRecord(deps.paths, checkedName(name));

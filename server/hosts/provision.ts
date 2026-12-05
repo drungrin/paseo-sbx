@@ -963,8 +963,15 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       // same choices still has it. An agent's token for an endpoint URL the new VM replaces is
       // replaced here (the record takes the new URL as the build starts).
       const planned = credentialsOf(secrets, plan);
+      // A token kept before its URL was (the front's old file) is given the URL the record had, and
+      // one for a URL the plan replaces goes: never kept for the new URL.
       const held = currentCopy(deps.paths, name, copy);
-      writeHostCredentials(deps.paths, name, { secrets: { ...held.secrets, ...planned.secrets }, endpoints: { ...held.endpoints, ...planned.endpoints } });
+      const kept = Object.entries(held.endpoints).flatMap(([id, entry]) => {
+        const url = entry.url ?? record.access.find((recorded) => recorded.id === id)?.url ?? null;
+        const replacing = plan.find((access) => access.agent.id === id)?.endpoint?.url.toString() ?? null;
+        return url && (replacing === null || url === replacing) ? [[id, { url, token: entry.token }] as const] : [];
+      });
+      writeHostCredentials(deps.paths, name, { secrets: { ...held.secrets, ...planned.secrets }, endpoints: { ...Object.fromEntries(kept), ...planned.endpoints } });
       current = updateRecord(deps.paths, name, {
         registrationId: null,
         serverId: null,
@@ -1010,8 +1017,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         step,
       });
       if (signal.aborted) throw new Cancelled();
-      // Up: the copy now holds exactly the new VM's tokens, and every secret it was given (a secret
-      // set in its Secrets tab meanwhile stays).
+      // Up: the copy now holds exactly the new VM's tokens, and every secret it was given (its
+      // Secrets tab refuses a host being made).
       try {
         writeHostCredentials(deps.paths, name, { secrets: { ...currentCopy(deps.paths, name, copy).secrets, ...planned.secrets }, endpoints: planned.endpoints });
       } catch (trimming) {

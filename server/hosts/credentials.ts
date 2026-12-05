@@ -12,8 +12,8 @@ import type { HostPaths } from "./paths";
  * Templates keep theirs the same way, one file per template.
  *
  * A host's file is written when its VM is made (creation, Recreate) and by its Secrets tab; it is
- * removed only by Remove and by the undo of a first creation, so a failed or cancelled Recreate
- * keeps what Recreate again needs.
+ * removed by Remove and by the undo of a first creation (and when a write leaves it empty: nothing is
+ * kept then), so a failed or cancelled Recreate keeps what Recreate again needs.
  */
 const credentialsSchema = z.object({
   /** Service secrets by service (sbx's service names). */

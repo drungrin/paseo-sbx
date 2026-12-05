@@ -2809,6 +2809,38 @@ exec "${realGit}" "$@"
       expect(existsSync(hostCredentialsFile(paths, name))).toBe(false);
     });
 
+    it("never keeps an old token for an endpoint URL a failed Recreate replaced, a legacy one included", async () => {
+      const before = await hostWithWork();
+      const { name } = before;
+      const old = "http://127.0.0.1:4000/v1";
+      updateRecord(paths, name, {
+        mix: [{ id: "codex", ref: catalogAgent("codex")!.ref, version: catalogAgent("codex")!.version }],
+        access: [{ id: "codex", mode: "endpoint", url: old, auth: null, apiType: null, model: null, token: "host", placeholder: null, rule: null }],
+      });
+      // The front's old file: the token without its URL.
+      mkdirSync(join(paths.root, "endpoints"), { recursive: true });
+      writeFileSync(join(paths.root, "endpoints", `${name}.json`), JSON.stringify({ codex: "tok-legacy-0001" }));
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "create" ? (calls.push(args), { code: 1, stdout: "", stderr: "no space left" }) : base(args, options));
+      const moved = "http://127.0.0.1:5000/v1";
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["codex"], access: { codex: { mode: "endpoint", url: moved } } })).rejects.toThrow(/Recreate failed/);
+      expect(frontToken(paths, name, "codex", moved)).toBeNull();
+      expect(readHostCredentials(paths, name).endpoints).toEqual({});
+    });
+
+    it("refuses a change in the Secrets tab while the host is being made", async () => {
+      const before = await hostWithWork();
+      const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
+      registerHostHandlers({ handle: (contract: { name: string }, handler: (input: unknown) => Promise<unknown>) => handlers.set(contract.name, handler) } as never, deps, new HostObserver(deps, async () => 30), () => {
+        throw new Error("not in this test");
+      });
+      updateRecord(paths, before.name, { state: "provisioning", step: CAPTURING_COMMITS });
+      calls = [];
+      await expect(handlers.get("hosts.secret-set")!({ name: before.name, service: "github", value: "ghp-fake-7" })).rejects.toThrow(/is being made/);
+      await expect(handlers.get("hosts.secret-remove")!({ name: before.name, service: "github" })).rejects.toThrow(/is being made/);
+      expect(calls).toEqual([]);
+    });
+
     it("refuses a Recreate before anything changes when a secret sbx has is neither kept nor given, or the copy cannot be read", async () => {
       const before = await hostWithWork();
       const { name } = before;

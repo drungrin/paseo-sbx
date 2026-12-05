@@ -146,7 +146,7 @@ The skills library is sbx's skills store of the plugin's instance (`sbx skills`,
 
 ### Credential copies
 
-sbx keeps a sandbox's own secrets and its HTTPS endpoint tokens with the VM and never gives a value back, so the plugin keeps a copy of each sandbox's own: `credentials/<sandbox>.json` (above). It is written when the VM is made (creation, Recreate) and when the **Secrets** section stores or removes a secret, and removed with the host (and by the undo of a failed creation).
+sbx keeps a sandbox's own secrets and its HTTPS endpoint tokens with the VM and never gives a value back, so the plugin keeps a copy of each sandbox's own: `credentials/<sandbox>.json` (above). It is written when the VM is made (creation, Recreate) and when the **Secrets** section stores or removes a secret, and removed with the host (and by the undo of a failed creation; also when nothing is left in it).
 
 - **Recreate asks only for what it lacks.** A secret or endpoint token it has a copy of is given to the new VM again; a value given in Recreate wins. A token is reused only for the URL it was given for.
 - **A failed or cancelled Recreate keeps the copy**, so Recreate again with the same choices has it: the new VM's values join it before the VM is made (its host front reads its tokens when B starts), and once the new VM is up it holds exactly that VM's tokens. An endpoint whose URL the failed Recreate changed keeps only the new URL's token: going back to the old URL asks for its token again.

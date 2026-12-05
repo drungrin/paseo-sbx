@@ -340,6 +340,11 @@ export interface EditTemplateInput {
 
 /** Renames a template and changes its skills, MCP servers and resources (`templates.edit`); its credentials stay as they are. */
 export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput): Promise<TemplateView> {
+  oneTemplate(deps.paths, input.id);
+  // sbx first; then the template is read again and written with nothing awaited in between, so a
+  // save or remove meanwhile is not undone.
+  const skills = input.skills !== undefined ? await checkSkills(deps.run, input.skills) : undefined;
+  const mcp = input.mcp !== undefined ? await chooseMcp(deps, "a template", input.mcp, async () => []) : undefined;
   const template = oneTemplate(deps.paths, input.id);
   const next: Template = { ...template, updatedAt: (deps.now ?? Date.now)() };
   if (input.name !== undefined) {
@@ -347,8 +352,8 @@ export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput)
     if (taken && taken.id !== template.id) throw new Error(`There is a template named "${taken.name}": choose another name`);
     next.name = input.name.trim();
   }
-  if (input.skills !== undefined) next.skills = await checkSkills(deps.run, input.skills);
-  if (input.mcp !== undefined) next.mcp = await chooseMcp(deps, "a template", input.mcp, async () => []);
+  if (skills !== undefined) next.skills = skills;
+  if (mcp !== undefined) next.mcp = mcp;
   if (input.memoryMiB !== undefined) next.memoryMiB = input.memoryMiB;
   if (input.cpus !== undefined) next.cpus = input.cpus || null;
   writeTemplate(deps.paths, next);

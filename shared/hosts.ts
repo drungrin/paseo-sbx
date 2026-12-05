@@ -330,8 +330,9 @@ export const reconcileHostsRpc = defineRpc({
 /**
  * Builds a sandbox host's VM again with these agents (its mix, now at the catalog's versions), keeping
  * its name, port, branch and staging clone. The VM's commits are first brought into the staging
- * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, B's agents and their
- * history, and the host's own secrets (`secrets` stores the ones given again, before the new VM).
+ * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, and B's agents and
+ * their history. The host's own secrets in sbx go with the old VM; the new VM gets them again from
+ * the plugin's credentials copy of the host, `secrets` winning.
  */
 export const recreateHostRpc = defineRpc({
   name: "hosts.recreate",
@@ -340,11 +341,17 @@ export const recreateHostRpc = defineRpc({
     agents: z.array(z.string().regex(AGENT_ID)).min(1),
     /** Chosen context; null explicitly removes access, omission keeps the existing choice. */
     kubeAccess: kubeSelectionSchema.extend({ keep: z.boolean().optional() }).nullable().optional(),
+    /**
+     * Its own secrets: merged over the ones its credentials copy keeps, these winning. A secret sbx
+     * has for the host that is neither kept nor given (set before the plugin kept a copy) refuses
+     * the Recreate before anything changes, named.
+     */
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
     /**
-     * As in `hosts.create`. An agent left out keeps its recorded endpoint (an HTTPS one needs its
-     * token again, since sbx drops a sandbox's secrets with its VM: Recreate is refused before
-     * anything changes); any other mode follows the defaults of `hosts.create`.
+     * As in `hosts.create`. An agent left out keeps its recorded endpoint, with the token kept for
+     * that URL; a host made before the copy needs an HTTPS endpoint's token (or a front endpoint's
+     * no longer stored) again, and Recreate is refused before anything changes. Any other mode
+     * follows the defaults of `hosts.create`.
      */
     access: accessMapSchema.optional(),
     /** Its extra folders from now on; omitted keeps the recorded ones (checked again). */
