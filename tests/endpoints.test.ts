@@ -93,6 +93,7 @@ describe("access per agent", () => {
     expect(plan(claude, {})).toThrow(/needs its token/);
     expect(plan(claude, { token: "short" })).toThrow(/at least 8 characters/);
     expect(plan(claude, { token: "two\nlines-of-token" })).toThrow(/one line/);
+    expect(plan(claude, { url: "http://127.0.0.1:4000", token: "\u201cabc12345\u201d" })).toThrow(/visible ASCII/);
     expect(plan(claude, { url: "https://user:pw@api.example.com", token: TOKEN })).toThrow(/carries a credential/);
     expect(plan(claude, { url: "https://api.example.com/?key=x", token: TOKEN })).toThrow(/no query/);
     expect(plan(claude, { url: "ftp://api.example.com", token: TOKEN })).toThrow(/http\(s\)/);
@@ -119,6 +120,18 @@ describe("access per agent", () => {
     const moved = await resolveAccess(mixOf(["codex"]), { codex: { mode: "endpoint", url: "http://127.0.0.1:5000/v1" } }, stored);
     expect(moved.plan[0].endpoint!.token).toBeNull();
     expect(modesOf((await resolveAccess(mixOf(["codex"]), { codex: { mode: "key" } }, stored)).plan)).toEqual({ codex: "key" });
+  });
+
+  it("keeps the front's token for the same endpoint written another way, and refuses one no longer stored", async () => {
+    const recorded: AccessEntry[] = [{ id: "codex", mode: "endpoint", url: "http://127.0.0.1:4000/", auth: null, apiType: null, model: null, token: "host", placeholder: null, rule: null }];
+    const stored = context({ recorded, storedToken: () => "kept-host-token" });
+    const same = await resolveAccess(mixOf(["codex"]), { codex: { mode: "endpoint", url: " http://127.0.0.1:4000 " } }, stored);
+    expect(same.plan[0].endpoint!.token).toBe("kept-host-token");
+    const lost = context({ recorded, storedToken: () => null });
+    await expect(resolveAccess(mixOf(["codex"]), undefined, lost)).rejects.toThrow(/no longer stored on this host: give it again/);
+    await expect(resolveAccess(mixOf(["codex"]), { codex: { mode: "endpoint", url: "http://127.0.0.1:4000" } }, lost)).rejects.toThrow(/no longer stored/);
+    const given = await resolveAccess(mixOf(["codex"]), { codex: { mode: "endpoint", url: "http://127.0.0.1:4000", token: TOKEN } }, lost);
+    expect(given.plan[0].endpoint!.token).toBe(TOKEN);
   });
 
   it("records the mode B got and where each token lives, never a token", async () => {

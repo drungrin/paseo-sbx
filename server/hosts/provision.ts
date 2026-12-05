@@ -303,6 +303,9 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   const modes = modesOf(build.access);
   const viaSbx = build.access.filter((entry) => entry.endpoint?.path === "sbx");
   const viaFront = build.access.filter((entry) => entry.endpoint?.path === "host");
+  // Recorded first: Remove finds the custom secrets by their placeholders even if this stops midway,
+  // and the endpoints' rules are the plugin's (`pluginRulesOf`) when the repository's are applied.
+  updateRecord(deps.paths, name, { access: accessEntries(build.access, {}) });
   // Before the VM: the mixins' install hooks read how each credential is given once, at create.
   if (build.secrets.length > 0) {
     step("Storing the sandbox's secrets");
@@ -373,8 +376,6 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
       ...(build.kube ? { kubeBinding: build.kube.access.bind(key) } : {}),
     });
   }
-  // Recorded before the repository's rules: its endpoints' rules are the plugin's (`pluginRulesOf`).
-  updateRecord(deps.paths, name, { access: accessEntries(build.access, {}) });
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
   const rules = await deps.networkRules(build.repository);

@@ -21,7 +21,7 @@ export function mixOf(ids: readonly string[] | undefined): CatalogAgent[] {
 }
 
 /**
- * An agent whose access is not its service's credential (the Host gateway, an endpoint): no binding,
+ * An agent whose access is not its service's credential (the Claude gateway, an endpoint): no binding,
  * key or sign-in of its service is used or asked for. An agent missing from `modes` uses its key.
  */
 function ownAccess(agent: CatalogAgent, modes: AccessModes): boolean {

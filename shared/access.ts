@@ -124,7 +124,7 @@ export function derivedAccess(record: { mix?: readonly { id: string }[]; routes?
   return ids.map((id) => accessEntrySchema.parse({ id, mode: id === "claude" && gateway ? "gateway" : "key" }));
 }
 
-const MODE_LABEL: Record<AccessMode, string> = { key: "API key", signin: "ChatGPT sign-in", gateway: "Host gateway", endpoint: "Endpoint" };
+const MODE_LABEL: Record<AccessMode, string> = { key: "API key", signin: "ChatGPT sign-in", gateway: "Claude gateway", endpoint: "Endpoint" };
 
 /** One line for Details: the mode, the endpoint's host and where its token lives. */
 export function accessSummary(entry: AccessEntry): string {

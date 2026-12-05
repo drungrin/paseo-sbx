@@ -1633,12 +1633,18 @@ describe("provisioning", () => {
 
     it("removes an HTTPS endpoint's secret when the VM is never made, and its rule too once it was", async () => {
       const base = deps.run;
-      deps.run = async (args, options) => (args[0] === "create" ? { code: 1, stdout: "", stderr: "no VM today" } : base(args, options));
+      let recordedFirst: unknown = null;
+      deps.run = async (args, options) => {
+        // Remove finds the secret by its placeholder even if the plugin stops right after setting it.
+        if (args[1] === "set-custom") recordedFirst = readRecord(paths, args[3])?.access.map((entry) => entry.placeholder);
+        return args[0] === "create" ? { code: 1, stdout: "", stderr: "no VM today" } : base(args, options);
+      };
       const access = { claude: { mode: "endpoint" as const, url: "https://api.example.com", token: TOKEN } };
       await expect(createHost(deps, hostsApi, { source: repo, access })).rejects.toThrow(/no VM today/);
       const first = calls.find((args) => args[1] === "set-custom")![3];
       const placeholder = calls.find((args) => args[1] === "set-custom")![7];
       expect(first).toMatch(/^paseo-host-app-/);
+      expect(recordedFirst).toEqual([placeholder]);
       expect(calls).toContainEqual(["secret", "rm", "--placeholder", placeholder, "--sandbox", first, "-f"]);
       expect(listRecords(paths)).toEqual([]);
 

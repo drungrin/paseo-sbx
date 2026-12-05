@@ -165,7 +165,7 @@ export const createHostRpc = defineRpc({
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
     /**
      * How each agent reaches its model, by catalog id (`shared/access.ts`). An agent left out (or
-     * no map at all) gets what it got before endpoints existed: Claude the Host gateway when the
+     * no map at all) gets what it got before endpoints existed: Claude the Claude gateway when the
      * Claude settings have one, else its key; Codex the ChatGPT sign-in when the instance has one,
      * else its key; every other agent its key.
      */

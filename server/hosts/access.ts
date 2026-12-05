@@ -33,8 +33,6 @@ export interface EndpointPlan {
 export interface AgentAccess {
   agent: CatalogAgent;
   mode: AccessMode;
-  /** Chosen by the caller; false for the default (an agent left out of `access`). */
-  explicit: boolean;
   endpoint: EndpointPlan | null;
 }
 
@@ -86,7 +84,8 @@ export function planEndpoint(agent: CatalogAgent, input: Extract<AccessInput, { 
   let token: string | null = null;
   if (input.token !== undefined) {
     token = oneLine(input.token);
-    if (!token) throw new Error(`${name}'s endpoint token must be one line, not empty`);
+    // The front puts it in a header: Node refuses anything else there.
+    if (!token || !/^[\x21-\x7e]+$/.test(token)) throw new Error(`${name}'s endpoint token must be one line of visible ASCII characters, not empty`);
   } else if (path === "host") token = kept;
   if (path === "sbx" && !token) throw new Error(`${name}'s endpoint needs its token: an HTTPS endpoint gets it from sbx, which keeps it only with the sandbox`);
   if (path === "sbx" && token!.length < SBX_TOKEN_MIN) throw new Error(`${name}'s endpoint token must have at least ${SBX_TOKEN_MIN} characters (sbx's minimum)`);
@@ -109,7 +108,7 @@ export function planEndpoint(agent: CatalogAgent, input: Extract<AccessInput, { 
 
 /**
  * Each agent's access for Create or Recreate, checked against the catalog and this instance: the
- * Host gateway only when the Claude settings have one (read only then, or for Claude's default), the
+ * Claude gateway only when the Claude settings have one (read only then, or for Claude's default), the
  * ChatGPT sign-in only when the instance has it, a Codex key not while it does (sbx gives the
  * sign-in in place of any key). An agent left out gets its recorded endpoint on Recreate (an HTTPS
  * one needs its token again), else the default: Claude the gateway when there is one, else its key;
@@ -132,7 +131,6 @@ export async function resolveAccess(
     const name = agent.displayName;
     const recorded = context.recorded?.find((entry) => entry.id === agent.id && entry.mode === "endpoint" && entry.url);
     let chosen = input?.[agent.id];
-    const explicit = chosen !== undefined;
     if (!chosen && recorded) {
       chosen = {
         mode: "endpoint",
@@ -146,7 +144,7 @@ export async function resolveAccess(
       // As before endpoints existed: an unreadable Claude settings file stops a host with Claude.
       if (agent.provider === "claude") gateway = context.readGateway();
       const mode: AccessMode = agent.provider === "claude" && gateway ? "gateway" : "key";
-      plan.push({ agent, mode, explicit: false, endpoint: null });
+      plan.push({ agent, mode, endpoint: null });
       continue;
     }
     if (!agentModes(agent).includes(chosen.mode)) throw new Error(`${name} cannot use ${chosen.mode} access`);
@@ -163,10 +161,19 @@ export async function resolveAccess(
     }
     let endpoint: EndpointPlan | null = null;
     if (chosen.mode === "endpoint") {
-      const sameUrl = recorded?.url === chosen.url;
-      endpoint = planEndpoint(agent, chosen, sameUrl && recorded?.token === "host" ? (context.storedToken?.(agent.id) ?? null) : null);
+      let sameUrl = false;
+      try {
+        sameUrl = recorded?.url === new URL(chosen.url.trim()).toString();
+      } catch {
+        // planEndpoint says why it is not a URL
+      }
+      const kept = sameUrl && recorded?.token === "host" ? (context.storedToken?.(agent.id) ?? null) : null;
+      if (sameUrl && recorded?.token === "host" && chosen.token === undefined && kept === null) {
+        throw new Error(`${name}'s endpoint token is no longer stored on this host: give it again`);
+      }
+      endpoint = planEndpoint(agent, chosen, kept);
     }
-    plan.push({ agent, mode: chosen.mode, explicit, endpoint });
+    plan.push({ agent, mode: chosen.mode, endpoint });
   }
   return { plan, gateway };
 }
