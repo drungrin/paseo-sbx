@@ -110,7 +110,7 @@ export function ChatGptSignIn({ signedIn, replacesKey }: { signedIn: boolean; re
         >
           <HelperText>
             Removes the ChatGPT sign-in of every sandbox host. Sandboxes created afterwards use an OpenAI API key, global or typed on
-            Codex's card. Codex in running sandboxes created with the sign-in may stop working: recreate them with an API key.
+            Codex's card. Codex stops working in running sandboxes created with the sign-in: recreate them with an API key.
           </HelperText>
         </Dialog>
       </View>

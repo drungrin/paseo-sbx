@@ -3,7 +3,7 @@
 export const CATALOG_DATA = {
   "dhiCommit": "2d3f12273b90e5bc6894c5010aba2d71246d4cb0",
   "workload": {
-    "ref": "docker.io/sbx/shell:1.1.0@sha256:589e4c025a4c70867d52d1196ce0b827713ad1b005574b31ce67c94d0f972e30",
+    "ref": "docker.io/sbx/shell:1.1.0@sha256:3e9ed180c84cd199bc7c80d0351a27cc9ef4d249fee63bb017c21fba7ababf1a",
     "version": "1.1.0",
     "capabilitiesDigest": "sha256:3883026d8e3bbc2bdf9583307ddcb13a5352c8c85800e4b19b5d56369b2b7039"
   },
