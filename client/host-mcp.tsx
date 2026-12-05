@@ -9,29 +9,29 @@ import {
   Field,
   Input,
   Section,
+  Skeleton,
   Switch,
   ToggleGroup,
   type Tone,
 } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { View } from "react-native";
-import { repositoryRoot, type ListedHost } from "../shared/hosts";
+import { repositoryRoot, type ListedHost, type TemplateView } from "../shared/hosts";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/mcp";
 import { errorMessage } from "./format";
+import { hostTitle } from "../shared/workspace";
 import { HelperText, ItemRow } from "./frame";
-import { useAddHostMcp, useHostMcp, useRemoveHostMcp, useSetHostMcp } from "./host-queries";
+import { useAddHostMcp, useHostMcp, useMcpRegistry, useRemoveHostMcp, useSetHostMcp } from "./host-queries";
+import { mcpUsers, usersLine } from "./library";
 
 /**
- * A sandbox host's MCP servers: toggle registered servers for this sandbox (its repository's next
- * sandboxes start with the same choice), copy auth commands when needed, and register new HTTP MCP
- * servers in a clean dialog.
+ * A sandbox host's MCP servers: what it is to have against what its gateway has loaded, changed live
+ * with a switch per registered server (its repository's next sandboxes start with the same choice).
+ * The registry itself (register, sign-in commands, remove) is the MCP servers tab of Sandbox hosts.
  */
-export function HostMcpSection({ record }: { record: ListedHost }) {
+export function HostMcpSection({ record, onManage }: { record: ListedHost; onManage?(): void }) {
   const mcp = useHostMcp(record.name);
   const set = useSetHostMcp(record.name, mcp.data?.wanted, record.repository);
-  const remove = useRemoveHostMcp();
-  const [addOpen, setAddOpen] = useState(false);
-  const [removing, setRemoving] = useState<{ name: string; apiKey: boolean } | null>(null);
 
   const on = mcp.data?.wanted ?? [];
   const pending = set.isPending || !mcp.data;
@@ -42,17 +42,16 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
   const servers = mcp.data?.servers ?? [];
   const registered = new Set(servers.map((server) => server.name));
   const missing = on.filter((name) => mcp.data?.listed && !registered.has(name));
+  // Loaded but no longer wanted nor registered: the gateway still has it until the retry unloads it.
+  const stale = [...loaded].filter((name) => !on.includes(name) && mcp.data?.listed && !registered.has(name));
 
-  const turn = (name: string, wanted: boolean) => {
-    remove.reset();
-    set.mutate({ server: name, on: wanted });
-  };
+  const turn = (name: string, wanted: boolean) => set.mutate({ server: name, on: wanted });
 
   function statusBadge(name: string, status: string): { label: string; tone: Tone } {
-    if (status === "needs-auth") return { label: "Needs sign-in", tone: "warning" };
-    if (status !== "ready") return { label: status, tone: "warning" };
     if (applying === name) return { label: "Applying…", tone: "primary" };
     if (on.includes(name)) {
+      if (status === "needs-auth") return { label: "Needs sign-in", tone: "warning" };
+      if (status !== "ready") return { label: status, tone: "warning" };
       if (loaded.has(name)) return { label: "Active", tone: "success" };
       return applyError ? { label: "Not applied", tone: "destructive" } : { label: "Loading…", tone: "primary" };
     }
@@ -74,74 +73,49 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       {set.data?.preselectionError ? (
         <Alert tone="warning" title="This sandbox changed, but not its repository's pre-selection" description={set.data.preselectionError} />
       ) : null}
-      {remove.error ? (
-        <Alert tone="destructive" title="Could not remove server" description={errorMessage(remove.error)} />
-      ) : null}
       {mcp.error ? (
         <Alert tone="destructive" title="Could not load MCP servers" description={errorMessage(mcp.error)} />
       ) : null}
 
       <Section
-        title="MCP servers"
-        action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+        title={`MCP servers${mcp.data ? ` (${on.length} of ${servers.length} on)` : ""}`}
+        action={onManage ? <Button label="Manage MCP servers" size="sm" variant="secondary" onPress={onManage} /> : undefined}
       >
         <Card>
           <HelperText>
-            Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. Toggling a server applies to this sandbox
-            at once; new sandboxes of {record.repository ? repositoryRoot(record.repository) : record.source} start with the same choice.
+            Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. A switch applies to this sandbox at once,
+            running or stopped; new sandboxes of {record.repository ? repositoryRoot(record.repository) : record.source} start with the same
+            choice. Wanted is the switch; loaded is what its gateway has now.
           </HelperText>
 
           {mcp.data?.listed && servers.length === 0 && missing.length === 0 ? (
             <Empty
               title="No MCP servers registered"
-              description="Register an HTTP MCP server to make it available to sandboxes."
-              action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+              description="Register an HTTP MCP server in the MCP servers tab to make it available to sandboxes."
+              action={onManage ? <Button label="Manage MCP servers" size="sm" variant="primary" onPress={onManage} /> : undefined}
             />
           ) : (
-            <View role="list" accessibilityLabel="MCP servers" style={{ gap: 12 }}>
+            <View role="list" accessibilityLabel="MCP servers of this sandbox" style={{ gap: 12 }}>
               {servers.map((server, index) => {
                 const enabled = on.includes(server.name);
                 const badge = statusBadge(server.name, server.status);
                 return (
-                  <View key={server.name} style={{ gap: 8 }}>
-                    <ItemRow
-                      first={index === 0}
-                      title={server.name}
-                      monospace
-                      detail={server.url ?? undefined}
-                      badge={<Badge label={badge.label} tone={badge.tone} />}
-                      aside={
-                        <>
-                          <Switch
-                            value={enabled}
-                            disabled={pending}
-                            accessibilityLabel={`Enable ${server.name} for this sandbox`}
-                            onValueChange={(next) => turn(server.name, next)}
-                          />
-                          <Button
-                            label="Remove"
-                            size="sm"
-                            variant="quiet"
-                            busy={remove.isPending && remove.variables === server.name}
-                            onPress={() => setRemoving({ name: server.name, apiKey: server.auth === "api-key" })}
-                          />
-                        </>
-                      }
-                    />
-                    {server.nextStep ? (
-                      <View style={{ gap: 6 }}>
-                        <HelperText tone="warning">
-                          {server.status === "needs-auth"
-                            ? "Run this on your host terminal to complete browser sign-in:"
-                            : "Run this on your host terminal to fix this server:"}
-                        </HelperText>
-                        <CodeBlock
-                          value={`${mcp.data?.instanceEnv ?? ""} ${server.nextStep}`.trim()}
-                          accessibilityLabel={`Command for ${server.name}`}
-                        />
-                      </View>
-                    ) : null}
-                  </View>
+                  <ItemRow
+                    key={server.name}
+                    first={index === 0}
+                    title={server.name}
+                    monospace
+                    detail={`${server.url ?? "no URL"} · wanted: ${enabled ? "yes" : "no"} · loaded: ${loaded.has(server.name) ? "yes" : "no"}`}
+                    badge={<Badge label={badge.label} tone={badge.tone} />}
+                    aside={
+                      <Switch
+                        value={enabled}
+                        disabled={pending}
+                        accessibilityLabel={`Enable ${server.name} for this sandbox`}
+                        onValueChange={(next) => turn(server.name, next)}
+                      />
+                    }
+                  />
                 );
               })}
 
@@ -156,20 +130,119 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
                   aside={<Button label="Turn off" size="sm" variant="secondary" busy={pending} onPress={() => turn(name, false)} />}
                 />
               ))}
+              {stale.map((name, index) => (
+                <ItemRow
+                  key={`stale:${name}`}
+                  first={servers.length + missing.length === 0 && index === 0}
+                  title={name}
+                  monospace
+                  detail="Still loaded in this sandbox's gateway, though no longer registered: it is unloaded on the next retry."
+                  badge={<Badge label="Still loaded" tone="warning" />}
+                />
+              ))}
+            </View>
+          )}
+        </Card>
+      </Section>
+    </View>
+  );
+}
+
+/**
+ * The MCP servers tab of Sandbox hosts: the sandbox-host instance's registry, with each server's
+ * status, the command that fixes it (sign-in), who uses it, Register and Remove. Each sandbox picks
+ * its own servers in its MCP tab; New sandbox picks them for a new one.
+ */
+export function McpServersSection({ hosts, templates }: { hosts: readonly ListedHost[]; templates: readonly TemplateView[] }) {
+  const registry = useMcpRegistry();
+  const remove = useRemoveHostMcp();
+  const [addOpen, setAddOpen] = useState(false);
+  const [removing, setRemoving] = useState<{ name: string; apiKey: boolean } | null>(null);
+  const servers = registry.data?.servers ?? [];
+
+  return (
+    <View style={{ gap: 16 }}>
+      {registry.data?.unrecognized ? <Alert tone="destructive" title="MCP gateway warning" description={registry.data.unrecognized} /> : null}
+      {registry.data && !registry.data.listed ? (
+        <Alert tone="destructive" title="sbx's MCP servers could not be listed" description="The list below says nothing about what is registered." />
+      ) : null}
+      {registry.error ? <Alert tone="destructive" title="Could not load MCP servers" description={errorMessage(registry.error)} /> : null}
+      {remove.error ? <Alert tone="destructive" title="Could not remove server" description={errorMessage(remove.error)} /> : null}
+
+      <Section
+        title={`MCP servers${registry.data ? ` (${servers.length})` : ""}`}
+        action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+      >
+        <Card>
+          <HelperText>
+            Remote MCP servers registered with the sandbox hosts' sbx instance. Each sandbox chooses its own in its MCP tab, live; a new sandbox
+            chooses them in New sandbox workspace. Credentials stay with sbx, outside the VMs.
+          </HelperText>
+          {registry.isLoading ? <Skeleton lines={2} height={16} /> : null}
+          {registry.data?.listed && servers.length === 0 ? (
+            <Empty
+              title="No MCP servers registered"
+              description="Register an HTTP MCP server to make it available to sandboxes."
+              action={<Button label="Register server" size="sm" variant="primary" onPress={() => setAddOpen(true)} />}
+            />
+          ) : (
+            <View role="list" accessibilityLabel="Registered MCP servers" style={{ gap: 12 }}>
+              {servers.map((server, index) => {
+                const users = mcpUsers(server.name, hosts, templates);
+                const badge: { label: string; tone: Tone } =
+                  server.status === "ready"
+                    ? { label: "Ready", tone: "success" }
+                    : server.status === "needs-auth"
+                      ? { label: "Needs sign-in", tone: "warning" }
+                      : { label: server.status, tone: "warning" };
+                return (
+                  <View key={server.name} style={{ gap: 8 }}>
+                    <ItemRow
+                      first={index === 0}
+                      title={server.name}
+                      monospace
+                      detail={
+                        <View style={{ gap: 2 }}>
+                          <HelperText>{`${server.url ?? "no URL"} · ${server.auth === "api-key" ? "API key" : server.auth === "oauth" ? "sign-in" : "no auth"}`}</HelperText>
+                          <HelperText>{usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), users.templates)}</HelperText>
+                        </View>
+                      }
+                      badge={<Badge label={badge.label} tone={badge.tone} />}
+                      aside={
+                        <Button
+                          label="Remove"
+                          size="sm"
+                          variant="quiet"
+                          busy={remove.isPending && remove.variables === server.name}
+                          onPress={() => {
+                            remove.reset();
+                            setRemoving({ name: server.name, apiKey: server.auth === "api-key" });
+                          }}
+                        />
+                      }
+                    />
+                    {server.nextStep ? (
+                      <View style={{ gap: 6 }}>
+                        <HelperText tone="warning">
+                          {server.status === "needs-auth"
+                            ? "Run this on your host terminal to complete browser sign-in:"
+                            : "Run this on your host terminal to fix this server:"}
+                        </HelperText>
+                        <CodeBlock
+                          value={`${registry.data?.instanceEnv ?? ""} ${server.nextStep}`.trim()}
+                          accessibilityLabel={`Command for ${server.name}`}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
             </View>
           )}
         </Card>
       </Section>
 
-      <RegisterServerDialog
-        visible={addOpen}
-        saving={pending}
-        onClose={() => setAddOpen(false)}
-        onAdded={(name) => {
-          setAddOpen(false);
-          turn(name, true);
-        }}
-      />
+      <RegisterServerDialog visible={addOpen} actionLabel="Register" onClose={() => setAddOpen(false)} onAdded={() => setAddOpen(false)} />
 
       <Dialog
         visible={removing !== null}
@@ -194,8 +267,8 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
       >
         <HelperText>
           {removing?.apiKey
-            ? `This removes ${removing.name} and its stored API key from the sandbox hosts' sbx instance. It is refused while a sandbox has it turned on.`
-            : `This removes ${removing?.name ?? "this server"} from the sandbox hosts' sbx instance. It is refused while a sandbox has it turned on.`}
+            ? `This removes ${removing.name} and its stored API key from the sandbox hosts' sbx instance. It is refused while a sandbox is to have it or still has it loaded. Templates that have it then flag it as missing.`
+            : `This removes ${removing?.name ?? "this server"} from the sandbox hosts' sbx instance. It is refused while a sandbox is to have it or still has it loaded. Templates that have it then flag it as missing.`}
         </HelperText>
       </Dialog>
     </View>
@@ -204,12 +277,14 @@ export function HostMcpSection({ record }: { record: ListedHost }) {
 
 function RegisterServerDialog({
   visible,
-  saving,
+  saving = false,
+  actionLabel,
   onClose,
   onAdded,
 }: {
   visible: boolean;
-  saving: boolean;
+  saving?: boolean;
+  actionLabel: string;
   onClose(): void;
   onAdded(name: string): void;
 }) {
@@ -253,7 +328,7 @@ function RegisterServerDialog({
         <>
           <Button label="Cancel" variant="secondary" onPress={onClose} />
           <Button
-            label="Register & turn on"
+            label={actionLabel}
             busyLabel="Registering…"
             variant="primary"
             busy={add.isPending}

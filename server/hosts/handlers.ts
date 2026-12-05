@@ -20,6 +20,7 @@ import {
   hostBranchesRpc,
   hostDetailsRpc,
   hostMcpRpc,
+  mcpRegistryRpc,
   hostSecretsRpc,
   hostSkillsRpc,
   importSkillsRpc,
@@ -283,6 +284,7 @@ export function registerHostHandlers(
       instanceEnv: instanceEnv(deps.paths),
     };
   });
+  server.handle(mcpRegistryRpc, async () => ({ ...(await listHostMcp(deps.run)), instanceEnv: instanceEnv(deps.paths) }));
   server.handle(addHostMcpRpc, async (input) => addHostMcp(deps.run, input));
   server.handle(removeHostMcpRpc, async ({ name }) => {
     await removeHostMcp(deps, name);

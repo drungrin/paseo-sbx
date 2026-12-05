@@ -16,7 +16,7 @@ import {
 } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { Image, Platform, Text, View } from "react-native";
-import { AGENT_ACCESS, PI_API_TYPES, SBX_TOKEN_MIN, type AccessEntry, type AccessMode, type PiApiType } from "../shared/access";
+import { AGENT_ACCESS, PI_API_TYPES, SBX_TOKEN_MIN, type AccessMode, type PiApiType } from "../shared/access";
 import { CATALOG, logoUri, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../shared/catalog";
 import {
   MODE_CHOICE_LABEL,
@@ -29,8 +29,9 @@ import {
   modeChoices,
   type AccessDraft,
   type AccessDrafts,
+  type RecordedAccess,
 } from "./agent-access";
-import { signedIn, type AgentCredentials } from "./agent-credentials";
+import { signedIn, templateHasKey, type AgentCredentials } from "./agent-credentials";
 import { ChatGptSignIn } from "./chatgpt-signin";
 import { HelperText, MonoText } from "./frame";
 
@@ -59,7 +60,9 @@ export function agentCredentialStatus(
   typed: boolean,
   mode: AccessMode | null,
   draft?: AccessDraft,
-  recorded?: AccessEntry,
+  recorded?: RecordedAccess,
+  /** New sandbox from a template that stores this agent's key (a sandbox-only secret of its service). */
+  templateKey = false,
 ): { badge: string; tone: Tone; detail: string } {
   if (!agent.credential && modeChoices(agent, credentials).length === 0) {
     return { badge: "No key needed", tone: "success", detail: "Ready to run without a credential." };
@@ -105,6 +108,13 @@ export function agentCredentialStatus(
   if (typed) {
     return { badge: "Sandbox key", tone: "success", detail: `Uses the ${agent.credential.label} below for this sandbox only. ${approval}` };
   }
+  if (templateKey) {
+    return {
+      badge: "Template key",
+      tone: "success",
+      detail: `Uses the ${agent.credential.label} the template stores, for this sandbox only. Enter one below to use another. ${approval}`,
+    };
+  }
   if (credentials === "failed" || credentials.global === null) {
     return {
       badge: "Unverified",
@@ -127,13 +137,19 @@ export function agentCredentialStatus(
 }
 
 /** The drawer's endpoint fields: URL, token, Claude's header, Pi's API type, the model id, and where the token will live. */
-function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAgent; draft: AccessDraft; onDraft(draft: AccessDraft): void; recorded?: AccessEntry }) {
+function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAgent; draft: AccessDraft; onDraft(draft: AccessDraft): void; recorded?: RecordedAccess }) {
   const wiring = AGENT_ACCESS[agent.id]?.endpoint;
   const path = draftPath(draft);
   const kept = keptToken(draft, recorded);
   const tokenHint =
     path === "sbx"
-      ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${recorded?.token === "sbx" ? " sbx dropped it with the old VM: enter it again." : ""}`
+      ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${
+          kept
+            ? " Leave it empty to use the token the template stores for this URL."
+            : recorded?.token === "sbx" && recorded.stored === undefined
+              ? " sbx dropped it with the old VM: enter it again."
+              : ""
+        }`
       : path === "host"
         ? `HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and the host front adds it. Optional.${kept ? " Leave it empty to keep the token stored for this URL: the server reuses it." : ""}`
         : "Where it lives depends on the URL: sbx hides it for HTTPS on a DNS name; for HTTP, IP or loopback the plugin keeps it on this host.";
@@ -154,7 +170,7 @@ function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAge
           value={draft.token}
           onChangeText={(token) => set({ token })}
           accessibilityLabel={`${agent.displayName} endpoint token`}
-          placeholder={kept ? "Kept on this host" : "Paste the endpoint's token"}
+          placeholder={kept ? (recorded?.stored ? "Stored in the template" : "Kept on this host") : "Paste the endpoint's token"}
           secureTextEntry
           revealable
           monospace
@@ -221,6 +237,7 @@ export function AgentConfigDrawer({
   draft,
   onDraft,
   recorded,
+  templateKeys = [],
   onClose,
   mode = "modal",
   compact = false,
@@ -232,7 +249,9 @@ export function AgentConfigDrawer({
   /** The agent's access as typed (none: the instance's default), and on Recreate its recorded one. */
   draft: AccessDraft | undefined;
   onDraft(draft: AccessDraft): void;
-  recorded?: AccessEntry;
+  recorded?: RecordedAccess;
+  /** The services whose key the template stores (New sandbox from a template). */
+  templateKeys?: readonly string[];
   onClose(): void;
   mode?: DrawerMode;
   compact?: boolean;
@@ -244,7 +263,7 @@ export function AgentConfigDrawer({
 
   const access = chosenMode(agent, credentials, draft);
   const choices = modeChoices(agent, credentials);
-  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded);
+  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded, templateHasKey(agent, templateKeys));
   const asksKey = Boolean(agent.credential) && access === "key";
   const offersSignIn =
     signInOf(agent) !== null && typeof credentials === "object" && Array.isArray(credentials.signIns) && access !== "endpoint";
@@ -376,6 +395,7 @@ function AgentCard({
   keyValue,
   draft,
   recorded,
+  templateKeys,
   conflict,
 }: {
   agent: CatalogAgent;
@@ -386,11 +406,12 @@ function AgentCard({
   credentials: AgentCredentials | undefined;
   keyValue: string;
   draft: AccessDraft | undefined;
-  recorded?: AccessEntry;
+  recorded?: RecordedAccess;
+  templateKeys: readonly string[];
   conflict: string | null;
 }) {
   const access = chosenMode(agent, credentials, draft);
-  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded);
+  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded, templateHasKey(agent, templateKeys));
   const keyError = access === "key" && /[\r\n]/.test(keyValue.trim()) ? "Key must be a single line." : null;
 
   return (
@@ -435,6 +456,7 @@ export function AgentPicker({
   drafts,
   onDrafts,
   recorded = [],
+  templateKeys = [],
   credentials,
   configuringId,
   onConfigure,
@@ -445,8 +467,10 @@ export function AgentPicker({
   onKeys(keys: Record<string, string>): void;
   drafts: AccessDrafts;
   onDrafts(drafts: AccessDrafts): void;
-  /** Recreate: the host's recorded access, for the token prompts. */
-  recorded?: readonly AccessEntry[];
+  /** Recreate: the host's recorded access; New sandbox: the template's. For the token prompts. */
+  recorded?: readonly RecordedAccess[];
+  /** New sandbox from a template: the services whose key it stores. */
+  templateKeys?: readonly string[];
   credentials: AgentCredentials | undefined;
   configuringId?: string | null;
   onConfigure?(id: string | null): void;
@@ -487,6 +511,7 @@ export function AgentPicker({
             keyValue={keys[agent.id] ?? ""}
             draft={drafts[agent.id]}
             recorded={recorded.find((entry) => entry.id === agent.id)}
+            templateKeys={templateKeys}
             conflict={blocked}
           />
         );
@@ -505,6 +530,7 @@ export function AgentPicker({
             if (activeAgent) onDrafts({ ...drafts, [activeAgent.id]: draft });
           }}
           recorded={activeAgent ? recorded.find((entry) => entry.id === activeAgent.id) : undefined}
+          templateKeys={templateKeys}
           onClose={() => setActiveId(null)}
           mode="modal"
         />

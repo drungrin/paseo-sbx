@@ -19,31 +19,59 @@ import {
 } from "@drungrin/paseo-ui-kit";
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
-import type { HostRecord } from "../shared/hosts";
+import type { HostRecord, TemplateView } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
 import { mountLine, type WorkspaceMode } from "../shared/workspace";
-import { accessPayload, accessProblem, chosenMode, chosenModes, withoutTokens, type AccessDraft, type AccessDrafts } from "./agent-access";
-import { badKey, typedSecrets, type AgentCredentials } from "./agent-credentials";
+import {
+  accessPayload,
+  accessProblem,
+  chosenMode,
+  chosenModes,
+  preloadDrafts,
+  withoutTokens,
+  type AccessDraft,
+  type AccessDrafts,
+  type RecordedAccess,
+} from "./agent-access";
+import { badKey, templateHasKey, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentConfigDrawer, AgentLogo, AgentPicker, agentCredentialStatus } from "./agent-picker";
 import { DockerSignInSection } from "./docker-signin";
 import { baseName, errorMessage } from "./format";
 import { Actions, Divider, Frame, HelperText, ResponsiveRow } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
-import { saveSettings, useAgentCredentials, useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
+import {
+  saveSettings,
+  useAgentCredentials,
+  useCreateHost,
+  useDockerStatus,
+  useHostBranches,
+  useHostRecords,
+  useMcpRegistry,
+  useSkillsLibrary,
+  useTemplates,
+} from "./host-queries";
 import { InProgressSection } from "./hosts-screen";
+import {
+  checkOnlyTokens,
+  credentialLabel,
+  gibText,
+  listLine,
+  missingSecrets,
+  resourceValue,
+  storedSecrets,
+  templateCredentialsLine,
+  templateLine,
+  templateRecorded,
+  templateSecrets,
+  uncoveredSecrets,
+} from "./library";
+import { PickList } from "./library-screens";
+import { SaveAsTemplateDialog } from "./template-dialogs";
 import { mountDrafts, mountPayload, mountsInvalid, type MountDraft } from "./mount-drafts";
 import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
-
-function parseCount(value: string, min: number): number | null | "invalid" {
-  const trimmed = value.trim();
-  if (trimmed === "") return null;
-  if (!/^\d+$/.test(trimmed)) return "invalid";
-  const parsed = Number(trimmed);
-  return parsed >= min ? parsed : "invalid";
-}
 
 interface ProjectInfo {
   id: string;
@@ -86,6 +114,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [drafts, setDrafts] = useState<AccessDrafts>({});
   const [configuringAgentId, setConfiguringAgentId] = useState<string | null>(null);
   const [remembered, setRemembered] = useState<string | null>(null);
+  // The template the form started from (null: none), and what it filled in.
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  /** The skills and MCP servers chosen; null: the defaults (every library skill; the repository's pre-selection). */
+  const [skills, setSkills] = useState<string[] | null>(null);
+  const [mcp, setMcp] = useState<string[] | null>(null);
+  /** Values typed for the template's missing secrets, by service. */
+  const [missingValues, setMissingValues] = useState<Record<string, string>>({});
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [savedTemplate, setSavedTemplate] = useState<string | null>(null);
 
   const handleProjectSnapshot = useCallback((info: ProjectInfo) => {
     setProjectMap((prev) => {
@@ -95,6 +132,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     });
   }, []);
 
+  const tokens = useKitTokens();
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
@@ -111,25 +149,70 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // A clone waits for the count, so the uncommitted alert is seen before Create.
   const countPending = effectiveMode === "clone" && cloneable && !counted.data && !counted.error;
   const docker = useDockerStatus();
+  const templates = useTemplates();
+  const library = useSkillsLibrary();
+  const registry = useMcpRegistry();
+  const template = templates.data?.templates.find((entry) => entry.id === templateId) ?? null;
+  // Read by the repository effects below: a template's choices are not replaced by the repository's.
+  const fromTemplate = useRef(false);
+  fromTemplate.current = templateId !== null;
 
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
 
   const repository = branches.data?.repository ?? null;
   const settingsReady = settings.status === "ready";
-  useEffect(() => {
+  function repositoryMix() {
     if (settings.status !== "ready") return;
     const own = repository ? knownMix(settings.values.hostAgents[repository] ?? []) : [];
     const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
-  }, [repository, settingsReady]);
+  }
   // Each repository starts from the mode and extra folders last chosen for it.
-  useEffect(() => {
+  function repositoryWorkspace() {
     if (settings.status !== "ready") return;
     setMode(repository ? (settings.values.hostWorkspaceMode[repository] ?? "clone") : "clone");
     // A sibling worktree remembered as an extra is this folder itself here: left out.
     const root = branches.data?.root;
     setExtras(repository ? mountDrafts((settings.values.hostMounts[repository] ?? []).filter((mount) => mount.path !== root)) : []);
+  }
+  useEffect(() => {
+    if (!fromTemplate.current) repositoryMix();
+  }, [repository, settingsReady]);
+  useEffect(() => {
+    if (!fromTemplate.current) repositoryWorkspace();
   }, [repository, branches.data?.root, settingsReady]);
+
+  /** Fills the form from a template (null: back to this repository's own choices). */
+  function pickTemplate(next: TemplateView | null) {
+    setTemplateId(next?.id ?? null);
+    fromTemplate.current = next !== null;
+    setKeys({});
+    setMissingValues({});
+    setConfiguringAgentId(null);
+    setSavedTemplate(null);
+    kubernetes.reset();
+    if (!next) {
+      setDrafts({});
+      setSkills(null);
+      setMcp(null);
+      setMemory("");
+      setCpus("");
+      repositoryMix();
+      repositoryWorkspace();
+      return;
+    }
+    const agents = knownMix(next.agents);
+    setMix(agents.length > 0 ? agents : [...DEFAULT_MIX]);
+    setDrafts(preloadDrafts(next.access));
+    setSkills([...next.skills]);
+    setMcp([...next.mcp]);
+    setMemory(gibText(next.memoryMiB));
+    setCpus(next.cpus === null ? "" : String(next.cpus));
+    setMode(next.mode);
+    setExtras(mountDrafts(next.mounts));
+    // Its context is only pre-selected: the switch goes on, and the context is chosen again (a fresh ticket).
+    if (next.kubeAccess) kubernetes.setEnabled(true);
+  }
 
   const projectList = projects
     .map((project) => projectMap[`${project.hostId}:${project.id}`])
@@ -141,14 +224,40 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   }));
   const showCustomInput = customMode || projects.length === 0;
 
-  const memoryGiB = parseCount(memory, 1);
-  const cpuCount = parseCount(cpus, 1);
+  // Unchanged, a template's memory and CPUs stay its own (1.5 GiB too); empty is sbx's default.
+  const memoryMiB = resourceValue(memory, { min: 1, scale: 1024, inherited: template ? { text: gibText(template.memoryMiB), value: template.memoryMiB } : null });
+  const cpuCount = resourceValue(cpus, { min: 1, inherited: template ? { text: template.cpus === null ? "" : String(template.cpus), value: template.cpus } : null });
   const sameAsBase = effectiveMode === "clone" && newBranch.trim() !== "" && newBranch.trim() === base;
   const extrasInvalid = mountsInvalid(extras);
   const cloneReason = branches.data?.git ? "Not available: this repository has no commit yet." : "Not available: this folder is not a git repository.";
   const pendingPath = showCustomInput && otherPath.trim() !== "" && otherPath.trim() !== source;
   const modes = chosenModes(mix ?? [], known, drafts);
-  const accessIssue = mix === null ? null : accessProblem(mix, known, drafts);
+  const recorded: RecordedAccess[] = template ? templateRecorded(template) : [];
+  const accessIssue = mix === null ? null : accessProblem(mix, known, drafts, recorded);
+  const typed = typedSecrets(mix ?? [], keys, modes);
+  const lacking = template ? missingSecrets(template) : [];
+  const uncovered = uncoveredSecrets(typed, missingValues, lacking);
+  const badMissing = lacking.some((service) => /[\r\n]/.test((missingValues[service] ?? "").trim()));
+
+  // Skills and MCP servers: what is chosen, else the defaults a creation without them gets.
+  const libraryNames = library.data && !library.data.error ? library.data.skills.map((skill) => skill.name) : null;
+  const registryNames = registry.data?.listed ? registry.data.servers.map((server) => server.name) : null;
+  const preselection = settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
+  const shownSkills = skills ?? libraryNames ?? [];
+  const shownMcp = mcp ?? (registryNames ? preselection.filter((name) => registryNames.includes(name)) : preselection);
+  const goneSkills = libraryNames ? shownSkills.filter((name) => !libraryNames.includes(name)) : [];
+  const goneMcp = registryNames ? shownMcp.filter((name) => !registryNames.includes(name)) : [];
+  const templateIssue = template
+    ? goneSkills.length > 0
+      ? `Remove the skills no longer in the library: ${goneSkills.join(", ")}.`
+      : goneMcp.length > 0
+        ? `Remove the MCP servers no longer registered: ${goneMcp.join(", ")}.`
+        : uncovered.length > 0
+          ? `Enter the values the template lacks: ${listLine(uncovered.map((service) => `the ${service} secret`))}.`
+          : template.kubeAccess && kubernetes.enabled && !kubernetes.grant
+            ? `Choose the Kubernetes context again (the template pre-selects ${template.kubeAccess.context}), or turn Kubernetes off.`
+            : null
+    : null;
   const ready =
     docker.data?.signedIn !== false &&
     source !== null &&
@@ -163,8 +272,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     !mixCredentialConflict(mix) &&
     accessIssue === null &&
     !badKey(mix, keys, modes) &&
+    !badMissing &&
+    templateIssue === null &&
     kubernetes.ready &&
-    memoryGiB !== "invalid" &&
+    memoryMiB !== "invalid" &&
     cpuCount !== "invalid";
 
   function open(record: Pick<HostRecord, "serverId" | "workspaceId">) {
@@ -201,31 +312,49 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   function submit() {
     if (!ready || source === null || mix === null) return;
     if (effectiveMode === "clone" && base === null) return;
-    const secrets = typedSecrets(mix, keys, modes);
+    const secrets = template ? templateSecrets(typed, missingValues, lacking) : typed;
     const access = accessPayload(mix, known, drafts);
     const mounts = mountPayload(extras);
     // Saved as the creation starts, as the agents always were: a creation takes minutes and the
     // screen may be left (or reloaded) meanwhile. A sibling worktree saved as an extra is left out when
     // preloaded (see the preload above). The mode kept is the choice (`mode`), not `effectiveMode`: a
-    // folder forced to Direct opens in Clone again once it can be cloned.
-    if (repository) void remember(repository, mix, mode, mounts);
+    // folder forced to Direct opens in Clone again once it can be cloned. A template's choices are
+    // not this repository's: nothing is remembered from them.
+    if (repository && !template) void remember(repository, mix, mode, mounts);
     create.mutate(
       {
         source,
         mode: effectiveMode,
         ...(effectiveMode === "clone" && base !== null ? { branch: base } : {}),
-        ...(mounts.length > 0 ? { mounts } : {}),
         agents: mix,
-        ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
         ...(secrets.length > 0 ? { secrets } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
         ...(effectiveMode === "clone" && newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
-        ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
-        ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
+        ...(template
+          ? {
+              // From a template, a field left out is the template's: the form says each one. The
+              // library or registry unread leaves its list to the template (the server checks it).
+              template: template.id,
+              mounts,
+              kubeAccess: kubernetes.grant ?? null,
+              memoryMiB,
+              cpus: cpuCount,
+              ...(libraryNames ? { skills: shownSkills } : {}),
+              ...(registryNames ? { mcp: shownMcp } : {}),
+            }
+          : {
+              ...(mounts.length > 0 ? { mounts } : {}),
+              ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
+              ...(typeof memoryMiB === "number" ? { memoryMiB } : {}),
+              ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
+              ...(skills !== null ? { skills } : {}),
+              ...(mcp !== null ? { mcp } : {}),
+            }),
       },
       {
         onSuccess: (created) => {
           setKeys({});
+          setMissingValues({});
           setDrafts((current) => withoutTokens(current));
           setConfiguringAgentId(null);
           kubernetes.reset();
@@ -242,7 +371,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     description: branch === branches.data?.current ? "Checked out on this host" : undefined,
   }));
 
-  const memorySummary = typeof memoryGiB === "number" ? `${memoryGiB} GiB` : "Default";
+  const memorySummary = typeof memoryMiB === "number" ? `${gibText(memoryMiB)} GiB` : "Default";
   const cpuSummary = typeof cpuCount === "number" ? `${cpuCount} ${cpuCount === 1 ? "CPU" : "CPUs"}` : "Default";
   const kubeSummary = kubernetes.available ? (kubernetes.selected ? `K8s: ${kubernetes.selected}` : "K8s: Off") : null;
   const advancedSummary = [
@@ -260,6 +389,43 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const matchedProject = source ? projectList.find((p) => p.rootPath === source) : undefined;
   const repoDisplayName = matchedProject?.displayName ?? (branches.data ? baseName(branches.data.root) : source ? baseName(source) : null);
 
+  const templateKeys = template ? storedSecrets(template) : [];
+  const blocker = accessIssue ?? templateIssue ?? (countPending ? "Counting uncommitted changes…" : null);
+  const skillsSummary = libraryNames || skills !== null ? `${shownSkills.length}${libraryNames ? ` of ${libraryNames.length}` : ""}` : "Every library skill";
+  const mcpSummary = registryNames || mcp !== null ? String(shownMcp.length) : "Repository's pre-selection";
+  const templateOptions: SelectOption<string>[] = [
+    { value: "", label: "No template", description: "Start from this repository's own choices" },
+    ...(templates.data?.templates ?? []).map((entry) => ({ value: entry.id, label: entry.name, description: templateLine(entry) })),
+  ];
+  // Why Save as template cannot go: a missing token is saved as missing, so only the rest is checked.
+  const saveProblem =
+    mix === null || mix.length === 0
+      ? "Choose at least one agent."
+      : mixCredentialConflict(mix)
+        ? mixCredentialConflict(mix)
+        : (accessProblem(mix, known, checkOnlyTokens(drafts), recorded) ??
+          (extrasInvalid ? "Fix the extra folders." : null) ??
+          (memoryMiB === "invalid" || cpuCount === "invalid" ? "Fix the memory or CPUs." : null) ??
+          (skills === null && !libraryNames ? "The skills library is not loaded yet." : null));
+  function saveInput() {
+    const services = template ? template.secrets : [];
+    const given = template ? templateSecrets(typed, missingValues, lacking) : typed;
+    const secrets = [...given, ...services.filter((service) => !given.some((secret) => secret.service === service)).map((service) => ({ service }))];
+    const grant = kubernetes.grant;
+    return {
+      agents: mix ?? [],
+      access: accessPayload(mix ?? [], known, drafts),
+      ...(secrets.length > 0 ? { secrets } : {}),
+      skills: shownSkills,
+      mcp: shownMcp,
+      memoryMiB: memoryMiB === "invalid" ? null : memoryMiB,
+      cpus: cpuCount === "invalid" ? null : cpuCount,
+      kubeAccess: grant ? { context: grant.context, file: grant.file } : template?.kubeAccess && kubernetes.enabled ? template.kubeAccess : null,
+      mode,
+      mounts: mountPayload(extras),
+    };
+  }
+
   const asidePanel = configuringAgent && !layout.compact ? (
     <AgentConfigDrawer
       agent={configuringAgent}
@@ -268,6 +434,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       onKey={(value) => setKeys({ ...keys, [configuringAgent.id]: value })}
       draft={drafts[configuringAgent.id]}
       onDraft={(draft: AccessDraft) => setDrafts({ ...drafts, [configuringAgent.id]: draft })}
+      recorded={recorded.find((entry) => entry.id === configuringAgent.id)}
+      templateKeys={templateKeys}
       onClose={() => setConfiguringAgentId(null)}
       mode="inline"
       compact={layout.compact}
@@ -285,12 +453,17 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       credentials={known}
       keys={keys}
       drafts={drafts}
+      recorded={recorded}
+      templateKeys={templateKeys}
       memorySummary={memorySummary}
       cpuSummary={cpuSummary}
       kubeAvailable={kubernetes.available}
       kubeContext={kubernetes.selected ?? null}
+      templateName={template?.name ?? null}
+      skillsSummary={skillsSummary}
+      mcpSummary={mcpSummary}
       ready={ready}
-      reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
+      reason={blocker}
       pending={create.isPending}
       onConfigureAgent={setConfiguringAgentId}
       onSubmit={submit}
@@ -319,6 +492,52 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       <DockerSignInSection />
 
       <SplitLayout compact={layout.compact} asideWidth={340} hideAsideOnCompact aside={asidePanel}>
+        <Section title="Template">
+          <Card>
+            <Field label="Start from" hint="A template fills in the agents with their access and credentials, skills, MCP servers, resources, workspace mode and extra folders. Everything stays editable.">
+              <Combobox<string>
+                value={templateId ?? ""}
+                options={templateOptions}
+                onChange={(id) => pickTemplate(templates.data?.templates.find((entry) => entry.id === id) ?? null)}
+                accessibilityLabel="Template"
+                placeholder="No template"
+                searchPlaceholder="Search templates…"
+                showDescriptionInTrigger
+              />
+            </Field>
+            {templates.error ? <Alert tone="warning" title="Templates could not be listed" description={errorMessage(templates.error)} /> : null}
+            {template ? <TemplateNotes template={template} kubeAgain={Boolean(template.kubeAccess) && !kubernetes.grant} /> : null}
+            {template && lacking.length > 0 ? (
+              <View style={{ gap: 10 }}>
+                <HelperText>The template lacks these sandbox-only secrets: enter them (an agent card's key counts for its service).</HelperText>
+                {lacking.map((service) => {
+                  const covered = typed.some((secret) => secret.service === service);
+                  const bad = /[\r\n]/.test((missingValues[service] ?? "").trim());
+                  return (
+                    <Field
+                      key={service}
+                      label={`The ${service} secret`}
+                      hint={covered ? "Given by an agent card's key." : "Stored with sbx for this sandbox only, before the VM is created."}
+                      error={bad ? "One line." : null}
+                    >
+                      <Input
+                        value={missingValues[service] ?? ""}
+                        onChangeText={(value) => setMissingValues({ ...missingValues, [service]: value })}
+                        accessibilityLabel={`The ${service} secret`}
+                        placeholder={covered ? "Given by an agent card" : `Paste the ${service} secret`}
+                        secureTextEntry
+                        revealable
+                        monospace
+                        invalid={bad}
+                      />
+                    </Field>
+                  );
+                })}
+              </View>
+            ) : null}
+          </Card>
+        </Section>
+
         <Section title="1 · Workspace">
           <Card>
             {projects.length > 0 ? (
@@ -490,6 +709,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 onKeys={setKeys}
                 drafts={drafts}
                 onDrafts={setDrafts}
+                recorded={recorded}
+                templateKeys={templateKeys}
                 credentials={known}
                 configuringId={configuringAgentId}
                 onConfigure={setConfiguringAgentId}
@@ -512,15 +733,66 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           </Card>
         </Section>
 
-        <Section title="3 · Resources & access">
+        <Section title="3 · Skills & MCP servers">
+          <Card>
+            <Field label={`Skills (${skillsSummary})`} hint="Copied from the skills library into this sandbox, read-only. Change them later in Sandbox hosts → Details → Skills.">
+              {libraryNames ? (
+                libraryNames.length + shownSkills.length > 0 ? (
+                  <PickList
+                    maxHeight={260}
+                    label="Skills for this sandbox"
+                    names={libraryNames}
+                    chosen={shownSkills}
+                    onChange={setSkills}
+                    goneDetail="No longer in the library: remove it to create."
+                  />
+                ) : (
+                  <HelperText>The skills library is empty: add skills in Sandbox hosts → Skills.</HelperText>
+                )
+              ) : library.isLoading ? (
+                <Skeleton lines={2} height={14} />
+              ) : (
+                <HelperText tone="warning">
+                  {`The skills library cannot be read${library.data?.error ? ` (${library.data.error})` : library.error ? ` (${errorMessage(library.error)})` : ""}: ${template ? "the template's skills" : "every library skill"} will be used.`}
+                </HelperText>
+              )}
+            </Field>
+            <Divider />
+            <Field
+              label={`MCP servers (${mcpSummary})`}
+              hint={template ? "Reached through sbx's gateway. Change them later in Details → MCP." : "Starts from this repository's last choice. Reached through sbx's gateway; change them later in Details → MCP."}
+            >
+              {registryNames ? (
+                registryNames.length + shownMcp.length > 0 ? (
+                  <PickList
+                    maxHeight={220}
+                    label="MCP servers for this sandbox"
+                    names={registryNames}
+                    chosen={shownMcp}
+                    onChange={setMcp}
+                    goneDetail="No longer registered: remove it to create."
+                  />
+                ) : (
+                  <HelperText>No MCP servers are registered: register them in Sandbox hosts → MCP servers.</HelperText>
+                )
+              ) : registry.isLoading ? (
+                <Skeleton lines={2} height={14} />
+              ) : (
+                <HelperText tone="warning">{`The MCP servers cannot be listed now: ${template ? "the template's" : "this repository's pre-selection"} will be used.`}</HelperText>
+              )}
+            </Field>
+          </Card>
+        </Section>
+
+        <Section title="4 · Resources & access">
           <Disclosure variant="card" title="Advanced VM options" summary={advancedSummary}>
             <View style={{ gap: 14 }}>
               <ResponsiveRow compact={layout.compact}>
                 <View style={{ flex: 1 }}>
                   <Field
                     label="Memory (GiB)"
-                    hint="Leave empty for sbx default."
-                    error={memoryGiB === "invalid" ? "Whole number, 1 or more." : null}
+                    hint={template ? `Template: ${template.memoryMiB !== null ? `${gibText(template.memoryMiB)} GiB` : "sbx default"}. Empty: sbx default.` : "Leave empty for sbx default."}
+                    error={memoryMiB === "invalid" ? "Whole number, 1 or more." : null}
                   >
                     <Input
                       value={memory}
@@ -529,14 +801,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                       placeholder="Default"
                       keyboardType="number-pad"
                       monospace
-                      invalid={memoryGiB === "invalid"}
+                      invalid={memoryMiB === "invalid"}
                     />
                   </Field>
                 </View>
                 <View style={{ flex: 1 }}>
                   <Field
                     label="CPUs"
-                    hint="Leave empty for sbx default."
+                    hint={template ? `Template: ${template.cpus ?? "sbx default"}. Empty: sbx default.` : "Leave empty for sbx default."}
                     error={cpuCount === "invalid" ? "Whole number, 1 or more." : null}
                   >
                     <Input
@@ -555,6 +827,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               {kubernetes.available ? (
                 <>
                   <Divider />
+                  {template?.kubeAccess && kubernetes.enabled && !kubernetes.grant ? (
+                    <Alert
+                      tone="primary"
+                      title={`The template pre-selects ${template.kubeAccess.context}`}
+                      description="Choose it again below (each sandbox's access is chosen when it is created), choose another, or turn Kubernetes off."
+                    />
+                  ) : null}
                   <KubernetesPicker selection={kubernetes} />
                 </>
               ) : null}
@@ -578,6 +857,34 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           />
         ) : null}
 
+        <Card>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+            <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+              <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>Save as template</Text>
+              <HelperText>
+                {template
+                  ? `Keep these choices as a template (a new one, or ${template.name} replaced). Secrets and tokens not typed come from ${template.name}.`
+                  : "Keep these choices, with the keys and tokens typed here, as a template for the next sandboxes."}
+              </HelperText>
+            </View>
+            <Button label="Save as template…" size="sm" variant="secondary" onPress={() => setSaveOpen(true)} />
+          </View>
+          {savedTemplate ? <Alert tone="success" title={`Saved as ${savedTemplate}`} description="Pick it at the top of this screen, or manage it in Sandbox hosts → Templates." /> : null}
+        </Card>
+        {saveOpen ? (
+          <SaveAsTemplateDialog
+            visible
+            from={template}
+            input={saveInput}
+            problem={saveProblem}
+            onClose={() => setSaveOpen(false)}
+            onSaved={(saved) => {
+              setSaveOpen(false);
+              setSavedTemplate(saved.name);
+            }}
+          />
+        ) : null}
+
         <InProgressSection hosts={hosts} />
       </SplitLayout>
 
@@ -595,7 +902,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             agents={selectedAgents}
             advancedSummary={advancedSummary}
             ready={ready}
-            reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
+            reason={blocker}
             pending={create.isPending}
             onSubmit={submit}
           />
@@ -610,6 +917,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             onDraft={(draft) => {
               if (configuringAgent) setDrafts({ ...drafts, [configuringAgent.id]: draft });
             }}
+            recorded={configuringAgent ? recorded.find((entry) => entry.id === configuringAgent.id) : undefined}
+            templateKeys={templateKeys}
             onClose={() => setConfiguringAgentId(null)}
             mode="modal"
             compact
@@ -617,6 +926,30 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         </>
       ) : null}
     </Frame>
+  );
+}
+
+/** Under the template picker: what the template holds, what it stores and lacks, and what is gone or must be chosen again. */
+function TemplateNotes({ template, kubeAgain }: { template: TemplateView; kubeAgain: boolean }) {
+  const credentials = templateCredentialsLine(template);
+  const tokensLacking = template.credentials.filter((entry) => entry.kind === "token" && !entry.stored);
+  return (
+    <View style={{ gap: 6 }}>
+      <HelperText>{templateLine(template)}</HelperText>
+      {credentials.stored.length > 0 ? <HelperText>{`Stores ${listLine(credentials.stored)}: they go with the sandbox unless you type others.`}</HelperText> : null}
+      {tokensLacking.length > 0 ? (
+        <HelperText tone="warning">{`It lacks ${listLine(tokensLacking.map(credentialLabel))}: enter ${tokensLacking.length === 1 ? "it" : "them"} in the agent's configuration.`}</HelperText>
+      ) : null}
+      {template.missingSkills && template.missingSkills.length > 0 ? (
+        <HelperText tone="warning">{`Skills no longer in the library: ${template.missingSkills.join(", ")}. Remove them below, or edit the template.`}</HelperText>
+      ) : null}
+      {template.missingMcp && template.missingMcp.length > 0 ? (
+        <HelperText tone="warning">{`MCP servers no longer registered: ${template.missingMcp.join(", ")}. Remove them below, or edit the template.`}</HelperText>
+      ) : null}
+      {kubeAgain && template.kubeAccess ? (
+        <HelperText tone="warning">{`Kubernetes: choose ${template.kubeAccess.context} again under Resources & access, or turn it off.`}</HelperText>
+      ) : null}
+    </View>
   );
 }
 
@@ -632,10 +965,15 @@ function WorkspaceSummaryCard({
   credentials,
   keys,
   drafts,
+  recorded,
+  templateKeys,
   memorySummary,
   cpuSummary,
   kubeAvailable,
   kubeContext,
+  templateName,
+  skillsSummary,
+  mcpSummary,
   ready,
   reason,
   pending,
@@ -654,10 +992,15 @@ function WorkspaceSummaryCard({
   credentials: AgentCredentials | undefined;
   keys: Record<string, string>;
   drafts: AccessDrafts;
+  recorded: readonly RecordedAccess[];
+  templateKeys: readonly string[];
   memorySummary: string;
   cpuSummary: string;
   kubeAvailable: boolean;
   kubeContext: string | null;
+  templateName: string | null;
+  skillsSummary: string;
+  mcpSummary: string;
   ready: boolean;
   /** Why Create waits on the agents' access (an incomplete endpoint), shown under it. */
   reason: string | null;
@@ -668,6 +1011,12 @@ function WorkspaceSummaryCard({
   const tokens = useKitTokens();
 
   const items: SummaryItem[] = [
+    {
+      label: "Template",
+      leading: <Icon name="copy" size={15} color={tokens.mutedForeground} />,
+      value: templateName ?? "None",
+      tone: templateName ? undefined : "neutral",
+    },
     {
       label: "Workspace",
       leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
@@ -724,7 +1073,15 @@ function WorkspaceSummaryCard({
           <View style={{ gap: 6, marginTop: 2 }}>
             {agents.map((agent) => {
               const draft = drafts[agent.id];
-              const status = agentCredentialStatus(agent, credentials, (keys[agent.id] ?? "").trim() !== "", chosenMode(agent, credentials, draft), draft);
+              const status = agentCredentialStatus(
+                agent,
+                credentials,
+                (keys[agent.id] ?? "").trim() !== "",
+                chosenMode(agent, credentials, draft),
+                draft,
+                recorded.find((entry) => entry.id === agent.id),
+                templateHasKey(agent, templateKeys),
+              );
               return (
                 <Pressable
                   key={agent.id}
@@ -772,6 +1129,11 @@ function WorkspaceSummaryCard({
       badge: kubeAvailable ? (
         <Badge label={kubeContext ? `K8s: ${kubeContext}` : "K8s: Off"} tone={kubeContext ? "success" : "neutral"} />
       ) : undefined,
+    },
+    {
+      label: "Skills & MCP",
+      leading: <Icon name="puzzle" size={15} color={tokens.mutedForeground} />,
+      value: `Skills: ${skillsSummary} · MCP: ${mcpSummary}`,
     },
     {
       label: "Resources",
