@@ -402,7 +402,8 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   const viaFront = build.access.filter((entry) => entry.endpoint?.path === "host");
   // Recorded first: Remove finds the custom secrets by their placeholders even if this stops midway,
   // and the endpoints' rules are the plugin's (`pluginRulesOf`) when the repository's are applied.
-  updateRecord(deps.paths, name, { access: accessEntries(build.access, {}) });
+  // Unmarked until B is up (`derived: false` then): sbx may yet give an agent its sign-in for the key.
+  updateRecord(deps.paths, name, { access: accessEntries(build.access, {}).map(({ derived: _derived, ...entry }) => entry) });
   // Before the VM: the mixins' install hooks read how each credential is given once, at create.
   if (build.secrets.length > 0) {
     step("Storing the sandbox's secrets");

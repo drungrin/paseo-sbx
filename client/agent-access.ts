@@ -206,10 +206,12 @@ export function accessPayload(
     if (credentials === "failed" && drafts[id]?.mode !== mode) continue;
     // Nor is a key sent for an agent with a sign-in when the instance's sign-ins are unknown: the server
     // would refuse a key the sign-in overrides (an old Codex record reads as `key` even when sbx gave it
-    // the sign-in), and its default is that same key without the check. Not over a recorded endpoint,
-    // which the server's default would keep: the key chosen goes, for the server to check.
+    // the sign-in), and its default is that same key without the check. Only then: over another
+    // recorded mode (a host's endpoint, a template's endpoint or sign-in), which the server's default
+    // would keep, the key chosen goes, for the server to check.
     const unknown = typeof credentials !== "object" || credentials.signIns == null;
-    if (mode === "key" && signInOf(agent) && unknown && recorded.find((entry) => entry.id === id)?.mode !== "endpoint") continue;
+    const before = recorded.find((entry) => entry.id === id)?.mode;
+    if (mode === "key" && signInOf(agent) && unknown && (before === undefined || before === "key")) continue;
     if (mode !== "endpoint") {
       access[id] = { mode };
       continue;

@@ -367,6 +367,8 @@ describe("extra worktrees' git folders", () => {
     expect((await plan([{ path: wt, readOnly: true }, { path: main, readOnly: true }])).extraGitDirs).toEqual([]);
     // A clone-mode VM never reaches the workspace's repository: its worktree goes without, as before.
     expect((await plan([{ path: wt }], { mode: "clone", primary: main })).extraGitDirs).toEqual([]);
+    // Another repository's worktree in clone mode gets it.
+    expect((await plan([{ path: wt }], { mode: "clone" })).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: false }]);
   });
 
   it("refuses what would hide or split it", async () => {
@@ -376,7 +378,7 @@ describe("extra worktrees' git folders", () => {
 
   it("names it among a host's folders that are gone", () => {
     const missing = missingFolders({ mode: "clone", source: main, mounts: [], gitDir: null, extraGitDirs: [{ path: join(root, "gone", ".git"), readOnly: true }] });
-    expect(missing).toEqual([{ path: join(root, "gone", ".git"), problem: `${join(root, "gone", ".git")} (the git folder of an extra worktree) is gone`, extra: true }]);
+    expect(missing).toEqual([{ path: join(root, "gone", ".git"), problem: `${join(root, "gone", ".git")} (the git folder of an extra worktree, which Recreate leaves out once gone) is gone`, extra: true }]);
   });
 });
 

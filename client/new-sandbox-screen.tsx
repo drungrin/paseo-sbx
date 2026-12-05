@@ -337,7 +337,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     if (!ready || source === null || mix === null) return;
     if (effectiveMode === "clone" && base === null) return;
     const secrets = template ? templateSecrets(typed, missingValues, lacking) : typed;
-    const access = accessPayload(mix, known, drafts);
+    const access = accessPayload(mix, known, drafts, recorded);
     const mounts = mountPayload(extras);
     // Saved as the creation starts, as the agents always were: a creation takes minutes and the
     // screen may be left (or reloaded) meanwhile. A sibling worktree saved as an extra is left out when
@@ -442,7 +442,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     const grant = kubernetes.grant;
     return {
       agents: mix ?? [],
-      access: accessPayload(mix ?? [], known, drafts),
+      access: accessPayload(mix ?? [], known, drafts, recorded),
       ...(secrets.length > 0 ? { secrets } : {}),
       skills: shownSkills,
       mcp: shownMcp,

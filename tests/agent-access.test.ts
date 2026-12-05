@@ -14,6 +14,7 @@ import {
 } from "../client/agent-access";
 import { badKey, keyServices, lostSignIns, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine } from "../client/format";
+import { templateRecorded } from "../client/library";
 import { accessEntrySchema, derivedAccess, type AccessEntry, type AccessMode } from "../shared/access";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
 
@@ -193,6 +194,13 @@ describe("Recreate's access", () => {
     const keyed = { codex: blankDraft("key") };
     expect(accessPayload(["codex"], "failed", keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
     expect(accessPayload(["codex"], { ...(instance as Listed), signIns: null }, keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
+    // So over a template's endpoint or sign-in, which the server would fill in for an agent left out.
+    const template = (mode: "endpoint" | "signin") => ({
+      access: [{ id: "codex", mode, url: mode === "endpoint" ? "http://127.0.0.1:4000/v1" : null, auth: null, apiType: null, model: null, token: mode === "endpoint" ? ("host" as const) : null }],
+      credentials: [],
+    });
+    expect(accessPayload(["codex"], "failed", keyed, templateRecorded(template("endpoint")))).toEqual({ codex: { mode: "key" } });
+    expect(accessPayload(["codex"], "failed", keyed, templateRecorded(template("signin")))).toEqual({ codex: { mode: "key" } });
   });
 });
 

@@ -1350,6 +1350,10 @@ describe("B", () => {
     children[0].stderr.emit("data", Buffer.from("it\npaseo-sbx: could not set it\nother\n"));
     expect(daemons.notices("paseo-host-app-0123abcd")).toEqual(["could not set it"]);
     expect(logged).toEqual(["paseo-host-app-0123abcd: could not set it"]);
+    // B's stderr comes from the VM: five short notices at most.
+    children[0].stderr.emit("data", Buffer.from(`${Array.from({ length: 10 }, (_, n) => `paseo-sbx: ${n} ${"x".repeat(400)}`).join("\n")}\n`));
+    expect(daemons.notices("paseo-host-app-0123abcd")).toHaveLength(5);
+    expect(Math.max(...daemons.notices("paseo-host-app-0123abcd").map((notice) => notice.length))).toBe(300);
     children[0].emit("close", 1);
     vi.advanceTimersByTime(1000);
     expect(children).toHaveLength(2);
@@ -2771,6 +2775,8 @@ exec "${realGit}" "$@"
       );
       const failed = readRecord(paths, before.name)!;
       expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null, recreating: true });
+      // Its access was written before sbx said how Codex is given: not marked as what B got.
+      expect(failed.access.map((entry) => [entry.id, entry.mode, entry.derived])).toEqual([["codex", "key", undefined]]);
       expect(existsSync(before.staging!)).toBe(true);
       expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       // Its new secret went again with the undo.
@@ -2780,6 +2786,7 @@ exec "${realGit}" "$@"
       listed = [];
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
       expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2, recreating: false });
+      expect(after.access.map((entry) => entry.derived)).toEqual([false]);
     });
 
     it("undoes a Recreate cancelled while its VM is made, and refuses Remove meanwhile", async () => {

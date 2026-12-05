@@ -50,13 +50,13 @@ function WorktreeNotice({ path }: { path: string }) {
   if (!info.data.top) {
     return (
       <HelperText tone="warning">
-        {`This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Add its top folder, ${info.data.root}, to have its git folder mounted with it.`}
+        {`This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Use its top folder, ${info.data.root}, instead of this one to have its git folder mounted with it.`}
       </HelperText>
     );
   }
   return (
     <HelperText>
-      This folder is a worktree (or submodule) whose git data lives elsewhere: its repository's git folder is mounted with it, at its own path, read-only if this folder is. Not in clone mode when that git folder is inside the workspace folder: git will not work in this folder inside the VM then.
+      This folder is a worktree (or submodule) whose git data lives elsewhere: its repository's git folder is mounted with it, at its own path, read-only only when every extra folder that needs it is. Not in clone mode when that git folder is inside the workspace folder: git will not work in this folder inside the VM then.
     </HelperText>
   );
 }

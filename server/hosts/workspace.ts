@@ -178,8 +178,9 @@ export async function worktreeGitDirs(mounts: readonly MountInput[]): Promise<Ma
     try {
       const info = await inspectFolder(real);
       if (info.git && info.root === real && info.gitDir) found.set(real, info.gitDir);
-    } catch {
+    } catch (error) {
       // Not mounting a git folder is what an extra got before: never a reason to refuse it.
+      console.warn(`[paseo-sbx] ${real}: its worktree's git folder is not mounted: ${error instanceof Error ? error.message : error}`);
     }
   }
   return found;
@@ -349,8 +350,8 @@ export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mou
     ...(record.mode === "direct" ? [{ path: record.source, what: "its workspace folder", extra: false }] : []),
     ...record.mounts.map((mount) => ({ path: mount.path, what: "an extra folder", extra: true })),
     ...(record.gitDir ? [{ path: record.gitDir, what: "its repository's git folder", extra: false }] : []),
-    // Recreate finds it again, or leaves it out with the worktree that needed it.
-    ...(record.extraGitDirs ?? []).map((dir) => ({ path: dir.path, what: "the git folder of an extra worktree", extra: true })),
+    // Recreate, with the same extras, goes without it once it is gone (git then not working in that worktree).
+    ...(record.extraGitDirs ?? []).map((dir) => ({ path: dir.path, what: "the git folder of an extra worktree, which Recreate leaves out once gone", extra: true })),
   ];
   return folders.flatMap(({ path, what, extra }) => {
     const wrong = folderProblem(path);

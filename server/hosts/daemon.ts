@@ -241,8 +241,9 @@ export class HostDaemons {
       const lines = (partial + text).split("\n");
       partial = lines.pop()!.slice(-2000);
       for (const line of lines) {
-        const notice = line.startsWith(NOTICE_PREFIX) ? line.slice(NOTICE_PREFIX.length).trim() : "";
-        if (!notice || entry.notices.includes(notice) || this.wanted.get(name) !== entry || entry.child !== child) continue;
+        const notice = line.startsWith(NOTICE_PREFIX) ? line.slice(NOTICE_PREFIX.length).trim().slice(0, 300) : "";
+        // B's stderr comes from the VM: a few short notices at most.
+        if (!notice || entry.notices.length >= 5 || entry.notices.includes(notice) || this.wanted.get(name) !== entry || entry.child !== child) continue;
         entry.notices.push(notice);
         this.log(`${name}: ${notice}`);
       }
