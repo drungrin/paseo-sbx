@@ -127,7 +127,7 @@ export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorde
   const token = draft.token.trim();
   if (token && !/^[\x21-\x7e]+$/.test(token)) return `${name}'s endpoint token must be one line of visible ASCII characters.`;
   if (path === "sbx" && !token) {
-    return recorded?.mode === "endpoint"
+    return recorded?.token === "sbx"
       ? `Enter ${name}'s endpoint token again: sbx dropped it with the old VM.`
       : `Enter ${name}'s endpoint token: an HTTPS endpoint gets it from sbx.`;
   }

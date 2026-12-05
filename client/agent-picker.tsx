@@ -133,7 +133,7 @@ function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAge
   const kept = keptToken(draft, recorded);
   const tokenHint =
     path === "sbx"
-      ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${recorded?.mode === "endpoint" ? " sbx dropped it with the old VM: enter it again." : ""}`
+      ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${recorded?.token === "sbx" ? " sbx dropped it with the old VM: enter it again." : ""}`
       : path === "host"
         ? `HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and the host front adds it. Optional.${kept ? " Leave it empty to keep the token stored for this URL: the server reuses it." : ""}`
         : "Where it lives depends on the URL: sbx hides it for HTTPS on a DNS name; for HTTP, IP or loopback the plugin keeps it on this host.";
