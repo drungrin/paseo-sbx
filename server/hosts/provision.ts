@@ -40,7 +40,7 @@ export interface HostDeps {
   networkRules: (repository: string) => Promise<string[]>;
   /** A repository's MCP servers (plugin settings), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
-  /** The hosts' Kubernetes fronts; `daemons` starts and stops them with B. */
+  /** The hosts' fronts (Claude gateway, Kubernetes); `daemons` starts and stops them with B. */
   fronts: HostFronts;
   now?: () => number;
   /** How long a new registration may take to come online. */
@@ -180,7 +180,7 @@ function message(error: unknown): string {
 }
 
 /**
- * Removes the VM; its sandbox-scoped network rule and gateway secret go with it. Gone is fine: sbx
+ * Removes the VM; its sandbox-scoped network rules (its host front's included) go with it. Gone is fine: sbx
  * 0.54 then exits 1 with `sandbox '<name>' not found`, matched with the name so that no other
  * "not found" passes for it.
  */
@@ -386,7 +386,7 @@ async function catchUp(
  * Creates a sandbox host for a repository: staging clone (tracked files and history) on the base
  * branch or a new branch cut from it, a clone-mode VM in the deny-by-default instance with a copy
  * of this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP servers as
- * its fixed set, the gateway secret, B started with a fresh home and
+ * its fixed set, the host front's key and network rule, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the clone. The record shows the
  * current step. A failed or cancelled step undoes the earlier ones and drops the record; if part
  * of the undo fails, the record stays as failed so Remove can finish it.
@@ -531,7 +531,7 @@ export async function createHost(
 }
 
 /**
- * Removes a sandbox host: B, its registration, the VM (with its network rule and gateway secret),
+ * Removes a sandbox host: B, its registration, the VM (with its network rules), its front key,
  * the staging clone. If the VM cannot be removed, the record stays as failed and Remove can run again.
  */
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {

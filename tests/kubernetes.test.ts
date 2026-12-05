@@ -389,12 +389,14 @@ describe("the front", () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const seen: IncomingMessage[] = [];
+    let redirect = false;
     const gateway = http.createServer((req, res) => {
       seen.push(req);
+      if (redirect) return void res.writeHead(302, { location: "http://elsewhere.example/" }).end();
       let body = "";
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
-        res.writeHead(200, { "content-type": "text/event-stream", location: "http://elsewhere.example/" });
+        res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`event: message_start\ndata: ${body}\n\n`);
         void held.then(() => res.end("event: message_stop\ndata: {}\n\n"));
       });
@@ -427,14 +429,18 @@ describe("the front", () => {
     });
     // The first event came while the gateway still held the rest.
     expect([first.status, first.chunk]).toEqual([200, 'event: message_start\ndata: {"stream":true}\n\n']);
-    // A redirect is the VM's to follow or not: the front follows none.
-    expect(first.headers.location).toBe("http://elsewhere.example/");
     release();
     expect(await first.rest).toBe("event: message_stop\ndata: {}\n\n");
     expect(seen[0].url).toBe("/base/v1/messages");
     expect(seen[0].headers.authorization).toBe("Bearer sk-real-gateway");
     expect(seen[0].headers["x-api-key"]).toBeUndefined();
 
+    // A redirect is neither followed nor handed on (its target would be the endpoint's own address).
+    redirect = true;
+    const moved = await ask(port, "/r/claude/v1/models", { "impersonate-user": TOKEN });
+    expect([moved.status, moved.headers.location, seen.length]).toEqual([302, undefined, 2]);
+    redirect = false;
+    seen.splice(1);
     // A gateway that takes no token gets none.
     token = null;
     await ask(port, "/r/claude/v1/models", { "impersonate-user": TOKEN });
@@ -446,6 +452,32 @@ describe("the front", () => {
     const down = await ask(port, "/r/claude/v1/models", { "impersonate-user": TOKEN });
     expect(down.status).toBe(502);
     expect(JSON.parse(down.body)).toMatchObject({ type: "error", error: { type: "paseo_sbx_front", message: expect.stringMatching(/^paseo-sbx: cannot reach the claude endpoint/) } });
+  });
+
+  it("cuts the VM's stream when the endpoint drops the connection mid-answer", async () => {
+    const gateway = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("event: message_start\n\n", () => setTimeout(() => res.socket?.destroy(), 50));
+    });
+    const gatewayPort = await listen(gateway);
+    closing.push(() => { gateway.closeAllConnections(); gateway.close(); });
+    const port = await freePort();
+    const front = new HostFront(port);
+    await front.listen();
+    closing.push(() => front.close());
+    front.configure({ token: TOKEN, secrets: [TOKEN], routes: new Map(), injections: new Map([["claude", { resolve: () => ({ url: new URL(`http://127.0.0.1:${gatewayPort}/`), headers: {} }) }]]) });
+    const ended = new Promise<string>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: "/r/claude/v1/messages", headers: { host: `localhost:${port}`, "x-api-key": TOKEN } }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("error", () => undefined);
+        res.on("close", () => resolve(`${res.complete ? "complete" : "cut"}: ${text}`));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    const outcome = await Promise.race([ended, new Promise<string>((resolve) => setTimeout(() => resolve("still open"), 2000))]);
+    expect(outcome).toBe("cut: event: message_start\n\n");
   });
 
   it("ends an injection route's open streams when its key changes or the route goes", async () => {
@@ -1081,7 +1113,7 @@ describe("a host's front", () => {
       {
         paths,
         run,
-        readGateway: () => (gatewayBase ? { baseUrl: gatewayBase, token: gatewayToken } : null),
+        readGateway: () => readGateway(),
         kubeSettings: async () => choice,
         readKubeconfig: async () => {
           if (readFailure) throw readFailure;
@@ -1097,6 +1129,11 @@ describe("a host's front", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  /** The Claude settings as the fronts read them: "broken" stands for a settings file that cannot be read. */
+  const readGateway = () => {
+    if (gatewayBase === "broken") throw new Error("settings.json is not valid JSON");
+    return gatewayBase ? { baseUrl: gatewayBase, token: gatewayToken } : null;
+  };
   const keyOf = (name: string) => readFileSync(join(paths.root, "front", `${name}.key`), "utf8").trim();
 
   async function host(overrides: Partial<HostRecord> = {}): Promise<HostRecord> {
@@ -1221,6 +1258,15 @@ describe("a host's front", () => {
     await fronts.settled(record.name);
     expect((await ask(record.front!.port, "/r/claude/v1/models", { "impersonate-user": key })).status).toBe(200);
     // The gateway is read on each request: gone from the settings, the route says so.
+    gatewayBase = "broken";
+    for (let i = 0; i < 2; i++) {
+      const broken = await ask(record.front!.port, "/r/claude/v1/models", { "impersonate-user": key });
+      expect([broken.status, JSON.parse(broken.body).error.message]).toEqual([503, "paseo-sbx: the Claude settings on this host cannot be read: see the plugin's log on this host"]);
+    }
+    // Why, on this host's log only, once until it changes.
+    expect(logged.filter((line) => line.includes("cannot read the Claude settings"))).toEqual([
+      `${record.name}: host front: the Claude gateway's route cannot read the Claude settings: settings.json is not valid JSON`,
+    ]);
     gatewayBase = "";
     const gone = await ask(record.front!.port, "/r/claude/v1/models", { "impersonate-user": key });
     expect([gone.status, JSON.parse(gone.body).error.message]).toEqual([503, "paseo-sbx: there is no Claude gateway in the Claude settings on this host now"]);
@@ -1452,7 +1498,7 @@ describe("a host's front", () => {
           }
           return base(args, options);
         },
-        readGateway: () => (gatewayBase ? { baseUrl: gatewayBase, token: gatewayToken } : null),
+        readGateway: () => readGateway(),
         kubeSettings: async () => choice,
         readKubeconfig: async () => frontDoc,
       },
@@ -1509,7 +1555,7 @@ describe("a host's front", () => {
       {
         paths,
         run,
-        readGateway: () => (gatewayBase ? { baseUrl: gatewayBase, token: gatewayToken } : null),
+        readGateway: () => readGateway(),
         kubeSettings: async () => choice,
         readKubeconfig: async () => signed,
         credentials,
@@ -1576,6 +1622,9 @@ describe("a host's front", () => {
     for (const path of ["/c/0123456789abcdef/api", "/r/claude/v1/models"]) {
       expect((await ask(record.front!.port, path, { host: `localhost:${record.front!.port}` })).status).toBe(503);
     }
+    // No word of Kubernetes for the gateway's route: the whole front is down.
+    const down = await ask(record.front!.port, "/r/claude/v1/models", { host: `localhost:${record.front!.port}` });
+    expect(JSON.parse(down.body).error.message).toBe("paseo-sbx: this sandbox's host front is not available: the front's key is missing on this host: Recreate the host to make a new one");
     expect(logged).toEqual([expect.stringMatching(/host front: .*key is missing/)]);
   });
 

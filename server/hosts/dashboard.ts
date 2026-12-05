@@ -114,13 +114,13 @@ export interface KeptPort {
 
 /**
  * The host ports other sandbox hosts hold, whatever their state: B's own (`port`), the ones
- * published for them (`ports`) and their Kubernetes front's (every host's, `except` included). Free while such a host is stopped, but taken by another one they
+ * published for them (`ports`) and their host front's (every host's, `except` included). Free while such a host is stopped, but taken by another one they
  * would keep it from coming back as it was on Start.
  */
 export function reservedPorts(records: readonly HostRecord[], except?: string): Set<number> {
   const reserved = new Set<number>();
   for (const record of records) {
-    // Its Kubernetes front's port, its own host's included: no VM port is published on it.
+    // Its host front's port, its own host's included: no VM port is published on it.
     if (record.front) reserved.add(record.front.port);
     if (record.name === except) continue;
     reserved.add(record.port);

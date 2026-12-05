@@ -129,9 +129,13 @@ export function needsFront(record: HostRecord): boolean {
   return record.front !== null && (record.routes.length > 0 || (record.kube && record.kubeAccess !== null));
 }
 
-/** A host's injection routes, each resolved from this host's current settings on every request. */
-export function injectionsOf(record: HostRecord, readGateway: () => Gateway | null): Map<string, Injection> {
+/**
+ * A host's injection routes, each resolved from this host's current settings on every request. Why
+ * the Claude settings cannot be read goes to `log` (once until it changes), not to the VM.
+ */
+export function injectionsOf(record: HostRecord, readGateway: () => Gateway | null, log: (message: string) => void = () => undefined): Map<string, Injection> {
   const injections = new Map<string, Injection>();
+  let logged: string | null = null;
   for (const route of record.routes) {
     if (route.kind !== "claude-gateway") continue;
     injections.set(route.name, {
@@ -139,9 +143,13 @@ export function injectionsOf(record: HostRecord, readGateway: () => Gateway | nu
         let gateway: Gateway | null;
         try {
           gateway = readGateway();
-        } catch {
-          return { error: "the Claude settings on this host cannot be read" };
+        } catch (error) {
+          const why = error instanceof Error ? error.message : String(error);
+          if (why !== logged) log(`the Claude gateway's route cannot read the Claude settings: ${why}`);
+          logged = why;
+          return { error: "the Claude settings on this host cannot be read: see the plugin's log on this host" };
         }
+        logged = null;
         if (!gateway) return { error: "there is no Claude gateway in the Claude settings on this host now" };
         const headers: Record<string, string> = gateway.token ? { authorization: `Bearer ${gateway.token}` } : {};
         return { url: new URL(gateway.baseUrl), headers };
@@ -290,9 +298,10 @@ export class HostFronts {
 
   /** Kubernetes is not served, with why; the key and injection routes stay as they were. */
   private fail(entry: Running, error: string): void {
-    const why = `Kubernetes is not available in this sandbox: ${error}`;
-    if (entry.base) entry.front.configure({ token: entry.base.token, secrets: [entry.base.token], routes: new Map(), injections: entry.base.injections, kubeUnavailable: why });
-    else entry.front.configure(null, why);
+    if (entry.base) {
+      const why = `Kubernetes is not available in this sandbox: ${error}`;
+      entry.front.configure({ token: entry.base.token, secrets: [entry.base.token], routes: new Map(), injections: entry.base.injections, kubeUnavailable: why });
+    } else entry.front.configure(null, `this sandbox's host front is not available: ${error}`);
     entry.view = { ...entry.view, state: "failed", contexts: [], skipped: [], error };
   }
 
@@ -320,7 +329,7 @@ export class HostFronts {
       // Before the key: a grant to another kubeconfig must not come back once a lost key is restored.
       if (access && file !== access.file && record.kubeBinding) updateRecord(this.deps.paths, name, { kubeBinding: undefined });
       const token = readToken(this.deps.paths, name);
-      const injections = injectionsOf(record, this.deps.readGateway);
+      const injections = injectionsOf(record, this.deps.readGateway, (message) => this.log(`${name}: host front: ${message}`));
       entry.base = { token, injections };
       if (!access || !settings || !file) {
         entry.front.configure({ token, secrets: [token], routes: new Map(), injections, kubeUnavailable: "this sandbox was made without Kubernetes" });

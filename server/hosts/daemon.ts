@@ -60,7 +60,7 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const gateway = record.front && record.routes.some((route) => route.name === CLAUDE_GATEWAY_ROUTE && route.kind === "claude-gateway");
   if (gateway && record.front) env.push("-e", `ANTHROPIC_BASE_URL=${frontRouteUrl(record.front.port, CLAUDE_GATEWAY_ROUTE)}`);
   else if (record.gatewayBaseUrl) {
-    // Made before the host front: its placeholder gets the token only from sbx 0.54 (Recreate it).
+    // Made before the host front: from sbx 0.55 its placeholder gets the token over HTTPS only (Recreate it).
     env.push("-e", `ANTHROPIC_BASE_URL=${record.gatewayBaseUrl}`);
     if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
   }

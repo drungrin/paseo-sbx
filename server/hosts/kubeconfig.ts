@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { dynamicUnsupported, type CredentialSource } from "./kube-credentials";
 
 /**
- * This host's kubeconfig, as the Kubernetes front uses it: read through this host's kubectl
+ * This host's kubeconfig, as the host front uses it: read through this host's kubectl
  * (merged and flattened, so the plugin needs no YAML reader), the contexts it offers and how each
  * one signs in, what the front needs to reach a cluster with its credentials, and the kubeconfig a
  * VM gets, which points at the front and holds no credential.

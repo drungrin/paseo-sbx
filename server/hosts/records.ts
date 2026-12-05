@@ -35,7 +35,9 @@ export function upgradeRecord(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const record = raw as Record<string, unknown>;
   const kube = record.kube;
-  if (!kube || typeof kube !== "object") return raw;
+  // Every host recorded without Kubernetes has `kube: null`, which a boolean's default does not cover.
+  if (kube === null) return { ...record, kube: false };
+  if (typeof kube !== "object") return raw;
   const { port, rule } = kube as { port?: unknown; rule?: unknown };
   return { ...record, kube: true, front: record.front ?? { port, rule } };
 }

@@ -1161,6 +1161,14 @@ describe("names and records", () => {
     const gatewayOnly = { ...rest, gatewayBaseUrl: "http://172.17.0.1:8317/", gatewayPlaceholder: "sbx-cs-OLD" };
     writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify(gatewayOnly));
     expect(readRecord(paths, old.name)).toMatchObject({ kube: false, front: null, routes: [], gatewayPlaceholder: "sbx-cs-OLD" });
+    // Hosts made without Kubernetes were all written with `kube: null`.
+    writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify({ ...gatewayOnly, kube: null }));
+    expect(readRecord(paths, old.name)).toMatchObject({ kube: false, front: null, gatewayPlaceholder: "sbx-cs-OLD" });
+    writeFileSync(join(paths.recordsDir, "paseo-host-other-0123abce.json"), JSON.stringify({ ...old, name: "paseo-host-other-0123abce" }));
+    expect(listRecords(paths).map((entry) => [entry.name, entry.kube])).toEqual([
+      [old.name, false],
+      ["paseo-host-other-0123abce", true],
+    ]);
   });
 
   it("labels and connects", () => {

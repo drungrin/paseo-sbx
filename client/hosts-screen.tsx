@@ -508,16 +508,19 @@ function HostDetailView({
           />
         ) : null}
 
-        {record.gatewayPlaceholder ? (
+        {record.gatewayPlaceholder && record.gatewayBaseUrl?.startsWith("http://") ? (
           <Alert
             tone="warning"
             title="Claude gateway needs Recreate"
-            description="This sandbox was made before the host front: sbx 0.55 and later no longer give its Claude agents the gateway's token. Use Recreate under the Agents tab."
+            description="This sandbox was made before the host front: sbx 0.55 and later no longer give its Claude agents the gateway's token over plain HTTP. Use Recreate under the Agents tab."
             action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
           />
         ) : null}
 
         {record.kube && record.kubeAccess ? <KubernetesSummary record={record} view={data?.kubernetes ?? null} /> : null}
+        {record.front && !(record.kube && record.kubeAccess) && data?.kubernetes?.state === "failed" ? (
+          <Alert tone="warning" title="Host front issue" description={`Claude's gateway does not reach this sandbox: ${data.kubernetes.error ?? "the host front failed"}`} />
+        ) : null}
         {record.error ? <Alert tone="destructive" title="Host error" description={record.error} /> : null}
         {(data?.problems ?? []).map((problem) => (
           <Alert key={problem} tone="warning" title="Sandbox notice" description={problem} />

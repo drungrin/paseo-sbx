@@ -592,6 +592,10 @@ export class HostFront {
         res.writeHead(incoming.statusCode ?? 502, responseHeaders(incoming));
         // At once, and each chunk as it comes: a streamed answer (SSE) must not wait for the rest.
         res.flushHeaders();
+        // An endpoint that drops the connection mid-answer: the VM sees the cut, not an endless stream.
+        incoming.on("close", () => {
+          if (!incoming.complete) res.destroy();
+        });
         incoming.pipe(res);
       },
     );
