@@ -8,9 +8,9 @@ import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hos
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
 import { approveCredentials } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
-import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
+import { pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
-import { installKube, removeKubeToken, type KubeFronts, type PreparedKubeAccess } from "./kubernetes";
+import { CLAUDE_GATEWAY_ROUTE, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
@@ -41,7 +41,7 @@ export interface HostDeps {
   /** A repository's MCP servers (plugin settings), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
   /** The hosts' Kubernetes fronts; `daemons` starts and stops them with B. */
-  fronts: KubeFronts;
+  fronts: HostFronts;
   now?: () => number;
   /** How long a new registration may take to come online. */
   onlineTimeoutMs?: number;
@@ -249,8 +249,10 @@ interface SandboxBuild {
   cpus: number | null;
   /** Its fixed MCP set (`fixedMcpSet`). */
   servers: readonly string[];
-  /** With explicit Kubernetes access: the front's port, kept by a Recreate, else a new one (null). */
-  kube: { port: number | null; access: PreparedKubeAccess } | null;
+  /** With explicit Kubernetes access. */
+  kube: { access: PreparedKubeAccess } | null;
+  /** The front's port a Recreate keeps, else null (a new one, if the host gets a front). */
+  frontPort: number | null;
   paseoRuntime: string;
   signal: AbortSignal;
   /** Each piece made pushes how to take it away again. */
@@ -293,16 +295,17 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
-  if (gateway) {
-    step("Letting the VM reach the Claude gateway");
-    const placeholder = await installGateway(deps.run, name, gateway);
-    updateRecord(deps.paths, name, { gatewayBaseUrl: gateway.baseUrl, gatewayRule: gateway.rule, gatewayPlaceholder: placeholder });
-  }
-  if (build.kube) {
-    step("Letting the VM reach this host's Kubernetes");
-    undo.push(async () => removeKubeToken(deps.paths, name));
-    const kube = await installKube(deps.run, deps.paths, name, build.kube.port ?? (await unreservedPort(deps)), build.kube.access);
-    updateRecord(deps.paths, name, kube);
+  if (gateway || build.kube) {
+    step(gateway && build.kube ? "Letting the VM reach the Claude gateway and Kubernetes" : gateway ? "Letting the VM reach the Claude gateway" : "Letting the VM reach this host's Kubernetes");
+    undo.push(async () => removeFrontKey(deps.paths, name));
+    const { front, key } = await installFront(deps.run, deps.paths, name, build.frontPort ?? (await unreservedPort(deps)));
+    await writeFrontKey(deps.run, name, key);
+    updateRecord(deps.paths, name, {
+      front,
+      routes: gateway ? [{ name: CLAUDE_GATEWAY_ROUTE, kind: "claude-gateway" }] : [],
+      kube: build.kube !== null,
+      ...(build.kube ? { kubeBinding: build.kube.access.bind(key) } : {}),
+    });
   }
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
@@ -418,7 +421,7 @@ export async function createHost(
     const staging = join(hostDir, basename(source.root));
     const port = await unreservedPort(deps);
     const servers = await fixedMcpSet(deps, name, repository);
-    const kube = access ? { port: null, access } : null;
+    const kube = access ? { access } : null;
     let record = writeRecord(deps.paths, {
       name,
       source: source.root,
@@ -436,7 +439,9 @@ export async function createHost(
       gatewayPlaceholder: null,
       gatewayBaseUrl: null,
       gatewayRule: null,
-      kube: null,
+      front: null,
+      routes: [],
+      kube: false,
       kubeAccess: access?.access ?? null,
       mcp: servers,
       ports: [],
@@ -476,6 +481,7 @@ export async function createHost(
         cpus: input.cpus || null,
         servers,
         kube,
+        frontPort: null,
         paseoRuntime,
         signal,
         undo,
@@ -551,7 +557,7 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
-    removeKubeToken(deps.paths, name);
+    removeFrontKey(deps.paths, name);
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;
@@ -644,8 +650,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     try {
       if (record.registrationId) await removeRegistration(hosts, record.registrationId);
       await removeSandbox(deps.run, name);
-      // The old front's token went with its secret; a host made without Kubernetes keeps none.
-      removeKubeToken(deps.paths, name);
+      // The old VM had the old key; the new one gets a new key, a host with no front none.
+      removeFrontKey(deps.paths, name);
       const servers = await fixedMcpSet(deps, name, repository);
       current = updateRecord(deps.paths, name, {
         registrationId: null,
@@ -655,7 +661,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         gatewayBaseUrl: null,
         gatewayRule: null,
         // Its front's port stays held while the VM is made again: no other host takes it meanwhile.
-        kube: access ? record.kube : null,
+        front: gateway || access ? record.front : null,
+        routes: [],
+        kube: false,
         kubeAccess: access?.access ?? null,
         kubeBinding: undefined,
         workload: WORKLOAD.ref,
@@ -676,7 +684,8 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         memoryMiB,
         cpus,
         servers,
-        kube: access ? { port: record.kube?.port ?? null, access } : null,
+        kube: access ? { access } : null,
+        frontPort: gateway || access ? (record.front?.port ?? null) : null,
         paseoRuntime,
         signal,
         undo,

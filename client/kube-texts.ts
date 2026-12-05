@@ -3,16 +3,16 @@ import type { KubeContextView } from "../shared/hosts";
 
 /** What the Kubernetes screens say a sandbox needs, and what it cannot do. */
 export const KUBE_REQUIREMENTS = [
-  "kubectl in the VM signs in with a placeholder in its kubeconfig's as: field, which the sandbox's proxy swaps for the front's token. A client that ignores as: (some SDKs, tools that build their own credentials) cannot sign in.",
+  "kubectl in the VM signs in with the sandbox's front key in its kubeconfig's as: field; the front on this host checks it and calls the cluster with this host's credential. A client that ignores as: (some SDKs, tools that build their own credentials) cannot sign in.",
   "The kubectl kit gives the VM kubectl 1.36. Another kubectl needs 1.30 or newer for exec and attach; port-forward needs kubectl and the cluster at 1.31 or newer. These go over WebSocket: SPDY does not pass the sandbox's proxy.",
-  "Agents cannot impersonate: kubectl --as replaces the placeholder, so the front refuses the request (401), and --as-group or other Impersonate-* headers are dropped.",
+  "Agents cannot impersonate: kubectl --as replaces the front key, so the front refuses the request (401), and --as-group or other Impersonate-* headers are dropped.",
   "An exec credential plugin (EKS, GKE, kubelogin…) runs on this host with standard input closed. If it needs interaction, sign in on this host first.",
   "Legacy auth-provider entries, including oidc, are not supported. Configure a non-interactive exec credential plugin on this host.",
 ] as const;
 
 /** What crosses into a sandbox given a context. */
 export const KUBE_CROSSES =
-  "What a sandbox gets: the power of the chosen context's identity over its cluster's API, while that sandbox has access, and a placeholder that is useless outside this sandbox's proxy. Never a key, token or certificate.";
+  "What a sandbox gets: the power of the chosen context's identity over its cluster's API, while that sandbox has access, and its front key, which works only from this host's loopback, for this sandbox, through its own network rule. Never the cluster's key, token or certificate.";
 
 export function adminWarning(names: readonly string[], unknown: readonly string[] = []): string | null {
   const lines: string[] = [];

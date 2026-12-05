@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
+import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, GUEST_FRONT_KEY } from "./kubernetes";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 
@@ -49,17 +50,25 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 
 /**
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
- * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the gateway URL and
- * placeholder, and, with Kubernetes, the kubeconfigs. Nothing from this daemon's environment.
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Claude gateway
+ * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
+ * token), and, with Kubernetes, the kubeconfigs. Nothing from this daemon's environment, and no
+ * key in the command line.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const env: string[] = [];
-  if (record.gatewayBaseUrl) env.push("-e", `ANTHROPIC_BASE_URL=${record.gatewayBaseUrl}`);
-  if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
+  const gateway = record.front && record.routes.some((route) => route.name === CLAUDE_GATEWAY_ROUTE && route.kind === "claude-gateway");
+  if (gateway && record.front) env.push("-e", `ANTHROPIC_BASE_URL=${frontRouteUrl(record.front.port, CLAUDE_GATEWAY_ROUTE)}`);
+  else if (record.gatewayBaseUrl) {
+    // Made before the host front: its placeholder gets the token only from sbx 0.54 (Recreate it).
+    env.push("-e", `ANTHROPIC_BASE_URL=${record.gatewayBaseUrl}`);
+    if (record.gatewayPlaceholder) env.push("-e", `ANTHROPIC_AUTH_TOKEN=${record.gatewayPlaceholder}`);
+  }
   const script = [
     `export PATH="${paseoRuntime}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
     // The VM's own kubeconfig first: what the VM writes goes there, and its current context wins.
     ...(record.kube && record.kubeAccess ? [`export KUBECONFIG="${GUEST_OWN_KUBECONFIG}:${GUEST_KUBECONFIG}"`] : []),
+    ...(gateway ? [`ANTHROPIC_AUTH_TOKEN="$(cat "${GUEST_FRONT_KEY}")"`, "export ANTHROPIC_AUTH_TOKEN"] : []),
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",
@@ -128,7 +137,7 @@ export class HostDaemons {
     private readonly log: (message: string) => void = (message) => console.warn(`[paseo-sbx] ${message}`),
     /** No B is launched while this is false: its VM would run on an instance not yet secured. */
     private readonly canLaunch: () => boolean = () => true,
-    /** Runs while B is wanted: started with it, stopped with it (the Kubernetes front, `KubeFronts`). */
+    /** Runs while B is wanted: started with it, stopped with it (the host front, `HostFronts`). */
     private readonly companion: { start(record: HostRecord): void; stop(name: string): void } | null = null,
   ) {}
 

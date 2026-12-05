@@ -2,12 +2,13 @@ import { NETWORK_RULE } from "../../shared/settings";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 
 /** Where a sandbox's allow rule comes from. */
-export type RuleSource = "kit" | "gateway" | "kubernetes" | "repository";
+export type RuleSource = "kit" | "gateway" | "front" | "repository";
 
 /** The rules the plugin itself made for a host, which its repository's rules leave alone. */
 export interface PluginRules {
+  /** An old host's rule to the Claude gateway itself (before the host front). */
   gateway: string | null;
-  kubernetes: string | null;
+  front: string | null;
 }
 
 export interface SandboxRule {
@@ -25,8 +26,8 @@ interface ListedRule {
 
 /**
  * The allow rules scoped to one sandbox, by source: the kit's own (sbx provisions them at create
- * and refuses to remove them), the gateway's and the Kubernetes front's (added by the plugin at
- * create), and the rest, which the plugin adds from the repository's rules. One rule per resource:
+ * and refuses to remove them), the host front's (and an old host's gateway rule), added by the
+ * plugin at create, and the rest, which the plugin adds from the repository's rules. One rule per resource:
  * sbx splits a comma-separated allow into one rule each.
  */
 export function sandboxRules(stdout: string, sandbox: string, plugin: PluginRules): SandboxRule[] {
@@ -37,7 +38,7 @@ export function sandboxRules(stdout: string, sandbox: string, plugin: PluginRule
     if (rule.scope !== `sandbox:${sandbox}` || rule.decision !== "allow" || rule.resource_type !== "network") continue;
     const kit = rule.provenance?.created_via === "provisioned";
     for (const resource of rule.resources ?? []) {
-      const source = kit ? "kit" : resource === plugin.gateway ? "gateway" : resource === plugin.kubernetes ? "kubernetes" : "repository";
+      const source = kit ? "kit" : resource === plugin.gateway ? "gateway" : resource === plugin.front ? "front" : "repository";
       rules.push({ resource, source });
     }
   }

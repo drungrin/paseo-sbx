@@ -10,7 +10,7 @@ import { instanceReady, instanceSecured } from "./server/hosts/instance";
 import { changedKeys } from "./server/hosts/network";
 import { reconcileMcp } from "./server/hosts/mcp";
 import { HostObserver } from "./server/hosts/observer";
-import { KubeFronts } from "./server/hosts/kubernetes";
+import { HostFronts } from "./server/hosts/kubernetes";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
@@ -41,8 +41,8 @@ export default function contribute(server: PluginServerContext) {
   const hosts = hostPaths();
   const run = sbxRunner(hosts);
   const kubeSettings = async () => (await readSettings()).kubernetes;
-  // Each host's Kubernetes front runs while its B does.
-  const fronts = new KubeFronts({ paths: hosts, run, readGateway: () => readGateway(), kubeSettings });
+  // Each host's front (Claude gateway, Kubernetes) runs while its B does.
+  const fronts = new HostFronts({ paths: hosts, run, readGateway: () => readGateway(), kubeSettings });
   const hostDeps: HostDeps = {
     paths: hosts,
     run,

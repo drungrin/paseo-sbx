@@ -40,11 +40,13 @@ export const hostRecordSchema = z.object({
   registrationId: z.string().nullable(),
   /** B's server id, once it came online, as B reports it (untrusted). */
   serverId: z.string().nullable(),
-  /** Placeholder sbx's proxy swaps for the gateway token; not a secret. Null without a gateway. */
-  gatewayPlaceholder: z.string().nullable(),
-  /** `ANTHROPIC_BASE_URL` given to B's agents. */
-  gatewayBaseUrl: z.string().nullable(),
-  /** The network rule created for the gateway (`host:port`), which the repository's rules leave alone. */
+  /**
+   * Hosts made before the host front: the placeholder sbx's proxy swapped for the gateway token
+   * (sbx 0.54; 0.55 and later substitute only over HTTPS), the `ANTHROPIC_BASE_URL` B's agents got,
+   * and the network rule to the gateway. Null on hosts made since; Recreate moves a host to the front.
+   */
+  gatewayPlaceholder: z.string().nullable().default(null),
+  gatewayBaseUrl: z.string().nullable().default(null),
   gatewayRule: z.string().nullable().default(null),
   /**
    * The workload the VM runs (`docker.io/sbx/shell:<tag>@<digest>`). Null on hosts created before
@@ -65,13 +67,16 @@ export const hostRecordSchema = z.object({
   memoryMiB: z.number().int().nullable().default(null),
   cpus: z.number().int().nullable().default(null),
   /**
-   * Kubernetes through the host's front (`server/hosts/kubernetes.ts`), when its VM was made with
-   * it: the loopback port the front listens on (held like `ports`), the placeholder sbx's proxy
-   * swaps for the front's token in the VM kubeconfig's `as:` (not a secret: the token stays in a
-   * file of its own on this host), and the network rule letting the VM reach the front. Recreate
-   * keeps the port and makes a new token.
+   * The host's front (`server/hosts/host-front.ts`), when its VM was made with the Claude gateway or
+   * Kubernetes: the loopback port it listens on (held like `ports`) and the network rule letting
+   * only this VM reach it. Its key stays in a file of its own on this host (and in the VM). Recreate
+   * keeps the port and makes a new key.
    */
-  kube: z.object({ port: z.number().int(), placeholder: z.string(), rule: z.string() }).nullable().default(null),
+  front: z.object({ port: z.number().int(), rule: z.string() }).nullable().default(null),
+  /** The front's injection routes (`/r/<name>`): the Claude gateway, from the Claude settings on this host. */
+  routes: z.array(z.object({ name: z.string(), kind: z.enum(["claude-gateway"]) })).default([]),
+  /** Its VM was made with Kubernetes, served on the front. */
+  kube: z.boolean().default(false),
   /** Explicit grant for this sandbox; old unscoped records have none, even if they have a front. */
   kubeAccess: kubeAccessSchema.nullable().default(null),
   /** Host-only proof of the grant's definition, keyed by that front's token. Never sent by RPC. */
@@ -255,7 +260,7 @@ export const hostBranchesRpc = defineRpc({
   }),
 });
 
-const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "kubernetes", "repository"]) });
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "front", "repository"]) });
 
 /**
  * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to

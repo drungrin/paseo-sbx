@@ -121,7 +121,7 @@ export function reservedPorts(records: readonly HostRecord[], except?: string): 
   const reserved = new Set<number>();
   for (const record of records) {
     // Its Kubernetes front's port, its own host's included: no VM port is published on it.
-    if (record.kube) reserved.add(record.kube.port);
+    if (record.front) reserved.add(record.front.port);
     if (record.name === except) continue;
     reserved.add(record.port);
     for (const kept of record.ports) reserved.add(kept.hostPort);

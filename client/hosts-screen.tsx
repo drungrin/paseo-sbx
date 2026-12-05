@@ -340,7 +340,7 @@ function KubernetesSummary({ record, view }: { record: ListedHost; view: HostDet
       <Alert
         tone="neutral"
         title="Kubernetes front"
-        description={`Front on 127.0.0.1:${record.kube!.port} runs while the sandbox is active.`}
+        description={`Front on 127.0.0.1:${record.front?.port ?? "?"} runs while the sandbox is active.`}
       />
     );
   }
@@ -504,6 +504,15 @@ function HostDetailView({
             tone="primary"
             title="Newer versions available"
             description="Use Recreate under the Agents tab to update this sandbox."
+            action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
+          />
+        ) : null}
+
+        {record.gatewayPlaceholder ? (
+          <Alert
+            tone="warning"
+            title="Claude gateway needs Recreate"
+            description="This sandbox was made before the host front: sbx 0.55 and later no longer give its Claude agents the gateway's token. Use Recreate under the Agents tab."
             action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
           />
         ) : null}

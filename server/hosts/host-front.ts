@@ -7,21 +7,29 @@ import type { Credential } from "./kube-credentials";
 import type { Upstream } from "./kubeconfig";
 
 /**
- * A sandbox host's Kubernetes front: an HTTP server on this host's loopback that its VM reaches at
- * `http://host.docker.internal:<port>/c/<id>`, through sbx's proxy. The VM's kubeconfig holds no
- * credential: its `as:` is a placeholder the proxy swaps for the front's token, which kubectl sends
- * as `Impersonate-User` (kubectl sends no bearer token over http). The front checks that token,
- * then calls the context's cluster with this host's credential.
+ * A sandbox host's front: an HTTP server on this host's loopback that its VM, and only its VM (the
+ * network rule `localhost:<port>` is scoped to that sandbox), reaches at
+ * `http://host.docker.internal:<port>`, through sbx's proxy. sbx 0.55 and later substitute
+ * credentials only over HTTPS, so nothing is swapped on the way: the VM sends a random key of its
+ * own (never a real credential), and the front adds the real credential here.
  *
- * - One gate for requests and upgrades: no `Origin` (a browser), `Host` from a closed list, the
- *   token compared in constant time, a route id from the host's closed map, and a path with no
- *   `..`, `//`, backslash or encoded character. The target is built from the cluster's server URL;
- *   redirects are not followed.
- * - Headers: the proxy swaps every placeholder it knows for this host in every header, so an agent
- *   could make it write the front's token, or the Claude gateway's, into one. Only a fixed list of
- *   headers is forwarded, and a request whose forwarded headers (or URL) hold either token is
- *   refused. `Authorization`, `Impersonate-*` and the bearer WebSocket subprotocol never pass.
- * - Upgrades: WebSocket only (SPDY does not pass sbx's proxy), piped only after the cluster's `101`.
+ * - `/c/<id>`: a Kubernetes context (`token` is the key; kubectl sends it as `Impersonate-User`,
+ *   from the kubeconfig's `as:`, since it sends no bearer token over http). The front calls the
+ *   context's cluster with this host's credential.
+ * - `/r/<name>`: an injection route (the Claude gateway today): the key comes as a bearer token or
+ *   `X-Api-Key`; the front forwards to the route's base URL with the route's credential headers,
+ *   and streams the answer back as it comes.
+ *
+ * - One gate for requests and upgrades: no `Origin` (a browser), `Host` from a closed list, the key
+ *   compared in constant time, a route from the host's closed map, and a path with no `..`, `//`,
+ *   backslash or encoded character. Targets are built from the route's URL; redirects are not
+ *   followed.
+ * - Headers: credential headers never pass (`Authorization`, `X-Api-Key`, `Cookie`,
+ *   `Impersonate-*`, the bearer WebSocket subprotocol), and a request whose forwarded headers (or
+ *   URL) hold the key is refused, so the key never leaves this host. Kubernetes requests forward a
+ *   fixed list of headers; injection routes forward any other header.
+ * - Upgrades: Kubernetes only, WebSocket only (SPDY does not pass sbx's proxy), piped only after the
+ *   cluster's `101`.
  */
 
 /** Headers a kubectl request may carry to the cluster; any other is dropped. */
@@ -45,6 +53,29 @@ const FORWARDED = new Set([
 const BEARER_PROTOCOL = "base64url.bearer.authorization.k8s.io.";
 
 const ROUTE = /^\/c\/([0-9a-f]{16})(\/[^?#]*)?(\?[^#]*)?$/;
+const INJECTION = /^\/r\/([a-z][a-z0-9-]{0,31})(\/[^?#]*)?(\?[^#]*)?$/;
+
+/** Request headers an injection route never forwards: credentials, hop-by-hop, and where it came from. */
+const NOT_INJECTED = new Set([
+  "host",
+  "origin",
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "api-key",
+  "cookie",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
 
 export const SPDY_REFUSED =
   "paseo-sbx: SPDY streams do not pass the sandbox's proxy. Use kubectl 1.30 or newer (WebSocket) for exec and attach, and kubectl and the cluster at 1.31 or newer for port-forward.";
@@ -107,15 +138,32 @@ function endWhenQuiet(incoming: IncomingMessage, res: ServerResponse): void {
   res.on("close", () => clearTimeout(timer));
 }
 
+/** Where an injection route sends a request, and the credential headers the front adds. */
+export interface InjectionTarget {
+  url: URL;
+  headers: Record<string, string>;
+}
+
+/** An injection route: resolved on each request, so a changed credential on this host applies at once. */
+export interface Injection {
+  resolve(): InjectionTarget | { error: string };
+}
+
 export interface FrontConfig {
-  /** The front's token, as the proxy writes it in for the placeholder. */
+  /** The sandbox's front key, as the VM sends it. */
   token: string;
-  /** Credentials of this host the proxy may write into a header: none may reach a cluster. */
+  /** Values that must never leave this host in a forwarded header or URL (the key, past keys). */
   secrets: readonly string[];
+  /** Kubernetes contexts by route id. */
   routes: ReadonlyMap<string, Upstream>;
+  /** Why Kubernetes is not served now (its routes are then empty); injection routes still are. */
+  kubeUnavailable?: string | null;
+  /** Injection routes by name. */
+  injections?: ReadonlyMap<string, Injection>;
 }
 
 type Gate = { status: number; reason: string } | { route: string; upstream: Upstream; path: string; headers: Record<string, string | string[]> };
+type InjectionGate = { status: number; reason: string } | { name: string; injection: Injection; path: string; headers: Record<string, string | string[]> };
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value).digest();
@@ -152,19 +200,22 @@ export function forwardedHeaders(headers: IncomingHttpHeaders, secrets: readonly
   return kept;
 }
 
-/** Whether a request may go through, and where. `port` is the front's own. */
-export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number, config: FrontConfig | null, notReady: string): Gate {
+/** The key a request presents: kubectl's `Impersonate-User`, else a bearer token, else `X-Api-Key`. */
+function presentedKey(headers: IncomingHttpHeaders): string {
+  const bearer = /^Bearer (.+)$/.exec(String(headers.authorization ?? ""));
+  return String(headers["impersonate-user"] ?? "") || (bearer ? bearer[1] : "") || String(headers["x-api-key"] ?? "");
+}
+
+/** The checks every request passes first; the request's path (origin form) when it may go on. */
+function admit(req: Pick<IncomingMessage, "headers" | "url">, port: number, config: FrontConfig | null, notReady: string): { status: number; reason: string } | { url: string; config: FrontConfig } {
   if (req.headers.origin !== undefined) return { status: 403, reason: "requests from a browser are refused" };
   const host = String(req.headers.host ?? "").toLowerCase();
   if (![`host.docker.internal:${port}`, `localhost:${port}`, `127.0.0.1:${port}`].includes(host)) {
     return { status: 403, reason: `unexpected Host ${host || "(none)"}` };
   }
   if (!config) return { status: 503, reason: notReady };
-  // kubectl sends the token as Impersonate-User (it sends no bearer token over http); a client
-  // that sends it as a bearer token works too.
-  const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ""));
-  const given = String(req.headers["impersonate-user"] ?? "") || (bearer ? bearer[1] : "");
-  if (!given || !sameToken(given, config.token)) return { status: 401, reason: "not this sandbox's Kubernetes token" };
+  const given = presentedKey(req.headers);
+  if (!given || !sameToken(given, config.token)) return { status: 401, reason: "not this sandbox's front key" };
   let url = req.url ?? "";
   if (holdsSecret(url, config.secrets)) return { status: 403, reason: "the URL holds a credential of this host" };
   // A proxy may send the absolute form.
@@ -176,15 +227,57 @@ export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number
       return { status: 400, reason: "not a URL" };
     }
   }
-  const match = ROUTE.exec(url);
-  const upstream = match ? config.routes.get(match[1]) : undefined;
-  if (!match || !upstream) return { status: 404, reason: "no such context on this sandbox's front" };
+  return { url, config };
+}
+
+const UNSAFE_PATH = /\/\/|\/\.\.?(\/|$)|%|\\/;
+
+/** Whether a request may go through to a Kubernetes context, and where. `port` is the front's own. */
+export function gate(req: Pick<IncomingMessage, "headers" | "url">, port: number, config: FrontConfig | null, notReady: string): Gate {
+  const admitted = admit(req, port, config, notReady);
+  if ("status" in admitted) return admitted;
+  const match = ROUTE.exec(admitted.url);
+  const upstream = match ? admitted.config.routes.get(match[1]) : undefined;
+  if (!match || !upstream) {
+    if (admitted.config.kubeUnavailable) return { status: 503, reason: admitted.config.kubeUnavailable };
+    return { status: 404, reason: "no such context on this sandbox's front" };
+  }
   const path = match[2] ?? "/";
-  if (/\/\/|\/\.\.?(\/|$)|%|\\/.test(path)) return { status: 400, reason: "the path has .., //, a backslash or an encoded character" };
-  const headers = forwardedHeaders(req.headers, config.secrets);
+  if (UNSAFE_PATH.test(path)) return { status: 400, reason: "the path has .., //, a backslash or an encoded character" };
+  const headers = forwardedHeaders(req.headers, admitted.config.secrets);
   if (typeof headers === "string") return { status: 403, reason: headers };
   const prefix = upstream.url.pathname.replace(/\/+$/, "");
   return { route: match[1], upstream, path: `${prefix}${path}${match[3] ?? ""}`, headers };
+}
+
+/** Whether a request is for an injection route (`/r/<name>`): null when it is not one. */
+export function injectionGate(req: Pick<IncomingMessage, "headers" | "url">, port: number, config: FrontConfig | null, notReady: string): InjectionGate | null {
+  const raw = req.url ?? "";
+  let pathname = raw;
+  if (/^[a-z]+:\/\//i.test(raw)) {
+    try {
+      pathname = new URL(raw).pathname;
+    } catch {
+      pathname = "";
+    }
+  }
+  if (!pathname.startsWith("/r/")) return null;
+  const admitted = admit(req, port, config, notReady);
+  if ("status" in admitted) return admitted;
+  const match = INJECTION.exec(admitted.url);
+  const injection = match ? admitted.config.injections?.get(match[1]) : undefined;
+  if (!match || !injection) return { status: 404, reason: "no such route on this sandbox's front" };
+  const path = match[2] ?? "";
+  if (UNSAFE_PATH.test(path)) return { status: 400, reason: "the path has .., //, a backslash or an encoded character" };
+  const headers: Record<string, string | string[]> = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (value === undefined || NOT_INJECTED.has(name) || name.startsWith("impersonate-")) continue;
+    if ((Array.isArray(value) ? value : [value]).some((item) => holdsSecret(item, admitted.config.secrets))) {
+      return { status: 403, reason: `the ${name} header holds a credential of this host` };
+    }
+    headers[name] = value;
+  }
+  return { name: match[1], injection, path: `${path}${match[3] ?? ""}`, headers };
 }
 
 function tlsOptions(upstream: Upstream, signed?: Signed): tls.ConnectionOptions {
@@ -309,7 +402,7 @@ function status(body: string, code: number) {
   return JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: `paseo-sbx: ${body}`, code });
 }
 
-export class KubeFront {
+export class HostFront {
   private readonly server: http.Server;
   private config: FrontConfig | null = null;
   private notReady = "the front is starting";
@@ -317,6 +410,8 @@ export class KubeFront {
   private agents = new Map<string, { agent: http.Agent; upstream: string }>();
   private readonly sockets = new Set<Socket>();
   private readonly active = new Set<{ route: string; upstream: Upstream; abort(): void }>();
+  /** Streams on injection routes: a changed key, or a route taken away, ends them. */
+  private readonly injected = new Set<{ name: string; abort(): void }>();
   private readonly protectedSecrets = new Set<string>();
 
   constructor(readonly port: number) {
@@ -339,14 +434,7 @@ export class KubeFront {
     });
   }
 
-  /** Filter both sides of a proxy-token rotation, including requests already in transit. */
-  protectSecret(secret: string): void {
-    if (this.protectedSecrets.has(secret)) return;
-    this.protectedSecrets.add(secret);
-    if (this.config) this.config = { ...this.config, secrets: [...this.protectedSecrets] };
-  }
-
-  /** Routes and tokens, or none (the front then answers 503 with `why`). */
+  /** Routes and the key, or none (the front then answers 503 with `why`). */
   configure(config: FrontConfig | null, why = "the front is starting"): void {
     const sameToken = this.config?.token === config?.token;
     if (config) {
@@ -355,6 +443,11 @@ export class KubeFront {
     }
     this.config = config && { ...config, secrets: [...this.protectedSecrets] };
     this.notReady = why;
+    for (const stream of this.injected) {
+      if (config && sameToken && config.injections?.has(stream.name)) continue;
+      this.injected.delete(stream);
+      stream.abort();
+    }
     for (const stream of this.active) {
       const next = config?.routes.get(stream.route);
       const previous = stream.upstream;
@@ -403,6 +496,8 @@ export class KubeFront {
   }
 
   private request(req: IncomingMessage, res: ServerResponse): void {
+    const injected = injectionGate(req, this.port, this.config, this.notReady);
+    if (injected) return this.inject(req, res, injected);
     const decided = gate(req, this.port, this.config, this.notReady);
     if ("status" in decided) {
       res.writeHead(decided.status, { "content-type": "application/json" }).end(status(decided.reason, decided.status));
@@ -465,6 +560,57 @@ export class KubeFront {
     req.pipe(outgoing);
   }
 
+  /** An injection route: the route's credential headers added here, the answer streamed back as it comes. */
+  private inject(req: IncomingMessage, res: ServerResponse, decided: InjectionGate): void {
+    const reply = (code: number, reason: string) => {
+      if (res.destroyed) return;
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(code, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ type: "error", error: { type: "paseo_sbx_front", message: `paseo-sbx: ${reason}` } }));
+    };
+    if ("status" in decided) return reply(decided.status, decided.reason);
+    let target: InjectionTarget | { error: string };
+    try {
+      target = decided.injection.resolve();
+    } catch {
+      target = { error: "the route's credential could not be read on this host" };
+    }
+    if ("error" in target) return reply(503, target.error);
+    const { url } = target;
+    const send = url.protocol === "https:" ? https.request : http.request;
+    const prefix = url.pathname.replace(/\/+$/, "");
+    const path = `${prefix}${decided.path}`;
+    const outgoing = send(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname.replace(/^\[(.*)\]$/, "$1"),
+        port: portOf(url),
+        method: req.method,
+        path: path.startsWith("/") ? path : `/${path}`,
+        headers: { ...decided.headers, ...target.headers, host: url.host },
+      },
+      (incoming) => {
+        res.writeHead(incoming.statusCode ?? 502, responseHeaders(incoming));
+        // At once, and each chunk as it comes: a streamed answer (SSE) must not wait for the rest.
+        res.flushHeaders();
+        incoming.pipe(res);
+      },
+    );
+    outgoing.on("error", (error) => reply(502, `cannot reach the ${decided.name} endpoint: ${error.message}`));
+    const stream = {
+      name: decided.name,
+      abort: () => {
+        res.destroy();
+        outgoing.destroy();
+      },
+    };
+    this.injected.add(stream);
+    res.once("close", () => {
+      this.injected.delete(stream);
+      outgoing.destroy();
+    });
+    req.pipe(outgoing);
+  }
+
   private upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
     const refuse = (code: number, reason: string) => {
       if (socket.destroyed) return;
@@ -472,6 +618,8 @@ export class KubeFront {
       socket.end(`HTTP/1.1 ${code} ${http.STATUS_CODES[code] ?? ""}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
     };
     socket.on("error", () => socket.destroy());
+    const injected = injectionGate(req, this.port, this.config, this.notReady);
+    if (injected) return refuse("status" in injected ? injected.status : 400, "status" in injected ? injected.reason : "this route takes no upgrades");
     const decided = gate(req, this.port, this.config, this.notReady);
     if ("status" in decided) return refuse(decided.status, decided.reason);
     const kind = String(req.headers.upgrade ?? "").toLowerCase();
