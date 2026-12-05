@@ -3402,7 +3402,7 @@ exec "${realGit}" "$@"
       renameSync(join(lone, ".git"), join(lone, ".git.old"));
       for (const [target, error] of [
         [join(other, ".git"), `the repository's git folder ${join(lone, ".git")} now leads to ${join(other, ".git")}`],
-        [paths.root, "the plugin's state"],
+        [paths.root, `now leads to ${paths.root}`],
       ]) {
         rmSync(join(lone, ".git"), { force: true });
         symlinkSync(target, join(lone, ".git"));
@@ -3412,6 +3412,14 @@ exec "${realGit}" "$@"
         expect(daemons.stop).not.toHaveBeenCalled();
         expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
       }
+      // Start and the plugin's start refuse it too: sbx would mount what the path leads to now.
+      writeRecord(paths, { ...readRecord(paths, name)!, state: "stopped" });
+      daemons.start.mockClear();
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${join(lone, ".git")} (its repository's git folder) now leads to ${paths.root}: put it back, or remove the host`);
+      writeRecord(paths, { ...readRecord(paths, name)!, state: "active" });
+      await bringUpHosts(deps);
+      expect(daemons.start).not.toHaveBeenCalled();
+      expect(readRecord(paths, name)?.error).toMatch(/now leads to/);
     });
 
     it("brings up no host whose folder is gone at plugin start, and says why", async () => {
@@ -3455,7 +3463,9 @@ exec "${realGit}" "$@"
       await expect(branches({ source: fresh }, {})).rejects.toThrow(/has no commit yet/);
       expect(await branches({ source: fresh, folders: true }, {})).toMatchObject({ git: true, branches: [], current: "main" });
       gitRun(lone, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
-      expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: true, current: "wt" });
+      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, current: "wt" });
+      // Without `folders` (the UI before direct mode) nothing more is asked of git.
+      expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: false, current: "wt" });
       expect(await branches({ source: repo }, {})).toMatchObject({ git: true, gitDirOutside: false, branches: ["main"], current: "main" });
     });
   });

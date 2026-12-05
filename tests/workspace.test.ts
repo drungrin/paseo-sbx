@@ -163,11 +163,15 @@ describe("workspace folders (inspectFolder)", () => {
     writeFileSync(fake, `#!/bin/sh\nif [ "$LC_ALL" != C ]; then echo "fatal: não é um repositório git" >&2; exit 128; fi\nexec ${real} "$@"\n`);
     chmodSync(fake, 0o755);
     const path = process.env.PATH;
+    const lcAll = process.env.LC_ALL;
     process.env.PATH = `${dir("fake-git")}:${path}`;
+    process.env.LC_ALL = "pt_BR.UTF-8";
     try {
       expect(await inspectFolder(plain)).toMatchObject({ root: plain, git: false });
     } finally {
       process.env.PATH = path;
+      if (lcAll === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = lcAll;
     }
   });
 
@@ -176,6 +180,8 @@ describe("workspace folders (inspectFolder)", () => {
     const forged = dir("forged");
     writeFileSync(join(forged, ".git"), `gitdir: ${join(other, ".git")}\n`);
     await expect(inspectFolder(forged)).rejects.toThrow(`${forged}'s .git leads to ${join(other, ".git")}, which does not name ${forged} back`);
+    // The way out does not tell anyone to repair a .git they did not make (that would make it pass).
+    await expect(inspectFolder(forged)).rejects.toThrow(/if you did not make this \.git yourself, do not use this folder; only if it is a worktree of that repository you moved/);
     // Another worktree's git folder of a real repository names that worktree, not this folder.
     git(other, "worktree", "add", "-q", join(root, "other-wt"), "-b", "wt");
     writeFileSync(join(forged, ".git"), `gitdir: ${join(other, ".git", "worktrees", "other-wt")}\n`);
@@ -235,6 +241,9 @@ describe("extra folders (planMounts)", () => {
     symlinkSync(join(root, "libs"), join(root, "libs-link"));
     expect(() => plan([{ path: join(root, "libs") }, { path: join(root, "libs-link") }])).toThrow(/listed twice/);
     expect(() => plan([{ path: join(root, "libs"), target: "/work/a" }, { path: join(root, "docs"), target: "/work/a/" }])).toThrow(/cannot both be mounted at \/work\/a/);
+    // Nor one inside the other in the sandbox: a target in a target, or in another's own path.
+    expect(() => plan([{ path: join(root, "libs"), target: "/work/a" }, { path: join(root, "docs"), target: "/work/a/sub" }])).toThrow(/\/work\/a\/sub overlaps \/work\/a, where .*libs is mounted/);
+    expect(() => plan([{ path: join(root, "libs") }, { path: join(root, "docs"), target: join(root, "libs", "sub") }])).toThrow(/overlaps .*libs, where .*libs is mounted/);
   });
 
   it("refuses an extra inside another, in either order, read-only or not, wherever either is mounted", () => {
@@ -345,5 +354,9 @@ describe("records", () => {
     // A path that is there but no longer a folder is not called gone.
     writeFileSync(join(root, "away"), "");
     expect(missingFolders({ ...record, mode: "clone", gitDir: null })[0]?.problem).toBe(`${join(root, "away")} (an extra folder) is not a folder`);
+    // Nor one swapped for a symlink to another folder: the recorded path was canonical.
+    rmSync(join(root, "away"));
+    symlinkSync(here, join(root, "away"));
+    expect(missingFolders({ ...record, mode: "clone", gitDir: null })[0]?.problem).toBe(`${join(root, "away")} (an extra folder) now leads to ${here}`);
   });
 });

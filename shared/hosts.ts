@@ -317,7 +317,8 @@ export const hostBranchesRpc = defineRpc({
     git: z.boolean(),
     /**
      * Its git folder is outside it (a non-main worktree, a submodule): mounted as an extra folder,
-     * git does not work in it unless that folder is mounted too.
+     * git does not work in it unless that folder is mounted too. Answered with `folders` only
+     * (false without it, as the UI before direct mode never asks).
      */
     gitDirOutside: z.boolean(),
     /** Its settings key (`repositoryKey`): where the agents last chosen for it are kept. */

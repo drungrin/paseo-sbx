@@ -146,7 +146,9 @@ async function checkLinked(root: string, common: string): Promise<void> {
     const worktree = await probe(["config", "--file", join(common, "config"), "--get", "core.worktree"]);
     if (worktree.code === 0 && worktree.stdout && canonicalPath(resolve(common, worktree.stdout)) === root) return;
   }
-  throw new Error(`${root}'s .git leads to ${gitDir}, which does not name ${root} back as its working tree: open the repository it belongs to, or repair it with git worktree repair`);
+  throw new Error(
+    `${root}'s .git leads to ${gitDir}, which does not name ${root} back as its working tree: if you did not make this .git yourself, do not use this folder; only if it is a worktree of that repository you moved, run git worktree repair there`,
+  );
 }
 
 export interface PlannedMounts {
@@ -175,7 +177,7 @@ export function planMounts(input: {
   const { mode, primary, gitDir, paths } = input;
   const stateRoot = canonicalPath(paths.root);
   const planned: HostMount[] = [];
-  const targets = new Map<string, string>();
+  const targets: { at: string; path: string }[] = [];
   for (const mount of input.mounts) {
     const real = checkFolder(mount.path, paths);
     if (overlaps(real, primary)) {
@@ -211,9 +213,10 @@ export function planMounts(input: {
     if (gitDir !== null && !covers && overlaps(at, gitDir)) {
       throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps the repository's git folder ${gitDir}, which the worktree needs`);
     }
-    const other = targets.get(at);
-    if (other !== undefined) throw new Error(`${mount.path} and ${other} cannot both be mounted at ${at}`);
-    targets.set(at, mount.path);
+    // One inside the other in the sandbox would hide part of the outer one.
+    const other = targets.find((planned) => overlaps(planned.at, at));
+    if (other) throw new Error(other.at === at ? `${mount.path} and ${other.path} cannot both be mounted at ${at}` : `${mount.path}: its path in the sandbox ${at} overlaps ${other.at}, where ${other.path} is mounted`);
+    targets.push({ at, path: mount.path });
     planned.push({ path: real, target, readOnly: mount.readOnly ?? false });
   }
   const covered = gitDir !== null && planned.some((mount) => !mount.readOnly && mount.target === null && isInside(gitDir, mount.path));
@@ -257,7 +260,11 @@ export interface MissingFolder {
   extra: boolean;
 }
 
-/** The folders a host's VM mounts from this host that are gone, no longer folders or unreadable. */
+/**
+ * The folders a host's VM mounts from this host that are gone, no longer folders, unreadable or
+ * leading elsewhere (each was recorded canonical: a path that resolves elsewhere now was swapped
+ * for a symlink, which the VM can do through a writable extra holding it).
+ */
 export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir">): MissingFolder[] {
   const folders: { path: string; what: string; extra: boolean }[] = [
     ...(record.mode === "direct" ? [{ path: record.source, what: "its workspace folder", extra: false }] : []),
@@ -280,9 +287,12 @@ export function missingMessage(missing: readonly MissingFolder[], putBack = "put
   return `${missing.map((folder) => folder.problem).join("; ")}: ${putBack}, or ${way}`;
 }
 
-function folderProblem(path: string): string | null {
+/** What is wrong with a recorded folder (see `missingFolders`), or null. */
+export function folderProblem(path: string): string | null {
   try {
-    return statSync(path).isDirectory() ? null : "is not a folder";
+    if (!statSync(path).isDirectory()) return "is not a folder";
+    const real = realpathSync(path);
+    return real === path ? null : `now leads to ${real}`;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" ? "is gone" : `cannot be read (${code ?? error})`;

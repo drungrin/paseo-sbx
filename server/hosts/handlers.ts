@@ -73,7 +73,7 @@ import {
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
-import { externalGitDir, inspectFolder, missingFolders, missingMessage } from "./workspace";
+import { inspectFolder, missingFolders, missingMessage } from "./workspace";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -150,7 +150,7 @@ export function registerHostHandlers(
     return {
       root: info.root,
       git: info.git,
-      gitDirOutside: "gitDir" in info ? info.gitDir !== null : (await externalGitDir(info.root)) !== null,
+      gitDirOutside: "gitDir" in info ? info.gitDir !== null : false,
       repository: await repositoryKey(info.root),
       current: info.branch,
       branches,

@@ -21,7 +21,7 @@ import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { checkFolder, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
+import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
 import { syncPaseoRuntime } from "./paseo-install";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
@@ -736,15 +736,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   if (record.mode === "direct") {
     // What the folder says about itself is the VM's to change (its `.git` too): its top and git
     // folder are the ones found at creation, checked again here as folders.
-    // Both were canonical when recorded: a path that resolves elsewhere now was swapped for a
+    // Both were canonical when recorded: one that resolves elsewhere now was swapped for a
     // symlink (the VM can, through an extra holding the git folder), and is not mounted.
-    if (!existsSync(record.source)) throw new Error(`the workspace folder ${record.source} is gone: put it back, or remove the host`);
-    const source = checkFolder(record.source, deps.paths);
-    if (source !== record.source) throw new Error(`the workspace folder ${record.source} now leads to ${source}: put it back, or remove the host`);
-    if (record.gitDir) {
-      if (!existsSync(record.gitDir)) throw new Error(`the repository's git folder ${record.gitDir} is gone: put it back, or remove the host`);
-      const gitDir = checkFolder(record.gitDir, deps.paths);
-      if (gitDir !== record.gitDir) throw new Error(`the repository's git folder ${record.gitDir} now leads to ${gitDir}: put it back, or remove the host`);
+    for (const [path, what] of [[record.source, "the workspace folder"], ...(record.gitDir ? [[record.gitDir, "the repository's git folder"]] : [])]) {
+      const problem = folderProblem(path);
+      if (problem) throw new Error(`${what} ${path} ${problem}: put it back, or remove the host`);
+      checkFolder(path, deps.paths);
     }
     folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths });
   } else {
