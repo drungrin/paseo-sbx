@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { secretServiceOrder } from "../client/agent-credentials";
 import {
   accessPayload,
   accessProblem,
@@ -214,5 +215,35 @@ describe("a sign-in gone from the instance", () => {
     expect(lostSignIns(access, credentials([], { signIns: null }))).toEqual([]);
     expect(lostSignIns(access, "failed")).toEqual([]);
     expect(lostSignIns(access, undefined)).toEqual([]);
+  });
+});
+
+describe("secretServiceOrder", () => {
+  const all = ["github", "anthropic", "openai", "google"] as const;
+  const service = (id: string) => ({ claude: "anthropic", codex: "openai", pi: "anthropic" })[id];
+
+  it("puts the services of the agents that take a key first, the first of them preferred", () => {
+    const { order, preferred } = secretServiceOrder(all, [{ id: "codex" }, { id: "claude" }], [], service);
+    expect(order).toEqual(["openai", "anthropic", "github", "google"]);
+    expect(preferred).toBe("openai");
+  });
+
+  it("skips agents on a sign-in or an endpoint, and keeps each service once", () => {
+    const { order, preferred } = secretServiceOrder(
+      all,
+      [{ id: "claude" }, { id: "codex" }, { id: "pi" }],
+      [
+        { id: "claude", mode: "gateway" as const },
+        { id: "codex", mode: "endpoint" as const },
+        { id: "pi", mode: "key" as const },
+      ],
+      service,
+    );
+    expect(order).toEqual(["anthropic", "github", "openai", "google"]);
+    expect(preferred).toBe("anthropic");
+  });
+
+  it("prefers nothing when no agent takes a key", () => {
+    expect(secretServiceOrder(all, [], [], service)).toEqual({ order: [...all], preferred: null });
   });
 });

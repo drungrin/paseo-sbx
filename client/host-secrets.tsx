@@ -16,17 +16,13 @@ import { useState } from "react";
 import { View } from "react-native";
 import { catalogAgent, signInOf } from "../shared/catalog";
 import { SECRET_SERVICES, type HostRecord } from "../shared/hosts";
+import { secretServiceOrder } from "./agent-credentials";
 import { ChatGptSignIn } from "./chatgpt-signin";
 import { errorMessage } from "./format";
 import { Actions, Divider, HelperText, ItemRow } from "./frame";
 import { useHostSecrets, useRemoveHostSecret, useSetHostSecret } from "./host-queries";
 
 type Service = (typeof SECRET_SERVICES)[number];
-
-const SERVICE_OPTIONS = SECRET_SERVICES.map((service) => ({
-  value: service,
-  label: service,
-}));
 
 function globalServices(record: HostRecord): string[] {
   const services = [...new Set(record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []))];
@@ -41,7 +37,10 @@ export function HostSecretsSection({ record }: { record: HostRecord }) {
   const secrets = useHostSecrets(record.name);
   const set = useSetHostSecret();
   const remove = useRemoveHostSecret();
-  const [service, setService] = useState<Service>("github");
+  // The host's agents' own services first (the ones taking a key), the first of them chosen.
+  const { order, preferred } = secretServiceOrder(SECRET_SERVICES, record.mix, record.access, (id) => catalogAgent(id)?.credential?.service);
+  const serviceOptions = order.map((name) => ({ value: name, label: name }));
+  const [service, setService] = useState<Service>(preferred ?? "github");
   const [value, setValue] = useState("");
   const [removing, setRemoving] = useState<Service | null>(null);
 
@@ -100,7 +99,7 @@ export function HostSecretsSection({ record }: { record: HostRecord }) {
             <Field label="Service">
               <Select<Service>
                 value={service}
-                options={SERVICE_OPTIONS}
+                options={serviceOptions}
                 onChange={setService}
                 accessibilityLabel="Secret service"
               />

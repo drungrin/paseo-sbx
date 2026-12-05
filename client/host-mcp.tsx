@@ -151,9 +151,10 @@ export function HostMcpSection({ record, onManage }: { record: ListedHost; onMan
 /**
  * The MCP servers tab of Sandbox hosts: the sandbox-host instance's registry, with each server's
  * status, the command that fixes it (sign-in), who uses it, Register and Remove. Each sandbox picks
- * its own servers in its MCP tab; New sandbox picks them for a new one.
+ * its own servers in its MCP tab; New sandbox picks them for a new one. `hosts` or `templates` null:
+ * not listed yet (loading, or the listing failed), so usage says it is not known.
  */
-export function McpServersSection({ hosts, templates }: { hosts: readonly ListedHost[]; templates: readonly TemplateView[] | null }) {
+export function McpServersSection({ hosts, templates }: { hosts: readonly ListedHost[] | null; templates: readonly TemplateView[] | null }) {
   // Polled here only: the status changes when a sign-in is finished in a terminal.
   const registry = useMcpRegistry(true);
   const remove = useRemoveHostMcp();
@@ -189,7 +190,7 @@ export function McpServersSection({ hosts, templates }: { hosts: readonly Listed
           ) : (
             <View role="list" accessibilityLabel="Registered MCP servers" style={{ gap: 12 }}>
               {servers.map((server, index) => {
-                const users = mcpUsers(server.name, hosts, templates ?? []);
+                const users = mcpUsers(server.name, hosts ?? [], templates ?? []);
                 const badge: { label: string; tone: Tone } =
                   server.status === "ready"
                     ? { label: "Ready", tone: "success" }
@@ -206,9 +207,10 @@ export function McpServersSection({ hosts, templates }: { hosts: readonly Listed
                         <View style={{ gap: 2 }}>
                           <HelperText>{`${server.url ?? "no URL"} · ${server.auth === "api-key" ? "API key" : server.auth === "oauth" ? "sign-in" : "no auth"}`}</HelperText>
                           <HelperText>
-                            {templates
-                              ? usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), users.templates)
-                              : `${usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), [])}; template usage not known yet (the templates are not listed)`}
+                            {usersLine(
+                              hosts ? users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })) : null,
+                              templates ? users.templates : null,
+                            )}
                           </HelperText>
                         </View>
                       }

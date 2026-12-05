@@ -781,6 +781,11 @@ const hostDetailsSchema = z.object({
   ports: z.array(hostPortSchema),
   /** sbx calls that failed: their part of the view is empty. */
   problems: z.array(z.string()),
+  /**
+   * What B's latest launch inside the VM reported (`paseo-sbx: ` lines: a step that failed while B
+   * still started). Written by the VM, so shown apart from the plugin's own notices, as coming from it.
+   */
+  launchNotices: z.array(z.string()).default([]),
   /** Its host front (the whole front, not only Kubernetes), while its B runs; null otherwise and for a host with no front. */
   kubernetes: kubernetesViewSchema.nullable().default(null),
 });

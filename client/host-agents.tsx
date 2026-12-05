@@ -105,7 +105,13 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
       />
 
       <Divider />
-      <ExtraFolders drafts={extras} onDrafts={setExtras} compact={compact} disabled={recreate.isPending} />
+      <ExtraFolders
+        drafts={extras}
+        onDrafts={setExtras}
+        compact={compact}
+        disabled={recreate.isPending}
+        workspace={{ mode: record.mode, root: record.source, repository: record.repository }}
+      />
       {direct ? <HelperText tone="warning">{DIRECT_RISK}</HelperText> : null}
 
       {kubernetes.available ? (

@@ -58,6 +58,7 @@ import {
   checkOnlyTokens,
   credentialLabel,
   gibText,
+  kubeLabel,
   listLine,
   missingSecrets,
   resourceValue,
@@ -65,6 +66,7 @@ import {
   templateCredentialsLine,
   templateLine,
   templateRecorded,
+  templateKubeAccess,
   templateSecrets,
   uncoveredSecrets,
 } from "./library";
@@ -270,16 +272,20 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       : !registryNames && !registry.isLoading && mcpNeedsRegistry
         ? "The MCP servers cannot be listed: Create waits until they can (Retry under MCP servers)."
         : null;
-  const templateIssue = template
-    ? goneSkills.length > 0
+  // A skill or MCP server chosen (from a template or here) and gone since: the server refuses it by
+  // name, so Create waits with the same words, template or not.
+  const goneIssue =
+    goneSkills.length > 0
       ? `Remove the skills no longer in the library: ${goneSkills.join(", ")}.`
       : goneMcp.length > 0
         ? `Remove the MCP servers no longer registered: ${goneMcp.join(", ")}.`
-        : uncovered.length > 0
-          ? `Enter the values the template lacks: ${listLine(uncovered.map((service) => `the ${service} secret`))}.`
-          : template.kubeAccess && kubernetes.available && kubernetes.enabled && !kubernetes.grant
-            ? `Choose the Kubernetes context again (the template pre-selects ${template.kubeAccess.context}), or turn Kubernetes off.`
-            : null
+        : null;
+  const templateIssue = template
+    ? uncovered.length > 0
+      ? `Enter the values the template lacks: ${listLine(uncovered.map((service) => `the ${service} secret`))}.`
+      : template.kubeAccess && kubernetes.available && kubernetes.enabled && !kubernetes.grant
+        ? `Choose the Kubernetes context again (the template pre-selects ${template.kubeAccess.context}), or turn Kubernetes off.`
+        : null
     : null;
   const ready =
     docker.data?.signedIn !== false &&
@@ -296,6 +302,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     accessIssue === null &&
     !badKey(mix, keys, modes) &&
     !badMissing &&
+    goneIssue === null &&
     templateIssue === null &&
     readIssue === null &&
     kubernetes.ready &&
@@ -399,7 +406,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   const memorySummary = typeof memoryMiB === "number" ? `${gibText(memoryMiB)} GiB` : "Default";
   const cpuSummary = typeof cpuCount === "number" ? `${cpuCount} ${cpuCount === 1 ? "CPU" : "CPUs"}` : "Default";
-  const kubeSummary = kubernetes.available ? (kubernetes.selected ? `K8s: ${kubernetes.selected}` : "K8s: Off") : null;
+  const kube = kubeLabel(kubernetes);
+  const kubeSummary = kube?.label ?? null;
   const advancedSummary = [
     `Memory: ${memorySummary}`,
     `CPUs: ${cpuSummary}`,
@@ -416,7 +424,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const repoDisplayName = matchedProject?.displayName ?? (branches.data ? baseName(branches.data.root) : source ? baseName(source) : null);
 
   const templateKeys = template ? storedSecrets(template) : [];
-  const blocker = accessIssue ?? templateIssue ?? readIssue ?? (countPending ? "Counting uncommitted changes…" : null);
+  const blocker = accessIssue ?? goneIssue ?? templateIssue ?? readIssue ?? (countPending ? "Counting uncommitted changes…" : null);
   const skillsSummary = libraryNames || skills !== null ? `${shownSkills.length}${libraryNames ? ` of ${libraryNames.length}` : ""}` : "Every library skill";
   const mcpSummary = registryNames || mcp !== null ? String(shownMcp.length) : "Repository's pre-selection";
   const templateOptions: SelectOption<string>[] = [
@@ -448,7 +456,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       mcp: shownMcp,
       memoryMiB: memoryMiB === "invalid" ? null : memoryMiB,
       cpus: cpuCount === "invalid" ? null : cpuCount,
-      kubeAccess: grant ? { context: grant.context, file: grant.file } : template?.kubeAccess && (!kubernetes.available || kubernetes.enabled) ? template.kubeAccess : null,
+      kubeAccess: templateKubeAccess(kubernetes, grant, template?.kubeAccess ?? null),
       mode,
       mounts: mountPayload(extras),
     };
@@ -485,8 +493,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       templateKeys={templateKeys}
       memorySummary={memorySummary}
       cpuSummary={cpuSummary}
-      kubeAvailable={kubernetes.available}
-      kubeContext={kubernetes.selected ?? null}
+      kube={kube}
       templateName={template?.name ?? null}
       skillsSummary={skillsSummary}
       mcpSummary={mcpSummary}
@@ -716,7 +723,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 ) : null}
 
                 <Divider />
-                <ExtraFolders drafts={extras} onDrafts={setExtras} compact={layout.compact} />
+                <ExtraFolders
+                  drafts={extras}
+                  onDrafts={setExtras}
+                  compact={layout.compact}
+                  workspace={branches.data ? { mode: effectiveMode, root: branches.data.root, repository: branches.data.repository } : null}
+                />
               </>
             ) : null}
           </Card>
@@ -1026,8 +1038,7 @@ function WorkspaceSummaryCard({
   templateKeys,
   memorySummary,
   cpuSummary,
-  kubeAvailable,
-  kubeContext,
+  kube,
   templateName,
   skillsSummary,
   mcpSummary,
@@ -1053,8 +1064,8 @@ function WorkspaceSummaryCard({
   templateKeys: readonly string[];
   memorySummary: string;
   cpuSummary: string;
-  kubeAvailable: boolean;
-  kubeContext: string | null;
+  /** Kubernetes in words (`kubeLabel`); null when it is off in the settings. */
+  kube: { label: string; tone: "success" | "warning" | "neutral" } | null;
   templateName: string | null;
   skillsSummary: string;
   mcpSummary: string;
@@ -1183,8 +1194,8 @@ function WorkspaceSummaryCard({
       leading: <Icon name="cpu" size={15} color={tokens.mutedForeground} />,
       value: "Isolated microVM",
       description: "Docker Hardened Images (SBX)",
-      badge: kubeAvailable ? (
-        <Badge label={kubeContext ? `K8s: ${kubeContext}` : "K8s: Off"} tone={kubeContext ? "success" : "neutral"} />
+      badge: kube ? (
+        <Badge label={kube.label} tone={kube.tone} />
       ) : undefined,
     },
     {

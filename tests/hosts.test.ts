@@ -1017,6 +1017,7 @@ describe("dashboard", () => {
       ],
       problems: [],
       kubernetes: null,
+      launchNotices: [],
     });
     // Only listing commands: none of them starts a stopped VM.
     expect(calls.map((args) => args[0]).sort()).toEqual(["df", "inspect", "ls"]);
@@ -3441,8 +3442,10 @@ exec "${realGit}" "$@"
         throw new Error("no sign-in here");
       },
     );
-    const details = (await handlers.get("hosts.details")!({ name: "paseo-host-b-0000000b" }, {})) as { problems: string[] };
-    expect(details.problems).toContain("could not set Antigravity's modelProvider");
+    const details = (await handlers.get("hosts.details")!({ name: "paseo-host-b-0000000b" }, {})) as { problems: string[]; launchNotices: string[] };
+    // Apart from the plugin's own problems: the VM writes them.
+    expect(details.launchNotices).toEqual(["could not set Antigravity's modelProvider"]);
+    expect(details.problems).not.toContain("could not set Antigravity's modelProvider");
   });
 
   it("brings nothing up when the plugin unloads during a sign-in", async () => {
