@@ -20,7 +20,7 @@ import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
 import { hostTitle, mountLine } from "../shared/workspace";
 import { DockerSignInSection } from "./docker-signin";
-import { baseName, errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
+import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
 import { HostKubernetesSection } from "./host-kubernetes";

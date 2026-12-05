@@ -19,7 +19,7 @@ import {
 } from "@drungrin/paseo-ui-kit";
 import { useProject, useProjects, useSettings, type PluginScreenProps, type ProjectRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
@@ -98,7 +98,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
-  const create = useCreateHost();
+  // What the creation under way would make this folder's next default, saved once it is made.
+  const choices = useRef<{ repository: string; agents: string[]; mode: WorkspaceMode; mounts: ReturnType<typeof mountPayload> } | null>(null);
+  const create = useCreateHost(() => {
+    const chosen = choices.current;
+    choices.current = null;
+    if (chosen) void remember(chosen.repository, chosen.agents, chosen.mode, chosen.mounts);
+  });
   const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source, true);
@@ -129,7 +135,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     // A sibling worktree remembered as an extra is this folder itself here: left out.
     const root = branches.data?.root;
     setExtras(repository ? mountDrafts((settings.values.hostMounts[repository] ?? []).filter((mount) => mount.path !== root)) : []);
-  }, [repository, settingsReady]);
+  }, [repository, branches.data?.root, settingsReady]);
 
   const projectList = projects
     .map((project) => projectMap[`${project.hostId}:${project.id}`])
@@ -173,8 +179,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     }
   }
 
-  async function remember(agents: string[], workspaceMode: WorkspaceMode, mounts: ReturnType<typeof mountPayload>) {
-    if (!repository || settings.status !== "ready") return;
+  async function remember(repository: string, agents: string[], workspaceMode: WorkspaceMode, mounts: ReturnType<typeof mountPayload>) {
+    if (settings.status !== "ready") return;
     const values = settings.values;
     if (
       values.hostAgents[repository]?.join() === agents.join() &&
@@ -204,6 +210,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     const secrets = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
     const mounts = mountPayload(extras);
+    // Saved only once the server made the host, by `useCreateHost`'s callback, which runs even if this
+    // screen was left. The mode kept is the choice (`mode`), not `effectiveMode`: a folder forced to
+    // Direct opens in Clone again once it can be cloned.
+    choices.current = repository ? { repository, agents: mix, mode, mounts } : null;
     create.mutate(
       {
         source,
@@ -220,8 +230,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       },
       {
         onSuccess: (created) => {
-          // Only a combination the server accepted becomes this folder's next default.
-          void remember(mix, mode, mounts);
           setKeys({});
           setDrafts((current) => withoutTokens(current));
           setConfiguringAgentId(null);
@@ -287,7 +295,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       kubeAvailable={kubernetes.available}
       kubeContext={kubernetes.selected ?? null}
       ready={ready}
-      reason={accessIssue}
+      reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
       pending={create.isPending}
       onConfigureAgent={setConfiguringAgentId}
       onSubmit={submit}
@@ -450,6 +458,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                       </View>
                     </ResponsiveRow>
 
+                    {countPending ? <HelperText>Counting uncommitted changes…</HelperText> : null}
                     {counted.error ? (
                       <Alert tone="warning" title="Could not count uncommitted changes" description={errorMessage(counted.error)} />
                     ) : null}
@@ -591,7 +600,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             agents={selectedAgents}
             advancedSummary={advancedSummary}
             ready={ready}
-            reason={accessIssue}
+            reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
             pending={create.isPending}
             onSubmit={submit}
           />

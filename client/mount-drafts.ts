@@ -73,9 +73,9 @@ export function mountPayload(drafts: readonly MountDraft[]): MountInput[] {
       const raw = draft.target.trim();
       const checked = raw ? checkTarget(raw) : null;
       const target = checked && "target" in checked ? checked.target : raw;
-      const path = draft.path.trim();
-      // A path in the sandbox equal to the folder's is no target: the server keeps none for it either.
-      return { path, ...(target && target !== path ? { target } : {}), ...(draft.readOnly ? { readOnly: true } : {}) };
+      // Sent even when it equals the typed path: for a symlink the server keeps it (it differs from the
+      // real path) and drops it otherwise.
+      return { path: draft.path.trim(), ...(target ? { target } : {}), ...(draft.readOnly ? { readOnly: true } : {}) };
     });
 }
 
@@ -90,6 +90,8 @@ export function recreateMounts(drafts: readonly MountDraft[], recorded: readonly
 
 /** Two lists are the same extra folders (as payloads), for "changed since the record" checks. */
 export function sameMounts(a: readonly MountInput[], b: readonly MountInput[]): boolean {
-  const key = (mounts: readonly MountInput[]) => JSON.stringify(mounts.map((m) => [m.path, m.target ?? "", m.readOnly === true]));
+  // A target equal to the path is the same as none (the server keeps none for it).
+  const key = (mounts: readonly MountInput[]) =>
+    JSON.stringify(mounts.map((m) => [m.path, m.target && m.target !== m.path ? m.target : "", m.readOnly === true]));
   return key(a) === key(b);
 }

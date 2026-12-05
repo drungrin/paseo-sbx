@@ -68,9 +68,10 @@ describe("mount drafts", () => {
     expect(sameMounts(payload, mountPayload([row("/w/libs", "", false), row("/w/api", "/work/api")]))).toBe(false);
   });
 
-  it("drops a path in the sandbox equal to the folder's, as the server does", () => {
-    expect(mountPayload([row("/w/api", "/w/api")])).toEqual([{ path: "/w/api" }]);
-    expect(mountPayload([row("/w/api", "/w/api/")])).toEqual([{ path: "/w/api" }]);
+  it("sends a path in the sandbox equal to the typed one (a symlink's), and counts it as none when comparing", () => {
+    expect(mountPayload([row("/w/api", "/w/api/")])).toEqual([{ path: "/w/api", target: "/w/api" }]);
+    expect(sameMounts([{ path: "/w/api", target: "/w/api" }], [{ path: "/w/api" }])).toBe(true);
+    expect(sameMounts([{ path: "/w/api", target: "/work/api" }], [{ path: "/w/api" }])).toBe(false);
   });
 
   it("sends Recreate's folders only when changed, [] when all were removed", () => {

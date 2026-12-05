@@ -40,7 +40,9 @@ function useSettled<T>(value: T, ms: number): T {
 function WorktreeNotice({ path }: { path: string }) {
   const settled = useSettled(path.trim(), 600);
   const info = useHostBranches(settled.startsWith("/") ? settled : null, true);
-  if (!info.data?.gitDirOutside) return null;
+  // Hidden until the path has settled: a row that moved up after a removal, or one being typed in,
+  // never shows another path's answer.
+  if (settled !== path.trim() || !info.data?.gitDirOutside) return null;
   return (
     <HelperText tone="warning">
       This folder's git data lives outside it (a worktree or submodule): git will not work in it inside the VM unless its repository's git folder is mounted too.
@@ -127,8 +129,7 @@ export function ExtraFolders({
               size="sm"
             />
           </View>
-          {/* Keyed by the path: a row that moves up after a removal does not show the removed row's notice. */}
-          <WorktreeNotice key={draft.path} path={draft.path} />
+          <WorktreeNotice path={draft.path} />
         </View>
       ))}
       {drafts.some((draft) => !draft.readOnly && draft.path.trim() !== "") ? (
