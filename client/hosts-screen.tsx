@@ -19,6 +19,7 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
 import { hostTitle, mountLine } from "../shared/workspace";
+import { lostSignIns } from "./agent-credentials";
 import { DockerSignInSection } from "./docker-signin";
 import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
@@ -27,6 +28,7 @@ import { HostKubernetesSection } from "./host-kubernetes";
 import { HostMcpSection, McpServersSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
 import {
+  useAgentCredentials,
   useCancelHost,
   useHostDetails,
   useHostNetwork,
@@ -408,6 +410,8 @@ function HostDetailView({
   const tokens = useKitTokens();
   const details = useHostDetails(record.name);
   const network = useHostNetwork(record.name);
+  const credentials = useAgentCredentials();
+  const lost = lostSignIns(record.access, credentials.isError ? "failed" : credentials.data);
   const [tab, setTab] = useState<DetailTab>("ports");
   const [templating, setTemplating] = useState(false);
   // Only a working sandbox becomes a template (the server checks it again).
@@ -515,6 +519,9 @@ function HostDetailView({
             <HelperText>No additional folders.</HelperText>
           )}
           {record.gitDir ? <MonoText muted>{`+ ${record.gitDir} · its git folder, read-write`}</MonoText> : null}
+          {record.extraGitDirs.map((dir) => (
+            <MonoText key={dir.path} muted>{`+ ${dir.path} · an extra worktree's git folder, ${dir.readOnly ? "read-only" : "read-write"}`}</MonoText>
+          ))}
           <HelperText>
             {record.template ? `From the template ${record.template.name} (a copy: changes to the template do not change this sandbox).` : "Not from a template."}
           </HelperText>
@@ -542,6 +549,16 @@ function HostDetailView({
             description="Agents without a key at creation stay off. Use Recreate under the Agents tab to enable them with a key."
           />
         ) : null}
+
+        {lost.map(({ name, label }) => (
+          <Alert
+            key={name}
+            tone="warning"
+            title={`${name} has no ${label} sign-in`}
+            description={`${name} was given the instance's ${label} sign-in, and the instance has none now: sign in again under the Secrets tab, or choose another access with Recreate under the Agents tab.`}
+            action={<Button label="Open Secrets" size="sm" variant="secondary" onPress={() => setTab("secrets")} />}
+          />
+        ))}
 
         {newerVersions(record) ? (
           <Alert

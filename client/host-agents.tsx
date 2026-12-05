@@ -57,7 +57,7 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
   function submit() {
     if (!ready || recreate.isPending) return;
     const typed = typedSecrets(mix, keys, modes);
-    const access = accessPayload(mix, known, drafts);
+    const access = accessPayload(mix, known, drafts, record.access);
     const mounts = recreateMounts(extras, record.mounts);
     setConfirmOpen(false);
     recreate.mutate(

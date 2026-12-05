@@ -67,6 +67,9 @@ export async function prepareGuest(
   });
 }
 
+/** A line B's launch writes to stderr with this prefix is a notice for Details (`HostDaemons.notices`). */
+export const NOTICE_PREFIX = "paseo-sbx: ";
+
 /**
  * Antigravity with an endpoint: its kit's startup hook drops `modelProvider` at every VM start when
  * sbx gives it no Google key, and `agy acp` takes no settings, so B's launch sets it back each time.
@@ -75,7 +78,8 @@ const ANTIGRAVITY_GEMINI = [
   'f="$HOME/.gemini/antigravity-cli/settings.json"',
   'mkdir -p "$(dirname "$f")"',
   '{ [ -s "$f" ] || echo "{}" > "$f"; }',
-  '{ jq \'.modelProvider = "gemini"\' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || echo "paseo-sbx: could not set Antigravity\'s modelProvider" >&2',
+  // B starts anyway; the line reaches Details through the supervisor (`NOTICE_PREFIX`).
+  `{ jq '.modelProvider = "gemini"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || echo "${NOTICE_PREFIX}could not set Antigravity's modelProvider to gemini in $f (jq failed): Antigravity may not use its endpoint" >&2`,
 ].join("; ");
 
 export async function readGuestPassword(run: SbxRunner, sandbox: string): Promise<string> {
@@ -166,7 +170,10 @@ export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
  * launch replaces it (`daemonArgs`); the plugin's next start launches them again from the records.
  */
 export class HostDaemons {
-  private readonly wanted = new Map<string, { record: HostRecord; child: ChildProcess | null; failures: number; timer: NodeJS.Timeout | null }>();
+  private readonly wanted = new Map<
+    string,
+    { record: HostRecord; child: ChildProcess | null; failures: number; timer: NodeJS.Timeout | null; notices: string[] }
+  >();
 
   constructor(
     private readonly spawner: Spawner,
@@ -186,7 +193,7 @@ export class HostDaemons {
     this.companion?.start(record);
     const current = this.wanted.get(record.name);
     if (current?.child) return;
-    const entry = current ?? { record, child: null, failures: 0, timer: null };
+    const entry = current ?? { record, child: null, failures: 0, timer: null, notices: [] };
     entry.record = record;
     // A restart may be pending: launching now replaces it, never adds a second B.
     if (entry.timer) {
@@ -195,6 +202,11 @@ export class HostDaemons {
     }
     this.wanted.set(record.name, entry);
     this.launch(record.name);
+  }
+
+  /** What B's latest launch reported with `NOTICE_PREFIX` (a step that failed while B still started). */
+  notices(name: string): string[] {
+    return [...(this.wanted.get(name)?.notices ?? [])];
   }
 
   isRunning(name: string): boolean {
@@ -220,9 +232,21 @@ export class HostDaemons {
     const started = Date.now();
     const child = this.spawner(daemonArgs(entry.record, this.paseoRuntime));
     entry.child = child;
+    entry.notices = [];
     let stderr = "";
+    let partial = "";
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString()).slice(-2000);
+      const text = chunk.toString();
+      stderr = (stderr + text).slice(-2000);
+      const lines = (partial + text).split("\n");
+      partial = lines.pop()!.slice(-2000);
+      for (const line of lines) {
+        const notice = line.startsWith(NOTICE_PREFIX) ? line.slice(NOTICE_PREFIX.length).trim().slice(0, 300) : "";
+        // B's stderr comes from the VM: a few short notices at most.
+        if (!notice || entry.notices.length >= 5 || entry.notices.includes(notice) || this.wanted.get(name) !== entry || entry.child !== child) continue;
+        entry.notices.push(notice);
+        this.log(`${name}: ${notice}`);
+      }
     });
     // A failed spawn (sbx missing from PATH) emits 'error' and maybe no 'close'; a process that ran
     // emits 'close' and maybe 'error' too. Either ends this B once, and an unheard 'error' would be

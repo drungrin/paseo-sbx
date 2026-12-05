@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import http, { type IncomingMessage } from "node:http";
 import net from "node:net";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { accessSummary, derivedAccess, endpointPath, tokenHeader, type AccessEnt
 import { hostRecordSchema, type HostRecord } from "../shared/hosts";
 import { accessAvailability, accessEntries, modesOf, planEndpoint, resolveAccess, type AccessContext } from "../server/hosts/access";
 import { baseUrlOf, guestProviders, piFiles, servicesOf } from "../server/hosts/agents";
-import { daemonArgs } from "../server/hosts/daemon";
+import { daemonArgs, NOTICE_PREFIX } from "../server/hosts/daemon";
 import { CredentialsUnreadable, frontToken, hostCredentialsFile, keepHostSecret, keptToken, readHostCredentials, redact, removeHostCredentials, writeHostCredentials } from "../server/hosts/credentials";
 import { HostFront, injectionGate } from "../server/hosts/host-front";
 import { injectionsOf } from "../server/hosts/kubernetes";
@@ -146,8 +147,8 @@ describe("access per agent", () => {
     );
     const entries = accessEntries(plan, { openai: "oauth" });
     expect(entries).toEqual([
-      { id: "codex", mode: "signin", url: null, auth: null, apiType: null, model: null, token: null, placeholder: null, rule: null },
-      { id: "antigravity", mode: "endpoint", url: "http://127.0.0.1:4000/", auth: null, apiType: null, model: "gemini-x", token: "host", placeholder: null, rule: null },
+      { id: "codex", mode: "signin", url: null, auth: null, apiType: null, model: null, token: null, placeholder: null, rule: null, derived: false },
+      { id: "antigravity", mode: "endpoint", url: "http://127.0.0.1:4000/", auth: null, apiType: null, model: "gemini-x", token: "host", placeholder: null, rule: null, derived: false },
     ]);
     expect(JSON.stringify(entries)).not.toContain(TOKEN);
     expect(accessSummary(entries[1])).toBe("Endpoint · 127.0.0.1:4000 · token kept on this host · model gemini-x");
@@ -188,7 +189,7 @@ describe("old records", () => {
     expect(derivedAccess({ workload: null, gatewayBaseUrl: "http://172.17.0.1:8317/" }).map((entry) => [entry.id, entry.mode])).toEqual([["claude", "gateway"]]);
     expect(derivedAccess({ workload: "w", mix: [{ id: "pi" }] }).map((entry) => entry.mode)).toEqual(["key"]);
     const old = { name: "paseo-host-app-0123abcd", state: "active", workload: "w", mix: [{ id: "claude", ref: "r", version: "1" }], routes: [{ name: "claude", kind: "claude-gateway" }] };
-    expect((upgradeRecord(old) as { access: AccessEntry[] }).access.map((entry) => entry.mode)).toEqual(["gateway"]);
+    expect((upgradeRecord(old) as { access: AccessEntry[] }).access.map((entry) => [entry.mode, entry.derived])).toEqual([["gateway", true]]);
     // A record that has it keeps it as written.
     expect((upgradeRecord({ ...old, access: [] }) as { access: unknown[] }).access).toEqual([]);
   });
@@ -243,6 +244,22 @@ describe("B's endpoints", () => {
     const script = daemonArgs({ ...record, access: [entry("antigravity", {})] }, "/rt").at(-1)!;
     expect(script).toContain(`jq '.modelProvider = "gemini"'`);
     expect(script.indexOf("modelProvider")).toBeLessThan(script.indexOf("exec paseo daemon run"));
+  });
+
+  it("reports a failed modelProvider write as a notice and still starts B", () => {
+    const record = hostRecordSchema.parse({ name: "paseo-host-app-0123abcd", source: "/s", branch: "main", staging: "/st", port: 1, registrationId: null, serverId: null, state: "active", error: null, createdAt: 1, access: [entry("antigravity", {})] });
+    const home = mkdtempSync(join(tmpdir(), "psbx-agy-"));
+    try {
+      const bin = join(home, ".local/bin");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "jq"), "#!/bin/sh\necho 'jq: error' >&2\nexit 5\n", { mode: 0o755 });
+      writeFileSync(join(bin, "paseo"), '#!/bin/sh\n[ "$1 $2" = "daemon run" ] && echo B-started\nexit 0\n', { mode: 0o755 });
+      const ran = spawnSync("sh", ["-c", daemonArgs(record, join(home, "rt")).at(-1)!], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+      expect(ran.stdout.trim()).toBe("B-started");
+      expect(ran.stderr).toContain(`${NOTICE_PREFIX}could not set Antigravity's modelProvider to gemini in ${home}/.gemini/antigravity-cli/settings.json (jq failed)`);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("gives B an endpoint's URL without the slash a bare origin gets", () => {

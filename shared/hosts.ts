@@ -4,7 +4,7 @@ import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
 import { SKILL_NAME_PATTERN } from "./skills";
-import { hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
+import { gitDirMountSchema, hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
 
 /**
  * A sandbox host: one Docker Sandboxes microVM running its own Paseo daemon (host B), registered on
@@ -58,6 +58,12 @@ export const hostRecordSchema = z.object({
    * own path unless an extra folder already mounts it so.
    */
   gitDir: z.string().nullable().default(null),
+  /**
+   * The git folders of extra folders that are worktrees (or submodules), found on this host at
+   * creation or the last Recreate: each mounted at its own path, read-only when every extra that
+   * needs it is. Left out when the workspace, its git folder or an extra already mounts it so.
+   */
+  extraGitDirs: z.array(gitDirMountSchema).default([]),
   /** Host loopback port B is published on. */
   port: z.number().int(),
   /** Connected-host registration on this daemon, once added. */
@@ -393,6 +399,8 @@ export const hostBranchesRpc = defineRpc({
      * (false without it, as the UI before direct mode never asks).
      */
     gitDirOutside: z.boolean(),
+    /** `source` is `root` itself (symlinks followed): an extra there gets that git folder mounted with it. Answered with `folders` only. */
+    top: z.boolean().default(false),
     /** Its settings key (`repositoryKey`): where the agents last chosen for it are kept. */
     repository: z.string(),
     current: z.string().nullable(),

@@ -12,9 +12,10 @@ import {
   withoutTokens,
   type AccessDraft,
 } from "../client/agent-access";
-import { badKey, keyServices, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { badKey, keyServices, lostSignIns, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine } from "../client/format";
-import { accessEntrySchema, type AccessMode } from "../shared/access";
+import { templateRecorded } from "../client/library";
+import { accessEntrySchema, derivedAccess, type AccessEntry, type AccessMode } from "../shared/access";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
 
 const claude = catalogAgent("claude")!;
@@ -166,13 +167,52 @@ describe("Recreate's access", () => {
     expect(draftSummary(codex, other.codex, recorded[1])).toBe("Endpoint · 127.0.0.1:28741 · token kept on this host · model m-1");
   });
 
-  it("tells in Details that an old Codex record's API key may be the ChatGPT sign-in", () => {
-    const line = hostAgentsLine({
-      workload: WORKLOAD.ref,
-      mix: [{ id: "codex", ref: codex.ref, version: codex.version }],
-      agents: [{ id: "codex", enabled: true, reason: null }],
-      access: [accessEntrySchema.parse({ id: "codex", mode: "key" })],
+  it("tells in Details that an old Codex record's API key may be the ChatGPT sign-in, and only an old one's", () => {
+    const line = (access: AccessEntry) =>
+      hostAgentsLine({
+        workload: WORKLOAD.ref,
+        mix: [{ id: "codex", ref: codex.ref, version: codex.version }],
+        agents: [{ id: "codex", enabled: true, reason: null }],
+        access: [access],
+      });
+    const [old] = derivedAccess({ workload: WORKLOAD.ref, mix: [{ id: "codex" }] });
+    expect(line(old!)).toBe(`Codex ${codex.version} · on · API key (or the ChatGPT sign-in, if recorded before endpoints)`);
+    // Kept unmarked by an earlier release (a Start rewrote it): still told.
+    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key" }))).toMatch(/or the ChatGPT sign-in/);
+    // Written by this release: what B was given.
+    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key", derived: false }))).toBe(`Codex ${codex.version} · on · API key`);
+  });
+
+  it("sends no Codex key when the instance's sign-ins are unknown: an old record's key may be the sign-in", () => {
+    const drafts = preloadDrafts(derivedAccess({ workload: WORKLOAD.ref, mix: [{ id: "codex" }, { id: "pi" }] }));
+    expect(accessPayload(["codex", "pi"], "failed", drafts)).toEqual({ pi: { mode: "key" } });
+    expect(accessPayload(["codex", "pi"], { ...(instance as Listed), signIns: null }, drafts)).toEqual({ pi: { mode: "key" } });
+    // Known and without the sign-in, the key goes as chosen.
+    expect(accessPayload(["codex"], instance, drafts)).toEqual({ codex: { mode: "key" } });
+    // Over a recorded endpoint, which the server's default would keep, the key chosen goes.
+    const endpointRecord = [accessEntrySchema.parse({ id: "codex", mode: "endpoint", url: "http://127.0.0.1:4000/v1", token: "host" })];
+    const keyed = { codex: blankDraft("key") };
+    expect(accessPayload(["codex"], "failed", keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
+    expect(accessPayload(["codex"], { ...(instance as Listed), signIns: null }, keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
+    // So over a template's endpoint or sign-in, which the server would fill in for an agent left out.
+    const template = (mode: "endpoint" | "signin") => ({
+      access: [{ id: "codex", mode, url: mode === "endpoint" ? "http://127.0.0.1:4000/v1" : null, auth: null, apiType: null, model: null, token: mode === "endpoint" ? ("host" as const) : null }],
+      credentials: [],
     });
-    expect(line).toBe(`Codex ${codex.version} · on · API key (or the ChatGPT sign-in, if recorded before endpoints)`);
+    expect(accessPayload(["codex"], "failed", keyed, templateRecorded(template("endpoint")))).toEqual({ codex: { mode: "key" } });
+    expect(accessPayload(["codex"], "failed", keyed, templateRecorded(template("signin")))).toEqual({ codex: { mode: "key" } });
+  });
+});
+
+describe("a sign-in gone from the instance", () => {
+  const access = [accessEntrySchema.parse({ id: "codex", mode: "signin" }), accessEntrySchema.parse({ id: "claude", mode: "gateway" })];
+
+  it("names an agent recorded with the sign-in once the instance has none, and nothing while unknown", () => {
+    expect(lostSignIns(access, instance)).toEqual([{ name: "Codex", label: "ChatGPT" }]);
+    expect(lostSignIns(access, credentials([], { signIns: ["openai"] }))).toEqual([]);
+    expect(lostSignIns([accessEntrySchema.parse({ id: "codex", mode: "key" })], instance)).toEqual([]);
+    expect(lostSignIns(access, credentials([], { signIns: null }))).toEqual([]);
+    expect(lostSignIns(access, "failed")).toEqual([]);
+    expect(lostSignIns(access, undefined)).toEqual([]);
   });
 });

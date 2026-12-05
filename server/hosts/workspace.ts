@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
-import { checkTarget, GUEST_SKILL_DIRS, isInside, overlaps, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
+import { checkTarget, GUEST_SKILL_DIRS, isInside, overlaps, type GitDirMount, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { RequestedMount } from "./mounts";
 import type { HostPaths } from "./paths";
 import type { SourceInfo } from "./staging";
@@ -156,6 +156,34 @@ export interface PlannedMounts {
   mounts: HostMount[];
   /** The workspace's external git folder to mount read-write at its own path: null when there is none, or an extra already does. */
   gitDir: string | null;
+  /** The git folders of the extras that are worktrees, to mount at their own paths (none already mounted so). */
+  extraGitDirs: GitDirMount[];
+}
+
+/**
+ * The extras that are the top of a worktree (or submodule) whose git folder lies outside it, each
+ * (canonical) with that git folder, which git in the VM needs at its own path. An extra git cannot
+ * read, or whose git folder does not name it back (`checkLinked`), goes without: it is mounted as
+ * before, git not working in it, and `planMounts` refuses what is wrong with the folder itself.
+ */
+export async function worktreeGitDirs(mounts: readonly MountInput[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  for (const mount of mounts) {
+    let real: string;
+    try {
+      real = realpathSync(mount.path);
+    } catch {
+      continue;
+    }
+    try {
+      const info = await inspectFolder(real);
+      if (info.git && info.root === real && info.gitDir) found.set(real, info.gitDir);
+    } catch (error) {
+      // Not mounting a git folder is what an extra got before: never a reason to refuse it.
+      console.warn(`[paseo-sbx] ${real}: its worktree's git folder is not mounted: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  return found;
 }
 
 /**
@@ -173,6 +201,8 @@ export function planMounts(input: {
   gitDir: string | null;
   mounts: readonly MountInput[];
   paths: HostPaths;
+  /** `worktreeGitDirs` of the mounts. */
+  worktrees?: ReadonlyMap<string, string>;
 }): PlannedMounts {
   const { mode, primary, gitDir, paths } = input;
   const stateRoot = canonicalPath(paths.root);
@@ -220,7 +250,56 @@ export function planMounts(input: {
     planned.push({ path: real, target, readOnly: mount.readOnly ?? false });
   }
   const covered = gitDir !== null && planned.some((mount) => !mount.readOnly && mount.target === null && isInside(gitDir, mount.path));
-  return { mounts: planned, gitDir: covered ? null : gitDir };
+  return { mounts: planned, gitDir: covered ? null : gitDir, extraGitDirs: plannedGitDirs(input, planned, targets, stateRoot) };
+}
+
+/**
+ * The extras' worktree git folders (`planMounts`): one mount each, read-only when every extra that
+ * needs it is, left out when the VM already has it at its own path, writable if needed (the
+ * workspace in direct mode, its git folder, an extra holding it). In clone mode one inside the
+ * workspace folder is left out too: the VM never reaches that repository, so git does not work in
+ * that worktree. Any other overlap with what the VM mounts is refused, as for an extra.
+ */
+function plannedGitDirs(
+  input: { mode: WorkspaceMode; primary: string; gitDir: string | null; paths: HostPaths; worktrees?: ReadonlyMap<string, string> },
+  planned: readonly HostMount[],
+  targets: readonly { at: string; path: string }[],
+  stateRoot: string,
+): GitDirMount[] {
+  const { mode, primary, gitDir, paths, worktrees } = input;
+  const dirs: GitDirMount[] = [];
+  for (const mount of planned) {
+    const dir = worktrees?.get(mount.path);
+    if (!dir || dirs.some((other) => other.path === dir)) continue;
+    const readOnly = planned.every((other) => worktrees!.get(other.path) !== dir || other.readOnly);
+    if (dir === gitDir || (mode === "direct" && isInside(dir, primary))) continue;
+    const holder = planned.find((other) => other.target === null && isInside(dir, other.path));
+    if (holder && (!holder.readOnly || readOnly)) continue;
+    // Inside an extra mounted read-only while a writable worktree needs it: left out, as before this
+    // was mounted (git in that worktree cannot write), rather than refusing extras that were accepted.
+    if (holder) {
+      console.warn(`[paseo-sbx] ${mount.path}: its repository's git folder ${dir} stays read-only, inside the read-only extra ${holder.path}`);
+      continue;
+    }
+    if (mode === "clone" && isInside(dir, primary)) continue;
+    const why = (problem: string) => new Error(`${mount.path} is a worktree whose repository's git folder ${dir}, mounted with it, ${problem}`);
+    try {
+      checkFolder(dir, paths);
+    } catch (error) {
+      throw why(`cannot be mounted: ${error instanceof Error ? error.message : error}`);
+    }
+    const checked = checkTarget(dir);
+    if ("error" in checked) throw why(`cannot be mounted at its own path, which ${checked.error}`);
+    if (overlaps(dir, primary)) throw why(`holds the workspace folder ${primary}`);
+    if (overlaps(dir, stateRoot)) throw why(`overlaps the plugin's state ${stateRoot}`);
+    if (gitDir !== null && overlaps(dir, gitDir)) throw why(`overlaps the workspace's git folder ${gitDir}`);
+    const other = targets.find((target) => overlaps(target.at, dir));
+    if (other) throw why(`overlaps ${other.at}, where ${other.path} is mounted${planned.find((m) => (m.target ?? m.path) === other.at)?.readOnly ? " read-only" : ""}`);
+    const nested = dirs.find((earlier) => overlaps(earlier.path, dir));
+    if (nested) throw why(`overlaps ${nested.path}, another worktree's git folder`);
+    dirs.push({ path: dir, readOnly });
+  }
+  return dirs;
 }
 
 /** A recorded extra as `planMounts` takes it again (Recreate). */
@@ -238,6 +317,7 @@ export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: 
     primary,
     ...planned.mounts.map((mount) => [mount.path, ...(mount.target ? [mount.target] : []), ...(mount.readOnly ? ["ro"] : [])].join(":")),
     ...(planned.gitDir ? [planned.gitDir] : []),
+    ...planned.extraGitDirs.map((dir) => (dir.readOnly ? `${dir.path}:ro` : dir.path)),
     `${runtime}:ro`,
     ...GUEST_SKILL_DIRS.map((dir) => `${skills}:${dir}:ro`),
   ];
@@ -253,6 +333,7 @@ export function requestedMounts(mode: WorkspaceMode, primary: string, planned: P
     ...(mode === "direct" ? [{ path: primary, target: null, readOnly: false }] : []),
     ...planned.mounts,
     ...(planned.gitDir ? [{ path: planned.gitDir, target: null, readOnly: false }] : []),
+    ...planned.extraGitDirs.map((dir) => ({ path: dir.path, target: null, readOnly: dir.readOnly })),
     { path: runtime, target: null, readOnly: true },
     ...GUEST_SKILL_DIRS.map((dir) => ({ path: skills, target: dir, readOnly: true })),
   ];
@@ -271,11 +352,13 @@ export interface MissingFolder {
  * leading elsewhere (each was recorded canonical: a path that resolves elsewhere now was swapped
  * for a symlink, which the VM can do through a writable extra holding it).
  */
-export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir">): MissingFolder[] {
+export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir"> & { extraGitDirs?: readonly GitDirMount[] }): MissingFolder[] {
   const folders: { path: string; what: string; extra: boolean }[] = [
     ...(record.mode === "direct" ? [{ path: record.source, what: "its workspace folder", extra: false }] : []),
     ...record.mounts.map((mount) => ({ path: mount.path, what: "an extra folder", extra: true })),
     ...(record.gitDir ? [{ path: record.gitDir, what: "its repository's git folder", extra: false }] : []),
+    // Recreate, with the same extras, goes without it once it is gone (git then not working in that worktree).
+    ...(record.extraGitDirs ?? []).map((dir) => ({ path: dir.path, what: "the git folder of an extra worktree, which Recreate leaves out once gone", extra: true })),
   ];
   return folders.flatMap(({ path, what, extra }) => {
     const wrong = folderProblem(path);

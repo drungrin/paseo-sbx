@@ -9,7 +9,7 @@ import {
   type EndpointAuth,
   type PiApiType,
 } from "../shared/access";
-import { catalogAgent, type CatalogAgent } from "../shared/catalog";
+import { catalogAgent, signInOf, type CatalogAgent } from "../shared/catalog";
 import { NETWORK_RULE } from "../shared/settings";
 import type { AgentCredentials } from "./agent-credentials";
 
@@ -190,7 +190,12 @@ export function accessProblem(
  * The `access` map sent with Create or Recreate: each chosen agent's mode and, for an endpoint, what
  * was typed (trimmed). An agent left out gets the server's default.
  */
-export function accessPayload(mix: readonly string[], credentials: AgentCredentials | undefined, drafts: AccessDrafts): Record<string, AccessInput> {
+export function accessPayload(
+  mix: readonly string[],
+  credentials: AgentCredentials | undefined,
+  drafts: AccessDrafts,
+  recorded: readonly Pick<AccessEntry, "id" | "mode">[] = [],
+): Record<string, AccessInput> {
   const access: Record<string, AccessInput> = {};
   for (const id of mix) {
     const agent = catalogAgent(id);
@@ -199,6 +204,14 @@ export function accessPayload(mix: readonly string[], credentials: AgentCredenti
     // The instance's modes could not be checked: a mode the draft does not ask for (a recorded gateway
     // or sign-in it cannot offer) is left to the server's default rather than sent as a key.
     if (credentials === "failed" && drafts[id]?.mode !== mode) continue;
+    // Nor is a key sent for an agent with a sign-in when the instance's sign-ins are unknown: the server
+    // would refuse a key the sign-in overrides (an old Codex record reads as `key` even when sbx gave it
+    // the sign-in), and its default is that same key without the check. Only then: over another
+    // recorded mode (a host's endpoint, a template's endpoint or sign-in), which the server's default
+    // would keep, the key chosen goes, for the server to check.
+    const unknown = typeof credentials !== "object" || credentials.signIns == null;
+    const before = recorded.find((entry) => entry.id === id)?.mode;
+    if (mode === "key" && signInOf(agent) && unknown && (before === undefined || before === "key")) continue;
     if (mode !== "endpoint") {
       access[id] = { mode };
       continue;

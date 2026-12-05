@@ -57,9 +57,9 @@ export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "ag
       const state = record.agents.find((agent) => agent.id === entry.id);
       const status = !state ? "" : state.enabled ? " · on" : ` · off: ${state.reason ?? "no credential"}`;
       const access = record.access?.find((item) => item.id === entry.id);
-      // Records from before access was kept read as `key` even when sbx gave Codex the sign-in, and a
-      // record does not tell them apart from a newer one: the note goes on every Codex `key`.
-      const before = access?.id === "codex" && access.mode === "key" ? " (or the ChatGPT sign-in, if recorded before endpoints)" : "";
+      // Records from before access was kept read as `key` even when sbx gave Codex the sign-in, and an
+      // earlier release kept that entry unmarked: only one this release wrote (`derived: false`) is sure.
+      const before = access?.id === "codex" && access.mode === "key" && access.derived !== false ? " (or the ChatGPT sign-in, if recorded before endpoints)" : "";
       return `${name} ${entry.version}${status}${access ? ` · ${accessSummary(access)}${before}` : ""}`;
     })
     .join("\n");

@@ -101,6 +101,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
     mounts: [],
     gitDir: null,
+    extraGitDirs: [],
     port: 40123,
     workload: null,
     mix: [],
@@ -1339,6 +1340,28 @@ describe("B", () => {
     daemons.stopAll();
   });
 
+  it("keeps what B's launch reports as notices, for Details, until it launches again", () => {
+    vi.useFakeTimers();
+    const children: (EventEmitter & { stderr: EventEmitter })[] = [];
+    const logged: string[] = [];
+    const daemons = new HostDaemons(fakeSpawner(children as EventEmitter[]), "/l", (message) => logged.push(message));
+    daemons.start(record());
+    children[0].stderr.emit("data", Buffer.from("starting\npaseo-sbx: could not set "));
+    children[0].stderr.emit("data", Buffer.from("it\npaseo-sbx: could not set it\nother\n"));
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual(["could not set it"]);
+    expect(logged).toEqual(["paseo-host-app-0123abcd: could not set it"]);
+    // B's stderr comes from the VM: five short notices at most.
+    children[0].stderr.emit("data", Buffer.from(`${Array.from({ length: 10 }, (_, n) => `paseo-sbx: ${n} ${"x".repeat(400)}`).join("\n")}\n`));
+    expect(daemons.notices("paseo-host-app-0123abcd")).toHaveLength(5);
+    expect(Math.max(...daemons.notices("paseo-host-app-0123abcd").map((notice) => notice.length))).toBe(300);
+    children[0].emit("close", 1);
+    vi.advanceTimersByTime(1000);
+    expect(children).toHaveLength(2);
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual([]);
+    daemons.stopAll();
+    expect(daemons.notices("paseo-host-app-0123abcd")).toEqual([]);
+  });
+
   it("launches no B while the instance is not secured, whoever asks", () => {
     const children: EventEmitter[] = [];
     let secured = false;
@@ -1465,7 +1488,7 @@ describe("provisioning", () => {
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   /** The front keys written into the VM, in order. */
   let frontKeys: string[];
-  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
+  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean; notices: (name: string) => string[] };
   let deps: HostDeps;
   let kubeSettings: KubernetesSettings;
 
@@ -1553,7 +1576,7 @@ describe("provisioning", () => {
       },
     };
     hostsApi = fakeHosts as unknown as typeof hostsApi;
-    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false };
+    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false, notices: () => [] };
     deps = {
       paths,
       run,
@@ -1785,6 +1808,18 @@ describe("provisioning", () => {
       });
       expect([...inputs.values()].join("\n")).not.toContain(TOKEN);
       expect(calls.some((args) => args[0] === "secret")).toBe(false);
+      // Recreate asks for no token: the new VM gets the same front route with its own new key, the
+      // front still adds the token kept on this host, and the VM never sees it.
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+      const again = await recreateHost(deps, hostsApi, name, { agents: ["antigravity"] });
+      expect(again.front?.port).toBe(41235);
+      expect(again.access[0]).toMatchObject({ mode: "endpoint", url: "http://127.0.0.1:4000/", token: "host" });
+      const newKey = frontKeys.at(-1)!.trim();
+      expect(newKey).not.toBe(key);
+      expect(guestConfig?.agents?.providers.antigravity).toEqual({ enabled: true, env: { GOOGLE_GEMINI_BASE_URL: "http://host.docker.internal:41235/r/antigravity", GEMINI_API_KEY: newKey } });
+      expect(frontToken(paths, name, "antigravity", "http://127.0.0.1:4000/")).toBe(TOKEN);
+      expect([...inputs.values()].join("\n")).not.toContain(TOKEN);
       await removeHost(deps, hostsApi, name);
       expect(existsSync(file)).toBe(false);
     });
@@ -2740,6 +2775,8 @@ exec "${realGit}" "$@"
       );
       const failed = readRecord(paths, before.name)!;
       expect(failed).toMatchObject({ state: "failed", registrationId: null, serverId: null, step: null, recreating: true });
+      // Its access was written before sbx said how Codex is given: not marked as what B got.
+      expect(failed.access.map((entry) => [entry.id, entry.mode, entry.derived])).toEqual([["codex", "key", undefined]]);
       expect(existsSync(before.staging!)).toBe(true);
       expect(gitRun(before.staging!, "rev-parse", "main")).toBe(gitRun(vm, "rev-parse", "HEAD"));
       // Its new secret went again with the undo.
@@ -2749,6 +2786,7 @@ exec "${realGit}" "$@"
       listed = [];
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
       expect(after).toMatchObject({ state: "active", error: null, memoryMiB: 4096, cpus: 2, recreating: false });
+      expect(after.access.map((entry) => entry.derived)).toEqual([false]);
     });
 
     it("undoes a Recreate cancelled while its VM is made, and refuses Remove meanwhile", async () => {
@@ -3391,6 +3429,22 @@ exec "${realGit}" "$@"
     await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
   });
 
+  it("shows in Details what B's launch reported", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    daemons.notices = (name) => (name === "paseo-host-b-0000000b" ? ["could not set Antigravity's modelProvider"] : []);
+    const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+    registerHostHandlers(
+      { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,
+      deps,
+      new HostObserver(deps, async () => 30),
+      () => {
+        throw new Error("no sign-in here");
+      },
+    );
+    const details = (await handlers.get("hosts.details")!({ name: "paseo-host-b-0000000b" }, {})) as { problems: string[] };
+    expect(details.problems).toContain("could not set Antigravity's modelProvider");
+  });
+
   it("brings nothing up when the plugin unloads during a sign-in", async () => {
     const base = deps.run;
     deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
@@ -3735,6 +3789,27 @@ exec "${realGit}" "$@"
       expect(readRecord(paths, name)).toMatchObject({ state: "active", error: null });
     });
 
+    it("mounts the git folder of an extra that is a worktree, with its mode, and finds it again on Recreate", async () => {
+      const worktree = join(root, "lone-wt");
+      gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
+      const gitDir = join(lone, ".git");
+      inspectMounts = [own(multi), own(worktree, true), own(gitDir, true), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: multi, mode: "direct", mounts: [{ path: worktree, readOnly: true }] });
+      expect(beforeSkills(createArgs()).slice(-4)).toEqual([multi, `${worktree}:ro`, `${gitDir}:ro`, `${paths.paseoRuntime}:ro`]);
+      expect(created.record).toMatchObject({ gitDir: null, extraGitDirs: [{ path: gitDir, readOnly: true }] });
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" && args[1] === "--json" ? ok("[]") : base(args, options));
+      // Writable now: its git folder too. Without the worktree: no git folder.
+      inspectMounts = [own(multi), own(worktree), own(gitDir), runtimeMount()];
+      const writable = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mounts: [{ path: worktree }] });
+      expect(beforeSkills(createArgs()).slice(-4)).toEqual([multi, worktree, gitDir, `${paths.paseoRuntime}:ro`]);
+      expect(writable.extraGitDirs).toEqual([{ path: gitDir, readOnly: false }]);
+      inspectMounts = [own(multi), own(libs), runtimeMount()];
+      const without = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mounts: [{ path: libs }] });
+      expect(beforeSkills(createArgs()).slice(-3)).toEqual([multi, libs, `${paths.paseoRuntime}:ro`]);
+      expect(without.extraGitDirs).toEqual([]);
+    });
+
     it("refuses to start a host whose folder is gone, naming it, before B or the VM", async () => {
       const name = "paseo-host-multi-0000000c";
       const gone = join(root, "gone");
@@ -3844,6 +3919,7 @@ exec "${realGit}" "$@"
         root: multi,
         git: false,
         gitDirOutside: false,
+        top: true,
         repository: `dir:${multi}`,
         current: null,
         branches: [],
@@ -3855,7 +3931,12 @@ exec "${realGit}" "$@"
       await expect(branches({ source: fresh }, {})).rejects.toThrow(/has no commit yet/);
       expect(await branches({ source: fresh, folders: true }, {})).toMatchObject({ git: true, branches: [], current: "main" });
       gitRun(lone, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
-      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, current: "wt" });
+      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, top: true, current: "wt" });
+      // Its top reached through a symlink is its top; a folder inside it is not.
+      symlinkSync(join(root, "lone-wt"), join(root, "lone-link"));
+      mkdirSync(join(root, "lone-wt", "sub"));
+      expect(await branches({ source: join(root, "lone-link"), folders: true }, {})).toMatchObject({ gitDirOutside: true, top: true });
+      expect(await branches({ source: join(root, "lone-wt", "sub"), folders: true }, {})).toMatchObject({ gitDirOutside: true, top: false });
       // Without `folders` (the UI before direct mode) nothing more is asked of git.
       expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: false, current: "wt" });
       expect(await branches({ source: repo }, {})).toMatchObject({ git: true, gitDirOutside: false, branches: ["main"], current: "main" });
