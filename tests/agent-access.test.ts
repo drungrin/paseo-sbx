@@ -176,7 +176,10 @@ describe("Recreate's access", () => {
       });
     const [old] = derivedAccess({ workload: WORKLOAD.ref, mix: [{ id: "codex" }] });
     expect(line(old!)).toBe(`Codex ${codex.version} · on · API key (or the ChatGPT sign-in, if recorded before endpoints)`);
-    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key" }))).toBe(`Codex ${codex.version} · on · API key`);
+    // Kept unmarked by an earlier release (a Start rewrote it): still told.
+    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key" }))).toMatch(/or the ChatGPT sign-in/);
+    // Written by this release: what B was given.
+    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key", derived: false }))).toBe(`Codex ${codex.version} · on · API key`);
   });
 
   it("sends no Codex key when the instance's sign-ins are unknown: an old record's key may be the sign-in", () => {
@@ -185,6 +188,11 @@ describe("Recreate's access", () => {
     expect(accessPayload(["codex", "pi"], { ...(instance as Listed), signIns: null }, drafts)).toEqual({ pi: { mode: "key" } });
     // Known and without the sign-in, the key goes as chosen.
     expect(accessPayload(["codex"], instance, drafts)).toEqual({ codex: { mode: "key" } });
+    // Over a recorded endpoint, which the server's default would keep, the key chosen goes.
+    const endpointRecord = [accessEntrySchema.parse({ id: "codex", mode: "endpoint", url: "http://127.0.0.1:4000/v1", token: "host" })];
+    const keyed = { codex: blankDraft("key") };
+    expect(accessPayload(["codex"], "failed", keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
+    expect(accessPayload(["codex"], { ...(instance as Listed), signIns: null }, keyed, endpointRecord)).toEqual({ codex: { mode: "key" } });
   });
 });
 

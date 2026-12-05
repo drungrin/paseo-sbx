@@ -3912,6 +3912,7 @@ exec "${realGit}" "$@"
         root: multi,
         git: false,
         gitDirOutside: false,
+        top: true,
         repository: `dir:${multi}`,
         current: null,
         branches: [],
@@ -3923,7 +3924,12 @@ exec "${realGit}" "$@"
       await expect(branches({ source: fresh }, {})).rejects.toThrow(/has no commit yet/);
       expect(await branches({ source: fresh, folders: true }, {})).toMatchObject({ git: true, branches: [], current: "main" });
       gitRun(lone, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
-      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, current: "wt" });
+      expect(await branches({ source: join(root, "lone-wt"), folders: true }, {})).toMatchObject({ git: true, gitDirOutside: true, top: true, current: "wt" });
+      // Its top reached through a symlink is its top; a folder inside it is not.
+      symlinkSync(join(root, "lone-wt"), join(root, "lone-link"));
+      mkdirSync(join(root, "lone-wt", "sub"));
+      expect(await branches({ source: join(root, "lone-link"), folders: true }, {})).toMatchObject({ gitDirOutside: true, top: true });
+      expect(await branches({ source: join(root, "lone-wt", "sub"), folders: true }, {})).toMatchObject({ gitDirOutside: true, top: false });
       // Without `folders` (the UI before direct mode) nothing more is asked of git.
       expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: false, current: "wt" });
       expect(await branches({ source: repo }, {})).toMatchObject({ git: true, gitDirOutside: false, branches: ["main"], current: "main" });

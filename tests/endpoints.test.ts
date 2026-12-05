@@ -147,8 +147,8 @@ describe("access per agent", () => {
     );
     const entries = accessEntries(plan, { openai: "oauth" });
     expect(entries).toEqual([
-      { id: "codex", mode: "signin", url: null, auth: null, apiType: null, model: null, token: null, placeholder: null, rule: null },
-      { id: "antigravity", mode: "endpoint", url: "http://127.0.0.1:4000/", auth: null, apiType: null, model: "gemini-x", token: "host", placeholder: null, rule: null },
+      { id: "codex", mode: "signin", url: null, auth: null, apiType: null, model: null, token: null, placeholder: null, rule: null, derived: false },
+      { id: "antigravity", mode: "endpoint", url: "http://127.0.0.1:4000/", auth: null, apiType: null, model: "gemini-x", token: "host", placeholder: null, rule: null, derived: false },
     ]);
     expect(JSON.stringify(entries)).not.toContain(TOKEN);
     expect(accessSummary(entries[1])).toBe("Endpoint · 127.0.0.1:4000 · token kept on this host · model gemini-x");

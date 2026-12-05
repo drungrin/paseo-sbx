@@ -399,6 +399,8 @@ export const hostBranchesRpc = defineRpc({
      * (false without it, as the UI before direct mode never asks).
      */
     gitDirOutside: z.boolean(),
+    /** `source` is `root` itself (symlinks followed): an extra there gets that git folder mounted with it. Answered with `folders` only. */
+    top: z.boolean().default(false),
     /** Its settings key (`repositoryKey`): where the agents last chosen for it are kept. */
     repository: z.string(),
     current: z.string().nullable(),

@@ -69,7 +69,11 @@ export const accessEntrySchema = z.object({
   placeholder: z.string().nullable().default(null),
   /** The network rule the endpoint needs (`host:port`), sbx path only: the front's own rule covers the other. */
   rule: z.string().nullable().default(null),
-  /** Worked out on read for a record from before per-agent access (`derivedAccess`), not what B was given. */
+  /**
+   * False: what B was given, written from this release on (`accessEntries`). True: worked out for a
+   * record from before per-agent access (`derivedAccess`). Missing: written by an earlier release,
+   * which may have kept a worked-out entry as it was.
+   */
   derived: z.boolean().optional(),
 });
 export type AccessEntry = z.infer<typeof accessEntrySchema>;

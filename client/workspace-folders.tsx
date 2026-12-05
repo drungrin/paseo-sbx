@@ -47,7 +47,7 @@ function WorktreeNotice({ path }: { path: string }) {
   // Hidden until the path has settled: a row that moved up after a removal, or one being typed in,
   // never shows another path's answer.
   if (settled !== path.trim() || !info.data?.gitDirOutside) return null;
-  if (info.data.root !== settled.replace(/\/+$/, "")) {
+  if (!info.data.top) {
     return (
       <HelperText tone="warning">
         {`This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Add its top folder, ${info.data.root}, to have its git folder mounted with it.`}

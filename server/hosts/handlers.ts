@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -169,6 +170,7 @@ export function registerHostHandlers(
       root: info.root,
       git: info.git,
       gitDirOutside: "gitDir" in info ? info.gitDir !== null : false,
+      top: Boolean(folders) && info.root === realpathSync(source),
       repository: await repositoryKey(info.root),
       current: info.branch,
       branches,

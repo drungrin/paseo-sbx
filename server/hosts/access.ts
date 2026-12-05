@@ -194,6 +194,7 @@ export function accessEntries(plan: readonly AgentAccess[], modes: Readonly<Reco
     return accessEntrySchema.parse({
       id: agent.id,
       mode: given,
+      derived: false,
       ...(endpoint
         ? {
             url: endpoint.url.toString(),

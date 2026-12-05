@@ -190,7 +190,12 @@ export function accessProblem(
  * The `access` map sent with Create or Recreate: each chosen agent's mode and, for an endpoint, what
  * was typed (trimmed). An agent left out gets the server's default.
  */
-export function accessPayload(mix: readonly string[], credentials: AgentCredentials | undefined, drafts: AccessDrafts): Record<string, AccessInput> {
+export function accessPayload(
+  mix: readonly string[],
+  credentials: AgentCredentials | undefined,
+  drafts: AccessDrafts,
+  recorded: readonly Pick<AccessEntry, "id" | "mode">[] = [],
+): Record<string, AccessInput> {
   const access: Record<string, AccessInput> = {};
   for (const id of mix) {
     const agent = catalogAgent(id);
@@ -201,8 +206,10 @@ export function accessPayload(mix: readonly string[], credentials: AgentCredenti
     if (credentials === "failed" && drafts[id]?.mode !== mode) continue;
     // Nor is a key sent for an agent with a sign-in when the instance's sign-ins are unknown: the server
     // would refuse a key the sign-in overrides (an old Codex record reads as `key` even when sbx gave it
-    // the sign-in), and its default is that same key without the check.
-    if (mode === "key" && signInOf(agent) && (typeof credentials !== "object" || credentials.signIns == null)) continue;
+    // the sign-in), and its default is that same key without the check. Not over a recorded endpoint,
+    // which the server's default would keep: the key chosen goes, for the server to check.
+    const unknown = typeof credentials !== "object" || credentials.signIns == null;
+    if (mode === "key" && signInOf(agent) && unknown && recorded.find((entry) => entry.id === id)?.mode !== "endpoint") continue;
     if (mode !== "endpoint") {
       access[id] = { mode };
       continue;
