@@ -19,7 +19,7 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
 import { DockerSignInSection } from "./docker-signin";
-import { baseName, errorMessage, formatMiB, formatSize, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
+import { baseName, errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
 import { HostKubernetesSection } from "./host-kubernetes";
@@ -519,7 +519,7 @@ function HostDetailView({
 
         {record.kube && record.kubeAccess ? <KubernetesSummary record={record} view={data?.kubernetes ?? null} /> : null}
         {record.front && !(record.kube && record.kubeAccess) && data?.kubernetes?.state === "failed" ? (
-          <Alert tone="warning" title="Host front issue" description={`Claude's gateway does not reach this sandbox: ${data.kubernetes.error ?? "the host front failed"}`} />
+          <Alert tone="warning" title="Host front issue" description={`${frontRoutesLine(record)} cannot reach this sandbox: ${data.kubernetes.error ?? "the host front failed"}`} />
         ) : null}
         {record.error ? <Alert tone="destructive" title="Host error" description={record.error} /> : null}
         {(data?.problems ?? []).map((problem) => (

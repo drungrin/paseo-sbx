@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { HostRecord, KubeAccess, KubeContextView, KubeSelection, KubernetesView } from "../../shared/hosts";
 import type { KubernetesSettings } from "../../shared/settings";
 import { GUEST_KUBECONFIG } from "../../shared/kubernetes";
+import { tokenHeader } from "../../shared/access";
+import { readEndpointToken } from "./endpoint-tokens";
 import type { Gateway } from "./gateway";
 import { KubeCredentials } from "./kube-credentials";
 import { askCluster, HostFront, type Injection } from "./host-front";
@@ -13,7 +15,8 @@ import { readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /**
- * Each sandbox host made with the Claude gateway or Kubernetes has a front on this host's loopback
+ * Each sandbox host made with the Claude gateway, an agent endpoint over plain HTTP, an IP or
+ * loopback, or Kubernetes has a front on this host's loopback
  * (`host-front.ts`) that its VM, and only its VM, reaches through sbx's proxy. sbx 0.55 and later
  * substitute credentials only over HTTPS, so the VM holds a random front key of its own, usable only
  * from this host's loopback for this one sandbox; the real credentials stay here.
@@ -24,7 +27,8 @@ import { sbxOk, type SbxRunner } from "./sbx";
  * - The front runs while the host's B does (`HostFronts`, started and stopped with it). Each time it
  *   starts, and when the Kubernetes settings change, it reads this host's kubeconfig again and
  *   writes the VM's kubeconfig (whose `as:` is the key). The Claude gateway's route reads the
- *   gateway from the current Claude settings on each request.
+ *   gateway from the current Claude settings on each request; an endpoint's, its token from the
+ *   plugin's state on this host (`endpoint-tokens.ts`).
  */
 
 const RESELECT = "the Kubernetes context or its credentials changed; choose the context again in Recreate";
@@ -124,19 +128,49 @@ interface Running {
   base: { token: string; injections: ReadonlyMap<string, Injection> } | null;
 }
 
-/** Whether a host has a front to run: the Claude gateway, or Kubernetes with an explicit grant. */
+/** Whether a host has a front to run: an injection route (Claude's gateway, an endpoint), or Kubernetes with an explicit grant. */
 export function needsFront(record: HostRecord): boolean {
   return record.front !== null && (record.routes.length > 0 || (record.kube && record.kubeAccess !== null));
+}
+
+/**
+ * An endpoint route's upstream: the recorded URL, with the token the plugin keeps on this host in
+ * the header the agent's protocol uses. Codex's: Paseo gives Codex the route's URL with `/v1`
+ * appended, so an endpoint URL that already ends in `/v1` loses it here rather than doubling it.
+ */
+function endpointInjection(record: HostRecord, id: string, endpointToken: (id: string) => string | null): Injection {
+  return {
+    resolve: () => {
+      const entry = record.access.find((access) => access.id === id && access.mode === "endpoint" && access.url);
+      if (!entry) return { error: `this sandbox has no ${id} endpoint` };
+      const url = new URL(entry.url!);
+      if (id === "codex") url.pathname = url.pathname.replace(/\/v1\/*$/, "") || "/";
+      if (entry.token !== "host") return { url, headers: {} };
+      const token = endpointToken(id);
+      if (!token) return { error: `the ${id} endpoint's token is missing on this host: Recreate the host with it` };
+      const header = tokenHeader(id, entry);
+      return { url, headers: { [header]: header === "authorization" ? `Bearer ${token}` : token } };
+    },
+  };
 }
 
 /**
  * A host's injection routes, each resolved from this host's current settings on every request. Why
  * the Claude settings cannot be read goes to `log` (once until it changes), not to the VM.
  */
-export function injectionsOf(record: HostRecord, readGateway: () => Gateway | null, log: (message: string) => void = () => undefined): Map<string, Injection> {
+export function injectionsOf(
+  record: HostRecord,
+  readGateway: () => Gateway | null,
+  log: (message: string) => void = () => undefined,
+  endpointToken: (id: string) => string | null = () => null,
+): Map<string, Injection> {
   const injections = new Map<string, Injection>();
   let logged: string | null = null;
   for (const route of record.routes) {
+    if (route.kind === "endpoint") {
+      injections.set(route.name, endpointInjection(record, route.name, endpointToken));
+      continue;
+    }
     if (route.kind !== "claude-gateway") continue;
     injections.set(route.name, {
       resolve: () => {
@@ -329,7 +363,12 @@ export class HostFronts {
       // Before the key: a grant to another kubeconfig must not come back once a lost key is restored.
       if (access && file !== access.file && record.kubeBinding) updateRecord(this.deps.paths, name, { kubeBinding: undefined });
       const token = readToken(this.deps.paths, name);
-      const injections = injectionsOf(record, this.deps.readGateway, (message) => this.log(`${name}: host front: ${message}`));
+      const injections = injectionsOf(
+        record,
+        this.deps.readGateway,
+        (message) => this.log(`${name}: host front: ${message}`),
+        (id) => readEndpointToken(this.deps.paths, name, id),
+      );
       entry.base = { token, injections };
       if (!access || !settings || !file) {
         entry.front.configure({ token, secrets: [token], routes: new Map(), injections, kubeUnavailable: "this sandbox was made without Kubernetes" });

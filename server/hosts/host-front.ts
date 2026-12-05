@@ -16,15 +16,15 @@ import type { Upstream } from "./kubeconfig";
  * - `/c/<id>`: a Kubernetes context (`token` is the key; kubectl sends it as `Impersonate-User`,
  *   from the kubeconfig's `as:`, since it sends no bearer token over http). The front calls the
  *   context's cluster with this host's credential.
- * - `/r/<name>`: an injection route (the Claude gateway today): the key comes as a bearer token or
- *   `X-Api-Key`; the front forwards to the route's base URL with the route's credential headers,
- *   and streams the answer back as it comes.
+ * - `/r/<name>`: an injection route (the Claude gateway, an agent's endpoint): the key comes in the
+ *   agent's own header (a bearer token, `X-Api-Key` or `X-Goog-Api-Key`); the front forwards to the
+ *   route's base URL with the route's credential headers, and streams the answer back as it comes.
  *
  * - One gate for requests and upgrades: no `Origin` (a browser), `Host` from a closed list, the key
  *   compared in constant time, a route from the host's closed map, and a path with no `..`, `//`,
  *   backslash or encoded character. Targets are built from the route's URL; redirects are not
  *   followed.
- * - Headers: credential headers never pass (`Authorization`, `X-Api-Key`, `Cookie`,
+ * - Headers: credential headers never pass (`Authorization`, `X-Api-Key`, `X-Goog-Api-Key`, `Cookie`,
  *   `Impersonate-*`, the bearer WebSocket subprotocol), and a request whose forwarded headers (or
  *   URL) hold the key is refused, so the key never leaves this host. Kubernetes requests forward a
  *   fixed list of headers; injection routes forward any other header.
@@ -62,6 +62,7 @@ const NOT_INJECTED = new Set([
   "authorization",
   "proxy-authorization",
   "x-api-key",
+  "x-goog-api-key",
   "api-key",
   "cookie",
   "connection",
@@ -200,10 +201,18 @@ export function forwardedHeaders(headers: IncomingHttpHeaders, secrets: readonly
   return kept;
 }
 
-/** The key a request presents: kubectl's `Impersonate-User`, else a bearer token, else `X-Api-Key`. */
+/**
+ * The key a request presents: kubectl's `Impersonate-User`, else a bearer token, else `X-Api-Key`,
+ * else `X-Goog-Api-Key` (an agent sends it in its own protocol's header).
+ */
 function presentedKey(headers: IncomingHttpHeaders): string {
   const bearer = /^Bearer (.+)$/.exec(String(headers.authorization ?? ""));
-  return String(headers["impersonate-user"] ?? "") || (bearer ? bearer[1] : "") || String(headers["x-api-key"] ?? "");
+  return (
+    String(headers["impersonate-user"] ?? "") ||
+    (bearer ? bearer[1] : "") ||
+    String(headers["x-api-key"] ?? "") ||
+    String(headers["x-goog-api-key"] ?? "")
+  );
 }
 
 /** The checks every request passes first; the request's path (origin form) when it may go on. */

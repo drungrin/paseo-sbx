@@ -142,28 +142,29 @@ describe("the catalog script's checks", () => {
 });
 
 describe("agents of a host", () => {
+  const GATEWAY = { claude: "gateway" } as const;
   it("binds a service once, with the domains of every catalog agent that uses it", () => {
     const anthropic = { service: "anthropic", domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"], oauthDomains: null };
-    expect(approvalsOf(mixOf(["claude"]), false)).toEqual([anthropic]);
+    expect(approvalsOf(mixOf(["claude"]), {})).toEqual([anthropic]);
     // The binding holds for the instance: Pi alone writes the same one as Claude, so it takes nothing from a Claude sandbox.
     // Choosing Codex approves its ChatGPT sign-in's domains as well as its API key's.
-    expect(approvalsOf(mixOf(["pi", "codex"]), false)).toEqual([
+    expect(approvalsOf(mixOf(["pi", "codex"]), {})).toEqual([
       anthropic,
       { service: "openai", domains: ["api.openai.com", "openai.com"], oauthDomains: ["auth.openai.com", "chatgpt.com"] },
     ]);
     // Only Claude uses the gateway; a separate Pi sandbox still needs its key.
-    expect(approvalsOf(mixOf(["pi"]), true)).toEqual([anthropic]);
-    expect(approvalsOf(mixOf(["claude"]), true)).toEqual([]);
+    expect(approvalsOf(mixOf(["pi"]), GATEWAY)).toEqual([anthropic]);
+    expect(approvalsOf(mixOf(["claude"]), GATEWAY)).toEqual([]);
     // What the cards say a choice approves is what it binds.
     expect(serviceDomains("anthropic")).toEqual(anthropic.domains);
-    expect(servicesOf(mixOf(["claude"]), true)).toEqual([]);
-    expect(servicesOf(mixOf(["pi", "antigravity"]), false)).toEqual(["anthropic", "google"]);
-    expect(() => checkSecrets(mixOf(["pi"]), false, [{ service: "anthropic", value: "k" }])).not.toThrow();
-    expect(() => checkSecrets(mixOf(["pi"]), false, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
+    expect(servicesOf(mixOf(["claude"]), GATEWAY)).toEqual([]);
+    expect(servicesOf(mixOf(["pi", "antigravity"]), {})).toEqual(["anthropic", "google"]);
+    expect(() => checkSecrets(mixOf(["pi"]), {}, [{ service: "anthropic", value: "k" }])).not.toThrow();
+    expect(() => checkSecrets(mixOf(["pi"]), {}, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
   });
 
   it("turns on agents whose kits received keys and leaves the others off", () => {
-    expect(agentStates(mixOf(["pi", "antigravity"]), { anthropic: "apikey", google: "none" }, false)).toEqual([
+    expect(agentStates(mixOf(["pi", "antigravity"]), { anthropic: "apikey", google: "none" }, {})).toEqual([
       { id: "pi", enabled: true, reason: null },
       { id: "antigravity", enabled: false, reason: "no Gemini API key when it was created" },
     ]);
@@ -184,7 +185,7 @@ describe("agents of a host", () => {
 
   it("turns on the agents with a credential or the gateway, and every other provider off", () => {
     const mix = mixOf(["claude", "codex"]);
-    const states = agentStates(mix, { openai: "none" }, true);
+    const states = agentStates(mix, { openai: "none" }, GATEWAY);
     expect(states).toEqual([
       { id: "claude", enabled: true, reason: null },
       { id: "codex", enabled: false, reason: "no OpenAI API key or ChatGPT sign-in when it was created" },
@@ -204,15 +205,15 @@ describe("agents of a host", () => {
       hoplite: { enabled: false },
       muse: { enabled: false },
     });
-    expect(agentStates(mixOf(["claude"]), { anthropic: "apikey" }, false)).toEqual([{ id: "claude", enabled: true, reason: null }]);
+    expect(agentStates(mixOf(["claude"]), { anthropic: "apikey" }, {})).toEqual([{ id: "claude", enabled: true, reason: null }]);
     // Codex's ChatGPT sign-in turns it on; a sign-in the plugin does not offer (Claude's) does not, nor does an unknown mode.
-    expect(agentStates(mixOf(["codex"]), { openai: "oauth" }, false)).toEqual([{ id: "codex", enabled: true, reason: null }]);
-    expect(agentStates(mixOf(["claude", "codex"]), { anthropic: "oauth", openai: "api_key" }, false)).toEqual([
+    expect(agentStates(mixOf(["codex"]), { openai: "oauth" }, {})).toEqual([{ id: "codex", enabled: true, reason: null }]);
+    expect(agentStates(mixOf(["claude", "codex"]), { anthropic: "oauth", openai: "api_key" }, {})).toEqual([
       { id: "claude", enabled: false, reason: "its stored credential is a sign-in, which the plugin does not offer for this agent" },
       { id: "codex", enabled: false, reason: 'sbx gave its credential as "api_key", which this version does not know' },
     ]);
     // No mode at all is not read as "no key".
-    expect(agentStates(mixOf(["codex"]), {}, false)).toEqual([{ id: "codex", enabled: false, reason: "sbx did not say how it gave its credential" }]);
+    expect(agentStates(mixOf(["codex"]), {}, {})).toEqual([{ id: "codex", enabled: false, reason: "sbx did not say how it gave its credential" }]);
   });
 });
 

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
+import type { GuestProvider, piFiles } from "./agents";
 import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, GUEST_FRONT_KEY } from "./kubernetes";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
@@ -24,10 +25,16 @@ const PASSWORD_FILE = "$HOME/.paseo-sbx-password";
 /**
  * Starts B's home from scratch (a template may carry one, and a copied server id would clash on A)
  * and generates its password inside the VM. The host never stores it: it is read once for A's
- * registration, which keeps it in `hosts.json`. `providers` turns B's agent providers on or off
- * (`guestProviders`).
+ * registration, which keeps it in `hosts.json`. `providers` turns B's agent providers on or off and
+ * wires their endpoints (`guestProviders`); `pi`, Pi's endpoint files (`piFiles`), written after the
+ * kit's install hook wrote Pi's settings, whose other keys stay.
  */
-export async function prepareGuest(run: SbxRunner, sandbox: string, providers: Record<string, { enabled: boolean }> = {}): Promise<void> {
+export async function prepareGuest(
+  run: SbxRunner,
+  sandbox: string,
+  providers: Record<string, GuestProvider> = {},
+  pi: ReturnType<typeof piFiles> = null,
+): Promise<void> {
   const script = [
     "set -e",
     "umask 077",
@@ -40,7 +47,36 @@ export async function prepareGuest(run: SbxRunner, sandbox: string, providers: R
     input: `${JSON.stringify({ ...GUEST_CONFIG, agents: { providers } })}\n`,
     timeoutMs: 120_000,
   });
+  if (!pi) return;
+  // Over stdin, merged with jq in the VM (the kits' hooks use it too): a model id never reaches a command line.
+  const piScript = [
+    "set -e",
+    "umask 077",
+    'd="$HOME/.pi/agent"',
+    'mkdir -p "$d"',
+    'cat > "$d/.paseo-sbx-endpoint.json"',
+    'jq ".models" "$d/.paseo-sbx-endpoint.json" > "$d/models.json"',
+    '[ -s "$d/settings.json" ] || echo "{}" > "$d/settings.json"',
+    'jq -s ".[0] * .[1].settings" "$d/settings.json" "$d/.paseo-sbx-endpoint.json" > "$d/settings.json.tmp"',
+    'mv "$d/settings.json.tmp" "$d/settings.json"',
+    'rm -f "$d/.paseo-sbx-endpoint.json"',
+  ].join("; ");
+  await sbxOk(run, ["exec", "-i", sandbox, "sh", "-c", piScript], "write Pi's endpoint files", {
+    input: `${JSON.stringify(pi)}\n`,
+    timeoutMs: 120_000,
+  });
 }
+
+/**
+ * Antigravity with an endpoint: its kit's startup hook drops `modelProvider` at every VM start when
+ * sbx gives it no Google key, and `agy acp` takes no settings, so B's launch sets it back each time.
+ */
+const ANTIGRAVITY_GEMINI = [
+  'f="$HOME/.gemini/antigravity-cli/settings.json"',
+  'mkdir -p "$(dirname "$f")"',
+  '{ [ -s "$f" ] || echo "{}" > "$f"; }',
+  '{ jq \'.modelProvider = "gemini"\' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || echo "paseo-sbx: could not set Antigravity\'s modelProvider" >&2',
+].join("; ");
 
 export async function readGuestPassword(run: SbxRunner, sandbox: string): Promise<string> {
   const password = (await sbxOk(run, ["exec", sandbox, "sh", "-c", `cat "${PASSWORD_FILE}"`], "read B's password")).trim();
@@ -52,8 +88,8 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
  * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Claude gateway
  * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
- * token), and, with Kubernetes, the kubeconfigs. Nothing from this daemon's environment, and no
- * key in the command line.
+ * token), with Kubernetes the kubeconfigs, and with Antigravity's endpoint its `modelProvider`.
+ * Nothing from this daemon's environment, and no key in the command line.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const env: string[] = [];
@@ -69,6 +105,7 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
     // The VM's own kubeconfig first: what the VM writes goes there, and its current context wins.
     ...(record.kube && record.kubeAccess ? [`export KUBECONFIG="${GUEST_OWN_KUBECONFIG}:${GUEST_KUBECONFIG}"`] : []),
     ...(gateway ? [`ANTHROPIC_AUTH_TOKEN="$(cat "${GUEST_FRONT_KEY}")"`, "export ANTHROPIC_AUTH_TOKEN"] : []),
+    ...(record.access.some((entry) => entry.id === "antigravity" && entry.mode === "endpoint") ? [ANTIGRAVITY_GEMINI] : []),
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",
