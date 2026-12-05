@@ -4,15 +4,15 @@ import { Text, View } from "react-native";
 import { mixCredentialConflict } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { accessPayload, accessProblem, chosenModes, preloadDrafts, withoutTokens, type AccessDrafts } from "./agent-access";
-import { badKey, ownSecretsAdvice, typedSecrets, type AgentCredentials, type ChosenModes } from "./agent-credentials";
+import { badKey, ownSecretsAdvice, typedSecrets, type ChosenModes } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
 import { errorMessage, recreatable, startingMix } from "./format";
 import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 
-function ownAdvice(own: readonly string[], mix: readonly string[], known: AgentCredentials | undefined, modes: ChosenModes): string {
-  const { onCards, others } = ownSecretsAdvice(own, mix, known, modes);
+function ownAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes): string {
+  const { onCards, others } = ownSecretsAdvice(own, mix, modes);
   return [
     onCards.length > 0 ? ` Enter ${onCards.join(" and ")} again on its agent card to keep it.` : "",
     others.length > 0 ? ` Store ${others.join(", ")} again in Secrets after recreating.` : "",
@@ -42,7 +42,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
     mixCredentialConflict(mix) ??
     (mix.length === 0 ? "Select at least one agent." : null) ??
     accessProblem(mix, known, drafts, record.access) ??
-    (badKey(mix, known, keys, modes) ? "An agent key is not a single line." : null) ??
+    (badKey(mix, keys, modes) ? "An agent key is not a single line." : null) ??
     (!recreatable(record) ? "This sandbox is no longer ready to recreate." : null) ??
     (!kubernetes.ready ? "Check the sandbox's Kubernetes selection or wait for its settings to finish loading." : null);
   const ready = blocker === null;
@@ -50,7 +50,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
 
   function submit() {
     if (!ready || recreate.isPending) return;
-    const typed = typedSecrets(mix, known, keys, modes);
+    const typed = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
     setConfirmOpen(false);
     recreate.mutate(
@@ -64,7 +64,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
       {
         onSuccess: () => {
           setKeys({});
-          setDrafts(withoutTokens(drafts));
+          setDrafts((current) => withoutTokens(current));
         },
       },
     );
@@ -158,7 +158,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
                 "• Uncommitted changes inside the VM (existing commits are captured into the staging clone first).",
                 "• Agents and chat history inside this sandbox.",
                 own.length > 0
-                  ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, known, modes)}`
+                  ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, modes)}`
                   : secrets.data
                     ? "• Sandbox-only secrets (none stored)."
                     : "• Any sandbox-only secrets.",

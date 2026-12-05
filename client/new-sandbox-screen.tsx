@@ -133,7 +133,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     mix.length > 0 &&
     !mixCredentialConflict(mix) &&
     accessIssue === null &&
-    !badKey(mix, known, keys, modes) &&
+    !badKey(mix, keys, modes) &&
     kubernetes.ready &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
@@ -162,7 +162,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   function submit() {
     if (!ready || source === null || base === null || mix === null) return;
-    const secrets = typedSecrets(mix, known, keys, modes);
+    const secrets = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
     create.mutate(
       {
@@ -179,7 +179,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       {
         onSuccess: (created) => {
           setKeys({});
-          setDrafts(withoutTokens(drafts));
+          setDrafts((current) => withoutTokens(current));
           setConfiguringAgentId(null);
           kubernetes.reset();
           open(created);

@@ -165,13 +165,19 @@ export function accessProblem(
   return null;
 }
 
-/** The `access` map sent with Create or Recreate: each chosen agent's mode and, for an endpoint, what was typed (trimmed). */
+/**
+ * The `access` map sent with Create or Recreate: each chosen agent's mode and, for an endpoint, what
+ * was typed (trimmed). An agent left out gets the server's default.
+ */
 export function accessPayload(mix: readonly string[], credentials: AgentCredentials | undefined, drafts: AccessDrafts): Record<string, AccessInput> {
   const access: Record<string, AccessInput> = {};
   for (const id of mix) {
     const agent = catalogAgent(id);
     const mode = agent ? chosenMode(agent, credentials, drafts[id]) : null;
     if (!agent || !mode) continue;
+    // The instance's modes could not be checked: a mode the draft does not ask for (a recorded gateway
+    // or sign-in it cannot offer) is left to the server's default rather than sent as a key.
+    if (credentials === "failed" && drafts[id]?.mode !== mode) continue;
     if (mode !== "endpoint") {
       access[id] = { mode };
       continue;

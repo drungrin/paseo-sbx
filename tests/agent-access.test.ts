@@ -70,11 +70,11 @@ describe("the access modes on an agent card", () => {
     const drafts = { claude: endpoint({ url: "https://api.example.com", token: "test-token-1" }) };
     const modes = chosenModes(["claude", "codex"], instance, drafts);
     expect(modes).toEqual({ claude: "endpoint", codex: "key" });
-    expect(keyServices(["claude", "codex"], instance, modes)).toEqual(["openai"]);
+    expect(keyServices(["claude", "codex"], modes)).toEqual(["openai"]);
     const keys = { claude: "test-a", codex: "test-o" };
-    expect(typedSecrets(["claude", "codex"], instance, keys, modes)).toEqual([{ service: "openai", value: "test-o" }]);
-    expect(badKey(["claude"], instance, { claude: "a\nb" }, modes)).toBe(false);
-    expect(keyServices(["claude"], instance, { claude: "key" })).toEqual(["anthropic"]);
+    expect(typedSecrets(["claude", "codex"], keys, modes)).toEqual([{ service: "openai", value: "test-o" }]);
+    expect(badKey(["claude"], { claude: "a\nb" }, modes)).toBe(false);
+    expect(keyServices(["claude"], { claude: "key" })).toEqual(["anthropic"]);
   });
 });
 
@@ -127,6 +127,12 @@ describe("an endpoint on an agent card", () => {
     expect(accessPayload(["claude", "antigravity"], instance, {})).toEqual({ claude: { mode: "gateway" }, antigravity: { mode: "key" } });
     // Not chosen yet (the credentials still load): left to the server's default.
     expect(accessPayload(["claude"], undefined, drafts)).toEqual({});
+    // The instance's modes could not be checked: only what a draft asks for goes, the rest is the server's default.
+    expect(accessPayload(["claude", "codex"], "failed", {})).toEqual({});
+    expect(accessPayload(["claude", "codex"], "failed", { claude: blankDraft("gateway"), codex: blankDraft("signin") })).toEqual({});
+    expect(accessPayload(["claude", "codex"], "failed", { claude: drafts.claude })).toEqual({
+      claude: { mode: "endpoint", url: "https://api.example.com", token: "test-token-1", auth: "api-key" },
+    });
     expect(withoutTokens(drafts).claude).toMatchObject({ url: " https://api.example.com ", token: "" });
   });
 });
@@ -154,6 +160,10 @@ describe("Recreate's access", () => {
     expect(draftSummary(codex, drafts.codex!, recorded[1])).toBe("Endpoint · 127.0.0.1:28741 · token kept on this host · model m-1");
     expect(draftSummary(codex, { ...drafts.codex!, url: "http://127.0.0.1:28742/v1" }, recorded[1])).toMatch(/no token/);
     expect(accessPayload(["codex"], instance, drafts).codex).toEqual({ mode: "endpoint", url: "http://127.0.0.1:28741/v1", model: "m-1" });
+    // The same URL written another way is the same endpoint, as the server compares them.
+    const other = { ...drafts, claude: typed.claude, codex: { ...drafts.codex!, url: "HTTP://127.0.0.1:28741/v1" } };
+    expect(accessProblem(["claude", "codex"], instance, other, recorded)).toBeNull();
+    expect(draftSummary(codex, other.codex, recorded[1])).toBe("Endpoint · 127.0.0.1:28741 · token kept on this host · model m-1");
   });
 
   it("tells in Details that an old Codex record's API key may be the ChatGPT sign-in", () => {

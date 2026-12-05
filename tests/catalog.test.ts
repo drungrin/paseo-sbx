@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkDescriptor, checkLogo, infoField, type Descriptor } from "../scripts/build-catalog";
 import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "../server/hosts/agents";
 import { approveCredentials, bindingsFile } from "../server/hosts/bindings";
-import { badKey, claudeBlocked, keyServices, ownSecretsAdvice, signedIn, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { badKey, keyServices, ownSecretsAdvice, signedIn, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { errorMessage, hostAgentsLine, newerVersions, recreatable, startingMix } from "../client/format";
 import { CATALOG, catalogAgent, knownMix, logoUri, mixCredentialConflict, serviceDomains, signInOf, WORKLOAD } from "../shared/catalog";
 import { hostRecordSchema } from "../shared/hosts";
@@ -334,72 +334,56 @@ describe("error messages on screen", () => {
 });
 
 describe("the agent cards' credential rules", () => {
-  const listed = (gateway: boolean, gatewayError: string | null = null): AgentCredentials => ({ gateway, gatewayError, global: [], globalError: null } as AgentCredentials);
   const both = ["claude", "codex"];
+  const keys = { claude: "test-a", codex: "test-o" };
 
-  it("asks for Claude's key only without a gateway, also when the stored keys could not be checked", () => {
-    const rows: [AgentCredentials | undefined, readonly string[], string[]][] = [
-      [undefined, both, ["anthropic", "openai"]],
-      ["failed", both, ["anthropic", "openai"]],
-      [listed(true), both, ["openai"]],
-      [listed(false), both, ["anthropic", "openai"]],
-      [listed(true), ["claude"], []],
-      [listed(false), ["codex"], ["openai"]],
-      [listed(false), ["pi"], ["anthropic"]],
-      [listed(true), ["pi", "antigravity"], ["anthropic", "google"]],
+  it("asks for a key only on the cards in key mode", () => {
+    const rows: [readonly string[], Record<string, "key" | "gateway" | "signin" | "endpoint" | null>, string[]][] = [
+      [both, { claude: "key", codex: "key" }, ["anthropic", "openai"]],
+      [both, { claude: "gateway", codex: "key" }, ["openai"]],
+      [both, { claude: "key", codex: "signin" }, ["anthropic"]],
+      [both, { claude: "endpoint", codex: "endpoint" }, []],
+      [both, { claude: null, codex: null }, []],
+      [["pi", "antigravity"], { pi: "key", antigravity: "key" }, ["anthropic", "google"]],
     ];
-    for (const [credentials, mix, services] of rows) expect(keyServices(mix, credentials)).toEqual(services);
-  });
-
-  it("holds Create while Claude is chosen and its settings cannot be read", () => {
-    expect(claudeBlocked(["claude"], listed(false, "settings.json is not valid JSON"))).toBe(true);
-    expect(claudeBlocked(["codex"], listed(false, "settings.json is not valid JSON"))).toBe(false);
-    expect(claudeBlocked(both, listed(true))).toBe(false);
-    expect(claudeBlocked(both, "failed")).toBe(false);
-    expect(claudeBlocked(both, undefined)).toBe(false);
+    for (const [mix, modes, services] of rows) expect(keyServices(mix, modes)).toEqual(services);
   });
 
   it("asks for no OpenAI key once ChatGPT is signed in, since sbx would give the sign-in instead", () => {
     const signed: AgentCredentials = { gateway: false, gatewayError: null, global: ["openai"], signIns: ["openai"] };
     expect(signedIn(catalogAgent("codex")!, signed)).toBe(true);
-    expect(signedIn(catalogAgent("codex")!, listed(false))).toBe(false);
+    expect(signedIn(catalogAgent("codex")!, { gateway: false, gatewayError: null, global: [] })).toBe(false);
     expect(signedIn(catalogAgent("codex")!, "failed")).toBe(false);
-    expect(keyServices(["codex"], signed)).toEqual([]);
-    expect(typedSecrets(["codex"], signed, { codex: "test-o" })).toEqual([]);
-    expect(badKey(["codex"], signed, { codex: "test-o\nmore" })).toBe(false);
-    // Only the sign-in's own service: Claude's card still asks for an Anthropic key.
-    expect(keyServices(["claude"], { gateway: false, gatewayError: null, global: ["openai"], signIns: ["openai", "anthropic"] })).toEqual(["anthropic"]);
+    expect(typedSecrets(["codex"], keys, { codex: "signin" })).toEqual([]);
+    expect(badKey(["codex"], { codex: "test-o\nmore" }, { codex: "signin" })).toBe(false);
   });
 
   it("does not carry a typed key from one agent card to another that uses the same service", () => {
-    const keys = { claude: "test-claude" };
-    expect(typedSecrets(["claude"], listed(false), keys)).toEqual([{ service: "anthropic", value: "test-claude" }]);
-    expect(typedSecrets(["pi"], listed(false), keys)).toEqual([]);
-    expect(badKey(["pi"], listed(false), { claude: "test-claude\nmore" })).toBe(false);
-    expect(typedSecrets(["pi"], listed(false), { ...keys, pi: "test-pi" })).toEqual([{ service: "anthropic", value: "test-pi" }]);
+    expect(typedSecrets(["claude"], { claude: "test-claude" }, { claude: "key" })).toEqual([{ service: "anthropic", value: "test-claude" }]);
+    expect(typedSecrets(["pi"], { claude: "test-claude" }, { pi: "key" })).toEqual([]);
+    expect(badKey(["pi"], { claude: "test-claude\nmore" }, { pi: "key" })).toBe(false);
+    expect(typedSecrets(["pi"], { claude: "test-claude", pi: "test-pi" }, { pi: "key" })).toEqual([{ service: "anthropic", value: "test-pi" }]);
   });
 
   it("sends the chosen agents' typed keys only, and holds a key with a line break", () => {
-    const keys = { codex: " test-o \n", claude: "test-a", pi: "other" };
-    expect(typedSecrets(["claude"], listed(true), keys)).toEqual([]);
-    expect(typedSecrets(both, listed(false), { codex: " test-o ", claude: "" })).toEqual([{ service: "openai", value: "test-o" }]);
-    expect(badKey(both, listed(false), { codex: "test-o\nmore" })).toBe(true);
-    expect(badKey(["claude"], listed(false), { codex: "test-o\nmore" })).toBe(false);
-    expect(badKey(both, listed(false), keys)).toBe(false);
+    const modes = { claude: "key", codex: "key" } as const;
+    expect(typedSecrets(["claude"], keys, { claude: "gateway" })).toEqual([]);
+    expect(typedSecrets(both, { codex: " test-o ", claude: "" }, modes)).toEqual([{ service: "openai", value: "test-o" }]);
+    expect(badKey(both, { codex: "test-o\nmore" }, modes)).toBe(true);
+    expect(badKey(["claude"], { codex: "test-o\nmore" }, { claude: "key" })).toBe(false);
+    expect(badKey(both, { codex: " test-o \n", claude: "test-a" }, modes)).toBe(false);
   });
 });
 
 describe("Recreate on the client", () => {
-  const credentials = (gateway: boolean): AgentCredentials => ({ gateway, gatewayError: null, global: [] });
-
   it("says which of a host's own secrets go on a chosen agent's card, and which in Secrets", () => {
     const own = ["openai", "anthropic", "github"];
-    const rows: Array<[string[], AgentCredentials, string[], string[]]> = [
-      [["claude", "codex"], credentials(true), ["openai"], ["anthropic", "github"]],
-      [["claude", "codex"], credentials(false), ["openai", "anthropic"], ["github"]],
-      [["claude"], credentials(true), [], ["openai", "anthropic", "github"]],
+    const rows: Array<[string[], Record<string, "key" | "gateway">, string[], string[]]> = [
+      [["claude", "codex"], { claude: "gateway", codex: "key" }, ["openai"], ["anthropic", "github"]],
+      [["claude", "codex"], { claude: "key", codex: "key" }, ["openai", "anthropic"], ["github"]],
+      [["claude"], { claude: "gateway" }, [], ["openai", "anthropic", "github"]],
     ];
-    for (const [mix, known, onCards, others] of rows) expect(ownSecretsAdvice(own, mix, known)).toEqual({ onCards, others });
+    for (const [mix, modes, onCards, others] of rows) expect(ownSecretsAdvice(own, mix, modes)).toEqual({ onCards, others });
   });
 
   it("applies to a host not being created, and to a failed one only when Recreate failed it", () => {
