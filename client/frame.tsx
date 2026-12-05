@@ -22,6 +22,7 @@ export function Frame({
   actions,
   notes = [],
   compact,
+  maxWidth = 960,
   theme,
   children,
 }: {
@@ -31,12 +32,21 @@ export function Frame({
   actions?: ReactNode;
   notes?: readonly string[];
   compact: boolean;
+  maxWidth?: number;
   theme: Theme;
   children: ReactNode;
 }) {
   return (
     <KitThemeProvider colors={theme.colors as ThemeColors}>
-      <FrameBody title={title} description={description} status={status} actions={actions} notes={notes} compact={compact}>
+      <FrameBody
+        title={title}
+        description={description}
+        status={status}
+        actions={actions}
+        notes={notes}
+        compact={compact}
+        maxWidth={maxWidth}
+      >
         {children}
       </FrameBody>
     </KitThemeProvider>
@@ -50,6 +60,7 @@ function FrameBody({
   actions,
   notes,
   compact,
+  maxWidth,
   children,
 }: {
   title: string;
@@ -58,6 +69,7 @@ function FrameBody({
   actions?: ReactNode;
   notes: readonly string[];
   compact: boolean;
+  maxWidth: number;
   children: ReactNode;
 }) {
   const tokens = useKitTokens();
@@ -71,7 +83,7 @@ function FrameBody({
       }}
       nestedScrollEnabled
     >
-      <View style={{ width: "100%", maxWidth: 960, gap: 20 }}>
+      <View style={{ width: "100%", maxWidth, gap: 20 }}>
         <View
           style={{
             flexDirection: compact ? "column" : "row",
