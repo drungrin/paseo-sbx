@@ -382,6 +382,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           setDrafts((current) => withoutTokens(current));
           setConfiguringAgentId(null);
           kubernetes.reset();
+          // The form stays for the next creation: a template's context is pre-selected again.
+          if (template?.kubeAccess && kubernetes.available) kubernetes.setEnabled(true);
           open(created);
         },
       },
@@ -1057,7 +1059,7 @@ function WorkspaceSummaryCard({
   skillsSummary: string;
   mcpSummary: string;
   ready: boolean;
-  /** Why Create waits on the agents' access (an incomplete endpoint), shown under it. */
+  /** Why Create waits (the agents' access, the template, a listing that cannot be read), shown under it. */
   reason: string | null;
   pending: boolean;
   onConfigureAgent(id: string): void;

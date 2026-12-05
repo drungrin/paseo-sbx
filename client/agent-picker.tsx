@@ -26,6 +26,7 @@ import {
   draftSummary,
   endpointProblem,
   keptToken,
+  templateLacksToken,
   modeChoices,
   type AccessDraft,
   type AccessDrafts,
@@ -141,6 +142,7 @@ function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAge
   const wiring = AGENT_ACCESS[agent.id]?.endpoint;
   const path = draftPath(draft);
   const kept = keptToken(draft, recorded);
+  const lacking = templateLacksToken(draft, recorded) ? " The template lacks the token for this URL: enter it." : "";
   const tokenHint =
     path === "sbx"
       ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${
@@ -148,10 +150,10 @@ function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAge
             ? " Leave it empty to use the token the template stores for this URL."
             : recorded?.token === "sbx" && recorded.stored === undefined
               ? " sbx dropped it with the old VM: enter it again."
-              : ""
+              : lacking
         }`
       : path === "host"
-        ? `HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and the host front adds it. Optional.${kept ? " Leave it empty to keep the token stored for this URL: the server reuses it." : ""}`
+        ? `HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and the host front adds it.${lacking || ` Optional.${kept ? " Leave it empty to keep the token stored for this URL: the server reuses it." : ""}`}`
         : "Where it lives depends on the URL: sbx hides it for HTTPS on a DNS name; for HTTP, IP or loopback the plugin keeps it on this host.";
   const set = (patch: Partial<AccessDraft>) => onDraft({ ...draft, ...patch });
   return (

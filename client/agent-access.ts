@@ -106,6 +106,11 @@ export function keptToken(draft: AccessDraft, recorded: RecordedAccess | undefin
   return recorded.token === "host" && sameUrl(draft.url, recorded.url);
 }
 
+/** Whether the template had this endpoint's token but lacks its value, for the same URL: the token must be typed (HTTP or HTTPS). */
+export function templateLacksToken(draft: AccessDraft, recorded: RecordedAccess | undefined): boolean {
+  return recorded?.stored === false && sameUrl(draft.url, recorded.url ?? "");
+}
+
 /** Where an endpoint's token lives, read from its URL: `sbx` (HTTPS on a DNS name) or `host` (HTTP, IP or loopback); null until it is a URL. */
 export function draftPath(draft: AccessDraft): "sbx" | "host" | null {
   try {
@@ -141,7 +146,7 @@ export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorde
   const token = draft.token.trim();
   if (token && !/^[\x21-\x7e]+$/.test(token)) return `${name}'s endpoint token must be one line of visible ASCII characters.`;
   // A template that had a token (HTTP or HTTPS) but lacks its value: the same URL needs one again.
-  if (!token && recorded?.stored === false && sameUrl(draft.url, recorded.url ?? "")) return `Enter ${name}'s endpoint token: the template lacks it.`;
+  if (!token && templateLacksToken(draft, recorded)) return `Enter ${name}'s endpoint token: the template lacks it.`;
   if (path === "sbx" && !token && !keptToken(draft, recorded)) {
     return recorded?.token === "sbx" && recorded.stored === undefined
       ? `Enter ${name}'s endpoint token again: sbx dropped it with the old VM.`
