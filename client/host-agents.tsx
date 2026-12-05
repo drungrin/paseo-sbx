@@ -126,6 +126,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
       ) : null}
 
       <Divider />
+      {blocker && !recreate.isPending ? <HelperText>{blocker}</HelperText> : null}
       <Actions>
         <Button
           label="Recreate VM…"
