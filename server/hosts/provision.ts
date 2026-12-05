@@ -609,8 +609,9 @@ export async function createHost(
 }
 
 /**
- * Removes a sandbox host: B, its registration, the VM (with its network rules), its front key,
- * the staging clone. If the VM cannot be removed, the record stays as failed and Remove can run again.
+ * Removes a sandbox host: B, its registration, the VM (with its network rules and secrets), its
+ * front key and the endpoint tokens kept here, the staging clone. A VM never made leaves its own and
+ * its endpoints' secrets in sbx: removed by service and by placeholder. If the VM cannot be removed, the record stays as failed and Remove can run again.
  */
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {
   const record = readRecord(deps.paths, name);
