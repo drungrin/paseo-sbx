@@ -233,8 +233,8 @@ export function cancelChatGptSignIn(): boolean {
 /**
  * Removes the instance's ChatGPT sign-in (its global `openai` credential), and refuses when that
  * credential is an API key: a screen that has not caught up must not delete a key. Sandboxes
- * created afterwards use an OpenAI API key again; Codex in running ones stops working. The last
- * sign-in attempt is forgotten, so an old failure does not show again.
+ * created afterwards use an OpenAI API key again; Codex stops working in running ones created
+ * with the sign-in. The last sign-in attempt is forgotten, so an old failure does not show again.
  */
 export async function signOutChatGpt(run: SbxRunner): Promise<void> {
   if (current?.view.state === "waiting") throw new Error("A ChatGPT sign-in is under way: cancel it first");

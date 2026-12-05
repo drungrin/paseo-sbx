@@ -502,7 +502,7 @@ function HostDetailView({
         {newerVersions(record) ? (
           <Alert
             tone="primary"
-            title="Newer agent versions available"
+            title="Newer versions available"
             description="Use Recreate under the Agents tab to update this sandbox."
             action={<Button label="Open Agents" size="sm" variant="secondary" onPress={() => setTab("agents")} />}
           />

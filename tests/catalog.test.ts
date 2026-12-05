@@ -242,6 +242,10 @@ describe("a host's agents as Details shows them", () => {
     expect(newerVersions(current)).toBe(false);
     expect(newerVersions({ ...current, mix: [{ id: "codex", ref: "docker.io/sbx/codex-mixin:0.1.0@sha256:0", version: "0.1.0" }] })).toBe(true);
     expect(newerVersions({ ...current, workload: "docker.io/sbx/shell:1.0.0@sha256:0" })).toBe(true);
+    // The same tag republished under another digest counts too.
+    const republished = WORKLOAD.ref.replace(/@sha256:[0-9a-f]{64}$/, `@sha256:${"0".repeat(64)}`);
+    expect(republished).not.toBe(WORKLOAD.ref);
+    expect(newerVersions({ ...current, workload: republished })).toBe(true);
     // An old-base host is told apart on its own: it has no catalog versions.
     expect(newerVersions({ workload: null, mix: [] })).toBe(false);
     expect(startingMix(current)).toEqual(["codex"]);
