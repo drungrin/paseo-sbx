@@ -490,7 +490,10 @@ const hostPortSchema = z.object({
 });
 export type HostPort = z.infer<typeof hostPortSchema>;
 
-/** A sandbox host's Kubernetes front as it serves now (`server/hosts/kubernetes.ts`). */
+/**
+ * A sandbox host's front as it serves now (`server/hosts/kubernetes.ts`): Claude's gateway and
+ * Kubernetes. A gateway-only host's is ready with no contexts.
+ */
 const kubernetesViewSchema = z.object({
   state: z.enum(["starting", "ready", "failed"]),
   /** The loopback port it listens on. */
@@ -518,7 +521,7 @@ const hostDetailsSchema = z.object({
   ports: z.array(hostPortSchema),
   /** sbx calls that failed: their part of the view is empty. */
   problems: z.array(z.string()),
-  /** Its Kubernetes front, while its B runs; null otherwise (and for a host made without Kubernetes). */
+  /** Its host front (the whole front, not only Kubernetes), while its B runs; null otherwise and for a host with no front. */
   kubernetes: kubernetesViewSchema.nullable().default(null),
 });
 export type HostDetails = z.infer<typeof hostDetailsSchema>;

@@ -220,7 +220,7 @@ Versions before sandbox hosts (0.3.x) ran each agent through providers of their 
 - **"no Paseo CLI install next to …"**: the daemon runs from a runtime without an npm install of `@getpaseo/cli`; see [Requirements](#requirements).
 - **"the sandbox instance's state link … is too long"** or **"no runtime folder"**: set `XDG_RUNTIME_DIR` for the daemon to a short folder only your user can write to.
 - **"Claude gateway needs Recreate"** in a host's **Details**: the host was made before the host front with a plain-HTTP gateway, whose token was an sbx placeholder that sbx 0.55 no longer fills in over plain HTTP. **Recreate** it to give it a host front. A Kubernetes host made before the host front needs nothing: its front takes its key from the old token file at the next Start.
-- **Claude in a sandbox answers with "paseo-sbx: …"**: the host front could not reach the gateway (502) or found none in your Claude settings (503); the message says which.
+- **Claude in a sandbox answers with "paseo-sbx: …"**: the host front could not reach the gateway (502) or found none in your Claude settings (503); the message says which. "not this sandbox's front key" (401) means the VM's `~/.paseo-sbx-front-key` is gone or was changed there: **Recreate** the host to give it a new key.
 - **An agent cannot reach a destination**: look under **Blocked** in the host's **Network** and **Allow** it, or **Test access** to see what sbx decides.
 - **A rule shows "not applied: …"**: sbx refused it; the reason follows. Fix or remove it in **Network**.
 - **An MCP server shows "needs-auth"**: run the command the **MCP** section shows, in a terminal on this host.
