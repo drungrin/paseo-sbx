@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
-import { gatewayRuleOf, installGateway, readGateway } from "../server/hosts/gateway";
+import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
@@ -47,7 +47,7 @@ import {
 } from "../server/hosts/provision";
 import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
-import { KubeFronts } from "../server/hosts/kubernetes";
+import { HostFronts } from "../server/hosts/kubernetes";
 import type { KubernetesSettings } from "../shared/settings";
 import { bindingsFile } from "../server/hosts/bindings";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
@@ -85,7 +85,7 @@ function makeRepo(dir: string): string {
 }
 
 const ok = (stdout = "", stderr = ""): SbxResult => ({ code: 0, stdout, stderr });
-const NO_PLUGIN_RULES = { gateway: null, kubernetes: null };
+const NO_PLUGIN_RULES = { gateway: null, front: null };
 
 function record(overrides: Partial<HostRecord> = {}): HostRecord {
   return {
@@ -102,7 +102,9 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     cpus: null,
     registrationId: null,
     serverId: null,
-    kube: null,
+    front: null,
+    routes: [],
+    kube: false,
     kubeAccess: null,
     gatewayPlaceholder: null,
     gatewayBaseUrl: null,
@@ -430,17 +432,12 @@ describe("gateway", () => {
 
   it("reads the host gateway and its token", () => {
     const env = settings({ ANTHROPIC_BASE_URL: "http://172.17.0.1:8317/", ANTHROPIC_AUTH_TOKEN: "sk-real" });
-    expect(readGateway(env, root)).toEqual({
-      baseUrl: "http://172.17.0.1:8317/",
-      rule: "172.17.0.1:8317",
-      secretHosts: ["172.17.0.1"],
-      token: "sk-real",
-    });
+    expect(readGateway(env, root)).toEqual({ baseUrl: "http://172.17.0.1:8317/", token: "sk-real" });
   });
 
-  it("reaches a loopback gateway through host.docker.internal", () => {
+  it("keeps a loopback gateway as it is: the host front calls it from this host", () => {
     const gateway = readGateway(settings({ ANTHROPIC_BASE_URL: "http://127.0.0.1:4000" }), root);
-    expect(gateway).toMatchObject({ baseUrl: "http://host.docker.internal:4000/", rule: "localhost:4000", token: null });
+    expect(gateway).toEqual({ baseUrl: "http://127.0.0.1:4000/", token: null });
   });
 
   it("is null without a base URL or settings", () => {
@@ -448,48 +445,16 @@ describe("gateway", () => {
     expect(readGateway({ CLAUDE_CONFIG_DIR: join(root, "none") }, root)).toBeNull();
   });
 
-  it("refuses unreadable settings and a base URL that is not a URL", () => {
+  it("refuses unreadable settings and a base URL that is not an http(s) URL", () => {
     const env = settings({});
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, "settings.json"), "{");
     expect(() => readGateway(env, root)).toThrow(/not valid JSON/);
     expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "not a url" }), root)).toThrow(/not a URL/);
+    expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "ftp://gw.example/" }), root)).toThrow(/not an http\(s\) URL/);
   });
 
   it("refuses a base URL with credentials", () => {
     expect(() => readGateway(settings({ ANTHROPIC_BASE_URL: "https://me:s3cret@gw.example:8443/" }), root)).toThrow(/ANTHROPIC_AUTH_TOKEN/);
-  });
-
-  it("reads the placeholder from sbx 0.54's real output", async () => {
-    // Captured from sbx 0.54 with a dummy value.
-    const stdout =
-      "Applied secret updates to sandbox paseo-host-exp-secret-0000aaaa\n" +
-      "Saved custom secret sbx-cs-QbnDM7w55IweJUOC for target example.invalid env EXP_DUMMY (paseo-host-exp-secret-0000aaaa)\n" +
-      "  Generated placeholder:  sbx-cs-QbnDM7w55IweJUOC\n";
-    const stderr =
-      'You may need to update environment variable EXP_DUMMY inside sandbox "paseo-host-exp-secret-0000aaaa" to "sbx-cs-QbnDM7w55IweJUOC" (the placeholder value).\n';
-    const gateway = { baseUrl: "http://g/", rule: "g:80", secretHosts: ["g"], token: "t" };
-    await expect(installGateway(async (args) => (args[0] === "secret" ? ok(stdout, stderr) : ok()), "s", gateway)).resolves.toBe(
-      "sbx-cs-QbnDM7w55IweJUOC",
-    );
-    await expect(installGateway(async (args) => (args[0] === "secret" ? ok("Saved") : ok()), "s", gateway)).rejects.toThrow(/placeholder: Saved/);
-  });
-
-  it("passes the token on stdin only and returns the placeholder", async () => {
-    const calls: Array<{ args: string[]; input?: string }> = [];
-    const run: SbxRunner = async (args, options) => {
-      calls.push({ args, input: options?.input });
-      return args[0] === "secret" ? ok("", "Saved custom secret\n  Generated placeholder:  sbx-cs-AbC123\n") : ok();
-    };
-    const placeholder = await installGateway(run, "sbx-1", {
-      baseUrl: "http://172.17.0.1:8317/",
-      rule: "172.17.0.1:8317",
-      secretHosts: ["172.17.0.1"],
-      token: "sk-real",
-    });
-    expect(placeholder).toBe("sbx-cs-AbC123");
-    expect(calls[0].args).toEqual(["policy", "allow", "network", "--sandbox", "sbx-1", "172.17.0.1:8317"]);
-    expect(calls[1].args).not.toContain("sk-real");
-    expect(calls[1].input).toBe("sk-real");
   });
 });
 
@@ -510,30 +475,32 @@ describe("network", () => {
     provenance: { created_via: "added" },
   });
 
-  it("tells the kit's, the gateway's and the repository's rules apart", () => {
+  it("tells the kit's, an old host's gateway, the front's and the repository's rules apart", () => {
     const rules = sandboxRules(
       listed([
         kit,
         added("172.17.0.1:8317"),
+        added("localhost:47000"),
         added("registry.npmjs.org:443"),
         added("other.example", "sandbox:t"),
         { scope: "global", resource_type: "network", decision: "deny", resources: ["**"] },
       ]),
       "s",
-      { gateway: "172.17.0.1:8317", kubernetes: null },
+      { gateway: "172.17.0.1:8317", front: "localhost:47000" },
     );
     expect(rules).toEqual([
       { resource: "api.anthropic.com:443", source: "kit" },
       { resource: "deb.debian.org:80", source: "kit" },
       { resource: "172.17.0.1:8317", source: "gateway" },
+      { resource: "localhost:47000", source: "front" },
       { resource: "registry.npmjs.org:443", source: "repository" },
     ]);
   });
 
-  it("tells the Kubernetes front's rule apart, and never removes it as a repository rule", async () => {
-    const plugin = { gateway: null, kubernetes: "localhost:47000" };
+  it("never removes the host front's rule as a repository rule", async () => {
+    const plugin = { gateway: null, front: "localhost:47000" };
     expect(sandboxRules(listed([added("localhost:47000"), added("x.example")]), "s", plugin)).toEqual([
-      { resource: "localhost:47000", source: "kubernetes" },
+      { resource: "localhost:47000", source: "front" },
       { resource: "x.example", source: "repository" },
     ]);
     const calls: string[] = [];
@@ -553,7 +520,7 @@ describe("network", () => {
       if (args[1] === "rm") return { code: 1, stdout: "", stderr: "error: remove network rule: remove-resource: not found" };
       return ok();
     };
-    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], { gateway: "localhost:4000", kubernetes: null });
+    const changed = await reconcileSandboxRules(run, "s", ["keep.example", "*.npmjs.org", "deb.debian.org:80", "*.npmjs.org"], { gateway: "localhost:4000", front: null });
     expect(changed).toEqual({ added: ["*.npmjs.org"], removed: ["old.example"] });
     expect(calls).toEqual([
       "policy ls s --json",
@@ -625,23 +592,13 @@ describe("network", () => {
     expect(changedKeys({}, { "dir:/src/a": [] })).toEqual(new Set());
   });
 
-  it("keeps the gateway's rule as created, and guesses it for a host recorded before", () => {
-    // A gateway configured as host.docker.internal is that in policy too; a loopback one is localhost.
-    const gatewayOf = (base: string) => {
-      const dir = join(root, "claude");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: base } }));
-      return readGateway({ CLAUDE_CONFIG_DIR: dir }, root);
-    };
-    const literal = gatewayOf("http://host.docker.internal:4000");
-    const loopback = gatewayOf("http://127.0.0.1:4000");
-    expect([literal?.baseUrl, literal?.rule]).toEqual(["http://host.docker.internal:4000/", "host.docker.internal:4000"]);
-    expect([loopback?.baseUrl, loopback?.rule]).toEqual(["http://host.docker.internal:4000/", "localhost:4000"]);
-    expect(gatewayRuleOf({ gatewayBaseUrl: literal!.baseUrl, gatewayRule: literal!.rule })).toBe("host.docker.internal:4000");
-    expect(gatewayRuleOf({ gatewayBaseUrl: loopback!.baseUrl, gatewayRule: loopback!.rule })).toBe("localhost:4000");
+  it("keeps an old host's gateway rule as created, and guesses it for a host recorded before that", () => {
+    expect(gatewayRuleOf({ gatewayBaseUrl: "http://host.docker.internal:4000/", gatewayRule: "host.docker.internal:4000" })).toBe("host.docker.internal:4000");
+    expect(gatewayRuleOf({ gatewayBaseUrl: "http://host.docker.internal:4000/" })).toBe("localhost:4000");
     expect(gatewayRuleOf({ gatewayBaseUrl: "http://172.17.0.1:8317/" })).toBe("172.17.0.1:8317");
     expect(gatewayRuleOf({ gatewayBaseUrl: "https://gw.example/" })).toBe("gw.example:443");
     expect(gatewayRuleOf({ gatewayBaseUrl: null })).toBeNull();
+    expect(pluginRulesOf({ gatewayBaseUrl: null, front: { rule: "localhost:47000" } })).toEqual({ gateway: null, front: "localhost:47000" });
   });
 });
 
@@ -1194,6 +1151,26 @@ describe("names and records", () => {
     expect(listRecords(paths).map((entry) => entry.name)).toEqual(["paseo-host-app-0123abcd"]);
   });
 
+  it("reads a Kubernetes host recorded before the host front as one with a front", () => {
+    const { front: _front, routes: _routes, kube: _kube, ...rest } = record();
+    const old = { ...rest, kube: { port: 47001, placeholder: "sbx-cs-OLD", rule: "localhost:47001" }, kubeAccess: { context: "dev", file: "/k" } };
+    mkdirSync(paths.recordsDir, { recursive: true });
+    writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify(old));
+    expect(readRecord(paths, old.name)).toMatchObject({ kube: true, front: { port: 47001, rule: "localhost:47001" }, routes: [] });
+    // Hosts without it, and a gateway-only host, read as they are.
+    const gatewayOnly = { ...rest, gatewayBaseUrl: "http://172.17.0.1:8317/", gatewayPlaceholder: "sbx-cs-OLD" };
+    writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify(gatewayOnly));
+    expect(readRecord(paths, old.name)).toMatchObject({ kube: false, front: null, routes: [], gatewayPlaceholder: "sbx-cs-OLD" });
+    // Hosts made without Kubernetes were all written with `kube: null`.
+    writeFileSync(join(paths.recordsDir, `${old.name}.json`), JSON.stringify({ ...gatewayOnly, kube: null }));
+    expect(readRecord(paths, old.name)).toMatchObject({ kube: false, front: null, gatewayPlaceholder: "sbx-cs-OLD" });
+    writeFileSync(join(paths.recordsDir, "paseo-host-other-0123abce.json"), JSON.stringify({ ...old, name: "paseo-host-other-0123abce" }));
+    expect(listRecords(paths).map((entry) => [entry.name, entry.kube])).toEqual([
+      [old.name, false],
+      ["paseo-host-other-0123abce", true],
+    ]);
+  });
+
   it("labels and connects", () => {
     expect(hostLabel("/work/app", "main")).toBe("sbx · app/main");
     expect(hostConnection(4100, "a+b")).toBe("ws://127.0.0.1:4100?password=a%2Bb");
@@ -1201,7 +1178,7 @@ describe("names and records", () => {
 });
 
 describe("B", () => {
-  it("runs from the mounted install with nothing from this daemon's environment", () => {
+  it("runs from the mounted install with nothing from this daemon's environment, and keeps an old host's gateway env", () => {
     process.env.PASEO_SBX_TEST_SECRET = "leak-me";
     const args = daemonArgs(record({ gatewayBaseUrl: "http://172.17.0.1:8317/", gatewayPlaceholder: "sbx-cs-X" }), "/l/paseo-runtime");
     delete process.env.PASEO_SBX_TEST_SECRET;
@@ -1212,6 +1189,20 @@ describe("B", () => {
     // A B left running in the VM is replaced, not raced: it would hold ~/.paseo.
     expect(args.at(-1)).toMatch(/paseo daemon stop .*exec paseo daemon run$/s);
     expect(args.join(" ")).not.toContain("leak-me");
+  });
+
+  it("points Claude at the host front's gateway route, with the key read in the VM", () => {
+    const front = { front: { port: 47001, rule: "localhost:47001" }, routes: [{ name: "claude", kind: "claude-gateway" as const }] };
+    const args = daemonArgs(record(front), "/l/paseo-runtime");
+    expect(args.slice(0, 3)).toEqual(["exec", "-e", "ANTHROPIC_BASE_URL=http://host.docker.internal:47001/r/claude"]);
+    expect(args[3]).toBe("paseo-host-app-0123abcd");
+    // The key stays off every command line on the host.
+    expect(args.at(-1)).toContain('ANTHROPIC_AUTH_TOKEN="$(cat "$HOME/.paseo-sbx-front-key")"; export ANTHROPIC_AUTH_TOKEN');
+    expect(args.filter((arg) => arg.startsWith("ANTHROPIC_AUTH_TOKEN="))).toEqual([]);
+    // A Kubernetes-only front gives Claude nothing.
+    const kubeOnly = daemonArgs(record({ ...front, routes: [], kube: true, kubeAccess: { context: "dev", file: "/k" } }), "/l/paseo-runtime");
+    expect(kubeOnly.join(" ")).not.toContain("ANTHROPIC");
+    expect(kubeOnly.at(-1)).toContain("export KUBECONFIG=");
   });
 
   it("starts B's home from scratch with its config on stdin", async () => {
@@ -1397,6 +1388,8 @@ describe("provisioning", () => {
   let credentialEnv: string;
   /** B's config, as the last `prepareGuest` wrote it. */
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
+  /** The front keys written into the VM, in order. */
+  let frontKeys: string[];
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean };
   let deps: HostDeps;
   let kubeSettings: KubernetesSettings;
@@ -1415,11 +1408,14 @@ describe("provisioning", () => {
     // sbx 0.54 sets each declared credential's mode, `none` without one.
     credentialEnv = "SBX_CRED_OPENAI_MODE=none\nSBX_CRED_ANTHROPIC_MODE=none\n";
     guestConfig = null;
+    frontKeys = [];
     kubeSettings = { enabled: false, kubeconfig: "/fixture" };
+    let nextPort = 41234;
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
       if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
-      if (args[0] === "exec" && args[1] === "-i") guestConfig = JSON.parse(options!.input!);
+      if (args[0] === "exec" && args[1] === "-i" && args.at(-1)?.includes(".paseo-sbx-front-key")) frontKeys.push(options!.input!);
+      else if (args[0] === "exec" && args[1] === "-i") guestConfig = JSON.parse(options!.input!);
       if (args[0] === "create" && createHangs) {
         // Like a real sbx create: it ends only when the signal kills it.
         return new Promise((resolve) =>
@@ -1478,12 +1474,12 @@ describe("provisioning", () => {
       run,
       daemons: daemons as never,
       paseoInstall: () => install,
-      readGateway: () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" }),
-      freePort: async () => 41234,
+      readGateway: () => ({ baseUrl: "http://172.17.0.1:8317/", token: "sk-real" }),
+      freePort: async () => nextPort++,
       waitHealthy: async () => undefined,
       networkRules: async () => [],
       mcpServers: async () => [],
-      fronts: new KubeFronts({
+      fronts: new HostFronts({
         paths, run: (args: string[], options?: RunOptions) => deps.run(args, options), readGateway: () => deps.readGateway(),
         kubeSettings: async () => kubeSettings,
         readKubeconfig: async () => ({
@@ -1541,7 +1537,12 @@ describe("provisioning", () => {
       state: "active",
       serverId: "srv_b",
       registrationId: "hst_1",
-      gatewayPlaceholder: "sbx-cs-PH1",
+      // The gateway through the host front: a port and rule of its own, and no custom secret.
+      front: { port: 41235, rule: "localhost:41235" },
+      routes: [{ name: "claude", kind: "claude-gateway" }],
+      kube: false,
+      gatewayPlaceholder: null,
+      gatewayBaseUrl: null,
       workspaceId: "ws_1",
       step: null,
       workload: WORKLOAD.ref,
@@ -1553,6 +1554,27 @@ describe("provisioning", () => {
     ]);
     expect(readRecord(paths, name)?.state).toBe("active");
     expect(daemons.start).toHaveBeenCalledOnce();
+    expect(calls.some((args) => args[0] === "secret")).toBe(false);
+    expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "localhost:41235"]);
+    // The key: 0600 on this host, written in the VM over stdin, on no command line.
+    const keyFile = join(paths.root, "front", `${name}.key`);
+    expect(statSync(keyFile).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(keyFile)).mode & 0o777).toBe(0o700);
+    const key = readFileSync(keyFile, "utf8").trim();
+    expect(key.length).toBeGreaterThanOrEqual(32);
+    expect(frontKeys).toEqual([`${key}\n`]);
+    expect(calls.flat().join(" ")).not.toContain(key);
+    expect(reservedPorts(listRecords(paths), name).has(41235)).toBe(true);
+
+    // Recreate keeps the front's port and rotates the key; Remove drops it.
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+    const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+    expect(after.front).toEqual({ port: 41235, rule: "localhost:41235" });
+    expect(readFileSync(keyFile, "utf8").trim()).not.toBe(key);
+    expect(frontKeys.at(-1)).toBe(readFileSync(keyFile, "utf8"));
+    await removeHost(deps, hostsApi, name);
+    expect(existsSync(keyFile)).toBe(false);
   });
 
   describe("Kubernetes", () => {
@@ -1567,19 +1589,22 @@ describe("provisioning", () => {
       kubeAccess = { context: "dev", file, ticket: contexts[0].ticket! };
     });
 
-    it("gives only an opted-in sandbox the kubectl kit, its front's token, secret, rule and port", async () => {
+    it("gives only an opted-in sandbox the kubectl kit, its front's key, rule and port", async () => {
       const created = await createHost(deps, hostsApi, { source: repo, kubeAccess });
       const { name, port } = created.record;
       const create = calls.find((args) => args[0] === "create")!;
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref, ensureKubectlKit(paths.root)]);
-      const kube = created.record.kube!;
-      expect(kube).toEqual({ port: 41235, placeholder: "sbx-cs-PH1", rule: "localhost:41235" });
-      expect(kube.port).not.toBe(port);
+      const front = created.record.front!;
+      expect(front).toEqual({ port: 41235, rule: "localhost:41235" });
+      expect(front.port).not.toBe(port);
+      expect(created.record.kube).toBe(true);
+      // Claude's gateway shares the front.
+      expect(created.record.routes).toEqual([{ name: "claude", kind: "claude-gateway" }]);
       expect(created.record.kubeAccess).toEqual({ context: kubeAccess.context, file: kubeAccess.file });
       expect(created.record.kubeBinding).toBeTruthy();
-      expect(calls).toContainEqual(["secret", "set-custom", "--sandbox", name, "--host", "host.docker.internal", "--host", "localhost", "--env", "PASEO_SBX_KUBE_TOKEN", "--value-stdin"]);
+      expect(calls.some((args) => args[0] === "secret")).toBe(false);
       expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "localhost:41235"]);
-      const token = join(paths.root, "kube", `${name}.token`);
+      const token = join(paths.root, "front", `${name}.key`);
       expect(statSync(token).mode & 0o777).toBe(0o600);
       expect(calls.flat().join(" ")).not.toContain(readFileSync(token, "utf8").trim());
       // Its port is held for it like a published one, its own host's included.
@@ -1594,13 +1619,21 @@ describe("provisioning", () => {
         return args[0] === "ls" ? ok("[]") : base(args, options);
       };
       const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
-      expect(after.kube).toEqual(kube);
+      expect(after.front).toEqual(front);
+      expect(after.kube).toBe(true);
       // While the VM is made again, no other host can take the front's port.
       expect(heldAtCreate).toBe(true);
       expect(readFileSync(token, "utf8")).not.toBe(before);
       kubeSettings = { ...kubeSettings, enabled: false };
       await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess })).rejects.toThrow(/disabled/);
-      expect((await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess: null })).kube).toBeNull();
+      // Without Kubernetes, the front stays for Claude's gateway, with a new key.
+      const withoutKube = await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess: null });
+      expect([withoutKube.kube, withoutKube.front, withoutKube.kubeAccess]).toEqual([false, front, null]);
+      expect(existsSync(token)).toBe(true);
+      // Without Claude either, there is no front, and no key.
+      deps.readGateway = () => null;
+      const bare = await recreateHost(deps, hostsApi, name, { agents: ["codex"], kubeAccess: null });
+      expect([bare.front, bare.routes]).toEqual([null, []]);
       expect(existsSync(token)).toBe(false);
       kubeSettings = { ...kubeSettings, enabled: true };
       await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess });
@@ -1613,11 +1646,11 @@ describe("provisioning", () => {
       await createHost(deps, hostsApi, { source: repo, kubeAccess });
       calls.length = 0;
       const created = await createHost(deps, hostsApi, { source: repo });
-      expect(created.record.kube).toBeNull();
+      expect(created.record.kube).toBe(false);
       expect(created.record.kubeAccess).toBeNull();
+      expect(created.record.kubeBinding).toBeUndefined();
       const create = calls.find((args) => args[0] === "create")!;
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref]);
-      expect(calls.flat()).not.toContain("PASEO_SBX_KUBE_TOKEN");
     });
     it("rejects disabled, missing or stale-file selections before creating a VM", async () => {
       await expect(createHost(deps, hostsApi, { source: repo, kubeAccess: { ...kubeAccess, context: "missing" } })).rejects.toThrow(/not in the kubeconfig/);
@@ -1643,10 +1676,11 @@ describe("provisioning", () => {
     it("gives a Codex-only host no gateway, binds the OpenAI key and ChatGPT sign-in, and leaves Codex off without either", async () => {
       const created = await createHost(deps, hostsApi, { source: repo, agents: ["codex"] });
       expect(kits()).toEqual([codex().ref]);
-      // No gateway secret, rule or environment: the host has no Claude.
+      // No front, rule or environment: the host has no Claude.
       expect(calls.some((args) => args[0] === "secret")).toBe(false);
       expect(calls.some((args) => args[0] === "policy" && args[1] === "allow")).toBe(false);
-      expect(created.record).toMatchObject({ gatewayPlaceholder: null, gatewayBaseUrl: null, gatewayRule: null });
+      expect(created.record).toMatchObject({ front: null, routes: [], gatewayPlaceholder: null, gatewayBaseUrl: null, gatewayRule: null });
+      expect(frontKeys).toEqual([]);
       expect(bindings()).toEqual({
         bindings: { openai: { apiKey: { domains: ["api.openai.com", "openai.com"] }, oauth: { domains: ["auth.openai.com", "chatgpt.com"] } } },
       });
@@ -1676,7 +1710,7 @@ describe("provisioning", () => {
       deps.readGateway = () => null;
       const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude"] });
       expect(bindings().bindings).toEqual({ anthropic: { apiKey: { domains: ["api.anthropic.com", "mcp-proxy.anthropic.com"] } } });
-      expect(created.record.gatewayPlaceholder).toBeNull();
+      expect(created.record.front).toBeNull();
       expect(created.record.agents).toEqual([{ id: "claude", enabled: false, reason: "no Anthropic API key when it was created" }]);
     });
 
@@ -2067,10 +2101,12 @@ exec "${realGit}" "$@"
   it("never gives a new host a port another host holds, even a stopped one", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     writeRecord(paths, record({ name: "paseo-host-old-0000000a", port: 41001, state: "stopped", ports: [{ hostPort: 41002, sandboxPort: 3000 }] }));
-    const draws = [41001, 41002, 41003];
+    const draws = [41001, 41002, 41003, 41001, 41003, 41004];
     deps.freePort = async () => draws.shift()!;
     const created = await createHost(deps, hostsApi, { source: repo });
     expect(created.record.port).toBe(41003);
+    // Nor its own port to its front.
+    expect(created.record.front?.port).toBe(41004);
   });
 
   it("gives every worktree of a repository the same rules", async () => {
@@ -2281,6 +2317,8 @@ exec "${realGit}" "$@"
         error: null,
         mix: [{ id: "codex", ref: catalogAgent("codex")!.ref, version: catalogAgent("codex")!.version }],
         agents: [{ id: "codex", enabled: true, reason: null }],
+        front: null,
+        routes: [],
         gatewayPlaceholder: null,
         gatewayRule: null,
         memoryMiB: 4096,
@@ -2315,7 +2353,7 @@ exec "${realGit}" "$@"
       writeRecord(paths, { ...readRecord(paths, before.name)!, workload: null, mix: [], agents: [] });
       const after = await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
       expect(after).toMatchObject({ workload: WORKLOAD.ref, mix: [{ id: "claude" }], agents: [{ id: "claude", enabled: true }], state: "active" });
-      expect(after.gatewayPlaceholder).toBe("sbx-cs-PH1");
+      expect(after.routes).toEqual([{ name: "claude", kind: "claude-gateway" }]);
     });
 
     it("changes nothing when the VM's commits cannot be brought in", async () => {
@@ -2626,15 +2664,15 @@ exec "${realGit}" "$@"
     expect(started).toBe(true);
   });
 
-  it("opens the repository's network rules at creation, after the gateway", async () => {
+  it("opens the repository's network rules at creation, after the front's", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     deps.networkRules = async (key) => (key === repoKey() ? ["registry.npmjs.org:443"] : []);
     await createHost(deps, hostsApi, { source: repo });
     const name = nameOf();
     const allows = calls.filter((args) => args[0] === "policy" && args[1] === "allow").map((args) => args.at(-1));
-    expect(allows).toEqual(["172.17.0.1:8317", "registry.npmjs.org:443"]);
+    expect(allows).toEqual(["localhost:41235", "registry.npmjs.org:443"]);
     expect(calls).toContainEqual(["policy", "allow", "network", "--sandbox", name, "registry.npmjs.org:443"]);
-    expect(readRecord(paths, name)?.gatewayRule).toBe("172.17.0.1:8317");
+    expect(readRecord(paths, name)?.front?.rule).toBe("localhost:41235");
   });
 
   it("finishes a creation whose repository rule sbx refuses, and shows why on the host", async () => {
@@ -2884,7 +2922,7 @@ exec "${realGit}" "$@"
   it("keeps the gateway in the agents' credentials when the global secrets cannot be listed", async () => {
     const base = deps.run;
     deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 1, stdout: "", stderr: "sandboxd is not running" } : base(args, options));
-    deps.readGateway = () => ({ baseUrl: "http://172.17.0.1:8317/", rule: "172.17.0.1:8317", secretHosts: ["172.17.0.1"], token: "sk-real" });
+    deps.readGateway = () => ({ baseUrl: "http://172.17.0.1:8317/", token: "sk-real" });
     const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
     registerHostHandlers(
       { handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never,

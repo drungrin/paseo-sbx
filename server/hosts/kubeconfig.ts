@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { dynamicUnsupported, type CredentialSource } from "./kube-credentials";
 
 /**
- * This host's kubeconfig, as the Kubernetes front uses it: read through this host's kubectl
+ * This host's kubeconfig, as the host front uses it: read through this host's kubectl
  * (merged and flattened, so the plugin needs no YAML reader), the contexts it offers and how each
  * one signs in, what the front needs to reach a cluster with its credentials, and the kubeconfig a
  * VM gets, which points at the front and holds no credential.
@@ -226,8 +226,8 @@ export interface GuestKubeconfig {
 
 /**
  * The kubeconfig a VM gets: each chosen usable context at `http://host.docker.internal:<port>/c/<id>`,
- * one user whose `as:` is the placeholder sbx's proxy swaps for the front's token (kubectl sends it
- * as `Impersonate-User`, the front takes it off), the repository's namespaces, and a current context
+ * one user whose `as:` is the sandbox's front key (kubectl sends it as `Impersonate-User`, the
+ * front takes it off; sbx no longer swaps placeholders over http), the repository's namespaces, and a current context
  * (the repository's, else the host's, else the first, or none when the repository wants none).
  */
 export function guestKubeconfig(
@@ -236,7 +236,6 @@ export function guestKubeconfig(
     names: readonly string[];
     port: number;
     token: string;
-    placeholder: string;
     namespaces?: Record<string, string>;
     current?: string | null;
     noDefault?: boolean;
@@ -262,7 +261,7 @@ export function guestKubeconfig(
       preferences: {},
       ...(current ? { "current-context": current } : {}),
       clusters: contexts.map(({ name, id }) => ({ name, cluster: { server: `http://host.docker.internal:${input.port}/c/${id}` } })),
-      users: [{ name: "paseo-sbx", user: { as: input.placeholder } }],
+      users: [{ name: "paseo-sbx", user: { as: input.token } }],
       contexts: contexts.map(({ name, namespace }) => ({ name, context: { cluster: name, user: "paseo-sbx", ...(namespace ? { namespace } : {}) } })),
     },
     contexts,

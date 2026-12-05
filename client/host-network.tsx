@@ -9,8 +9,8 @@ import { useCheckHostAccess, useHostNetwork, useRepositoryRules } from "./host-q
 
 const SOURCE_LABEL = {
   kit: "Agent kit",
-  gateway: "Claude gateway",
-  kubernetes: "Kubernetes front",
+  gateway: "Claude gateway (old host)",
+  front: "Host front",
   repository: "Repository",
 } as const;
 

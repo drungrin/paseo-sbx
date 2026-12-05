@@ -27,9 +27,24 @@ function recordFile(paths: HostPaths, name: string): string {
   return join(paths.recordsDir, `${name}.json`);
 }
 
+/**
+ * A record as written before the host front: `kube` was the front itself (port, placeholder, rule).
+ * Its port and rule are the front's now; its key file is read where it was (`kubernetes.ts`).
+ */
+export function upgradeRecord(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const record = raw as Record<string, unknown>;
+  const kube = record.kube;
+  // Every host recorded without Kubernetes has `kube: null`, which a boolean's default does not cover.
+  if (kube === null) return { ...record, kube: false };
+  if (typeof kube !== "object") return raw;
+  const { port, rule } = kube as { port?: unknown; rule?: unknown };
+  return { ...record, kube: true, front: record.front ?? { port, rule } };
+}
+
 export function readRecord(paths: HostPaths, name: string): HostRecord | null {
   try {
-    return hostRecordSchema.parse(JSON.parse(readFileSync(recordFile(paths, name), "utf8")));
+    return hostRecordSchema.parse(upgradeRecord(JSON.parse(readFileSync(recordFile(paths, name), "utf8"))));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
