@@ -108,6 +108,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // The uncommitted count needs `git status`, which the folders answer skips: asked only for a clone.
   const counted = useHostBranches(branches.data && cloneable && effectiveMode === "clone" ? branches.data.root : null);
   const uncommitted = effectiveMode === "clone" ? (counted.data?.uncommitted ?? 0) : 0;
+  // A clone waits for the count, so the uncommitted alert is seen before Create.
+  const countPending = effectiveMode === "clone" && cloneable && !counted.data && !counted.error;
   const docker = useDockerStatus();
 
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
@@ -124,7 +126,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   useEffect(() => {
     if (settings.status !== "ready") return;
     setMode(repository ? (settings.values.hostWorkspaceMode[repository] ?? "clone") : "clone");
-    setExtras(repository ? mountDrafts(settings.values.hostMounts[repository] ?? []) : []);
+    // A sibling worktree remembered as an extra is this folder itself here: left out.
+    const root = branches.data?.root;
+    setExtras(repository ? mountDrafts((settings.values.hostMounts[repository] ?? []).filter((mount) => mount.path !== root)) : []);
   }, [repository, settingsReady]);
 
   const projectList = projects
@@ -141,6 +145,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const cpuCount = parseCount(cpus, 1);
   const sameAsBase = effectiveMode === "clone" && newBranch.trim() !== "" && newBranch.trim() === base;
   const extrasInvalid = mountsInvalid(extras);
+  const cloneReason = branches.data?.git ? "Not available: this repository has no commit yet." : "Not available: this folder is not a git repository.";
   const pendingPath = showCustomInput && otherPath.trim() !== "" && otherPath.trim() !== source;
   const modes = chosenModes(mix ?? [], known, drafts);
   const accessIssue = mix === null ? null : accessProblem(mix, known, drafts);
@@ -150,6 +155,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     !pendingPath &&
     Boolean(branches.data) &&
     (effectiveMode === "direct" || base !== null) &&
+    !countPending &&
     !sameAsBase &&
     !extrasInvalid &&
     mix !== null &&
@@ -214,6 +220,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       },
       {
         onSuccess: (created) => {
+          // Only a combination the server accepted becomes this folder's next default.
+          void remember(mix, mode, mounts);
           setKeys({});
           setDrafts((current) => withoutTokens(current));
           setConfiguringAgentId(null);
@@ -222,7 +230,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         },
       },
     );
-    void remember(mix, effectiveMode, mounts);
   }
 
   const hosts = records.data?.hosts ?? [];
@@ -382,13 +389,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                   <ChoiceCard
                     mode="radio"
                     title={MODE_TEXT.clone.title}
-                    description={
-                      cloneable
-                        ? MODE_TEXT.clone.description
-                        : branches.data.git
-                          ? "Not available: this repository has no commit yet."
-                          : "Not available: this folder is not a git repository."
-                    }
+                    description={cloneable ? MODE_TEXT.clone.description : cloneReason}
+                    accessibilityLabel={cloneable ? MODE_TEXT.clone.title : `${MODE_TEXT.clone.title}. ${cloneReason}`}
                     selected={effectiveMode === "clone"}
                     disabled={!cloneable}
                     onPress={() => setMode("clone")}
@@ -448,6 +450,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                       </View>
                     </ResponsiveRow>
 
+                    {counted.error ? (
+                      <Alert tone="warning" title="Could not count uncommitted changes" description={errorMessage(counted.error)} />
+                    ) : null}
                     {uncommitted > 0 ? (
                       <Alert
                         tone="warning"

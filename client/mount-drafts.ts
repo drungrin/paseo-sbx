@@ -73,8 +73,19 @@ export function mountPayload(drafts: readonly MountDraft[]): MountInput[] {
       const raw = draft.target.trim();
       const checked = raw ? checkTarget(raw) : null;
       const target = checked && "target" in checked ? checked.target : raw;
-      return { path: draft.path.trim(), ...(target ? { target } : {}), ...(draft.readOnly ? { readOnly: true } : {}) };
+      const path = draft.path.trim();
+      // A path in the sandbox equal to the folder's is no target: the server keeps none for it either.
+      return { path, ...(target && target !== path ? { target } : {}), ...(draft.readOnly ? { readOnly: true } : {}) };
     });
+}
+
+/**
+ * What Recreate sends as `mounts`: undefined when the rows are the recorded folders (the server keeps
+ * and checks those again), else the new list, `[]` when every folder was removed.
+ */
+export function recreateMounts(drafts: readonly MountDraft[], recorded: readonly { path: string; target?: string | null; readOnly?: boolean }[]): MountInput[] | undefined {
+  const next = mountPayload(drafts);
+  return sameMounts(next, mountPayload(mountDrafts(recorded))) ? undefined : next;
 }
 
 /** Two lists are the same extra folders (as payloads), for "changed since the record" checks. */

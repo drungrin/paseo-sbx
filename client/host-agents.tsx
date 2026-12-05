@@ -10,7 +10,7 @@ import { errorMessage, recreatable, startingMix } from "./format";
 import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
-import { mountDrafts, mountPayload, mountsInvalid, sameMounts, type MountDraft } from "./mount-drafts";
+import { mountDrafts, mountsInvalid, recreateMounts, type MountDraft } from "./mount-drafts";
 import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
 
 function ownAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes): string {
@@ -58,8 +58,7 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
     if (!ready || recreate.isPending) return;
     const typed = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
-    const mounts = mountPayload(extras);
-    const changed = !sameMounts(mounts, mountPayload(mountDrafts(record.mounts)));
+    const mounts = recreateMounts(extras, record.mounts);
     setConfirmOpen(false);
     recreate.mutate(
       {
@@ -68,7 +67,7 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
         kubeAccess: kubernetes.grant,
         ...(typed.length > 0 ? { secrets: typed } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
-        ...(changed ? { mounts } : {}),
+        ...(mounts ? { mounts } : {}),
       },
       {
         onSuccess: () => {

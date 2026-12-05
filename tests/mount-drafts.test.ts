@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blankMount, mountDrafts, mountPayload, mountProblems, mountsInvalid, sameMounts } from "../client/mount-drafts";
+import { blankMount, mountDrafts, mountPayload, mountProblems, mountsInvalid, recreateMounts, sameMounts } from "../client/mount-drafts";
 import { hostTitle, mountLine } from "../shared/workspace";
 import { hostLabel } from "../server/hosts/provision";
 
@@ -66,5 +66,19 @@ describe("mount drafts", () => {
     expect(payload).toEqual([{ path: "/w/libs", readOnly: true }, { path: "/w/api", target: "/work/api" }]);
     expect(sameMounts(payload, mountPayload(mountDrafts(recorded)))).toBe(true);
     expect(sameMounts(payload, mountPayload([row("/w/libs", "", false), row("/w/api", "/work/api")]))).toBe(false);
+  });
+
+  it("drops a path in the sandbox equal to the folder's, as the server does", () => {
+    expect(mountPayload([row("/w/api", "/w/api")])).toEqual([{ path: "/w/api" }]);
+    expect(mountPayload([row("/w/api", "/w/api/")])).toEqual([{ path: "/w/api" }]);
+  });
+
+  it("sends Recreate's folders only when changed, [] when all were removed", () => {
+    const recorded = [{ path: "/w/libs", target: null, readOnly: true }];
+    expect(recreateMounts(mountDrafts(recorded), recorded)).toBeUndefined();
+    expect(recreateMounts([], recorded)).toEqual([]);
+    expect(recreateMounts([blankMount()], recorded)).toEqual([]);
+    expect(recreateMounts([row("/w/libs")], recorded)).toEqual([{ path: "/w/libs" }]);
+    expect(recreateMounts([], [])).toBeUndefined();
   });
 });

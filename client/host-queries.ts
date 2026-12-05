@@ -70,9 +70,8 @@ export function useHostRecords(creating = false) {
   });
 }
 
-/** Branches of a repository on this host; null source while none is chosen. */
 /**
- * The branches of a folder on this host. With `folders`, a folder outside git or a repository with
+ * The branches of a folder on this host; off while `source` is null. With `folders`, a folder outside git or a repository with
  * no commit is answered too (direct mode), and no `git status` runs there (`uncommitted` is 0): ask
  * again without it for a clone's uncommitted count.
  */

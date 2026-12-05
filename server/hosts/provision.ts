@@ -198,7 +198,6 @@ async function unreservedPort(deps: Pick<HostDeps, "paths" | "freePort">): Promi
   throw new Error("no free port that no sandbox host holds: try again");
 }
 
-
 export { hostTitle };
 
 export function hostLabel(source: string, branch: string | null): string {

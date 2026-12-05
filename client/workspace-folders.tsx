@@ -43,7 +43,7 @@ function WorktreeNotice({ path }: { path: string }) {
   if (!info.data?.gitDirOutside) return null;
   return (
     <HelperText tone="warning">
-      This folder's git data lives outside it (a worktree or submodule): git will not work in it inside the VM unless you also add its repository's .git folder here.
+      This folder's git data lives outside it (a worktree or submodule): git will not work in it inside the VM unless its repository's git folder is mounted too.
     </HelperText>
   );
 }
@@ -72,7 +72,7 @@ export function ExtraFolders({
       <View style={{ gap: 2 }}>
         <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>Additional folders</Text>
         <HelperText>
-          Other folders the agents can use, such as the other repositories of a project. Each is mounted directly (never cloned), at its own path unless you choose another; writable unless read-only.
+          Other folders the agents can use, such as the other repositories of a project. Each is mounted directly (never cloned), at its real path on this host (symlinks followed) unless you choose another; writable unless read-only.
         </HelperText>
       </View>
       {drafts.map((draft, index) => (
@@ -96,7 +96,7 @@ export function ExtraFolders({
               </Field>
             </View>
             <View style={{ flex: 2 }}>
-              <Field label="Path in the sandbox (optional)" hint="Empty: the same path." error={problems[index]?.target ?? null}>
+              <Field label="Path in the sandbox (optional)" hint="Empty: its real path on this host." error={problems[index]?.target ?? null}>
                 <Input
                   value={draft.target}
                   onChangeText={(target) => update(index, { target })}
@@ -127,7 +127,8 @@ export function ExtraFolders({
               size="sm"
             />
           </View>
-          <WorktreeNotice path={draft.path} />
+          {/* Keyed by the path: a row that moves up after a removal does not show the removed row's notice. */}
+          <WorktreeNotice key={draft.path} path={draft.path} />
         </View>
       ))}
       {drafts.some((draft) => !draft.readOnly && draft.path.trim() !== "") ? (

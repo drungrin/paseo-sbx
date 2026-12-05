@@ -624,9 +624,9 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       description="Manage isolated Docker Sandboxes VMs, their ports, agents, network rules, MCP servers and secrets."
       notes={[
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
-        "Remove deletes the VM, its agents and history, and the staging clone. Fetch any commits you want to keep first (`git fetch sandbox-<sandbox>` in the staging clone).",
+        "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
-        "Recreate (under a host's Agents tab) rebuilds the VM on the same branch with updated agents while keeping commits in the staging clone.",
+        "Recreate (under a host's Agents tab) rebuilds the VM with updated agents and additional folders, keeping its name, port and workspace mode; in clone mode also its branch and the commits in the staging clone.",
       ]}
       compact={layout.compact}
       theme={theme}
