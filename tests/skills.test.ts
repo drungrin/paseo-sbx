@@ -154,6 +154,10 @@ describe("skills library", () => {
     host(A, { skills: ["one"] });
     await importSkills({ paths, run });
     expect(calls).toContainEqual(["skills", "import", "--no-input"]);
+    // sbx 0.55 with --no-input, for a skill already in the store.
+    results["skills import"] = { code: 1, stdout: "", stderr: "error: prompts are disabled by --no-input; run without --no-input to answer the prompt" };
+    await expect(importSkills({ paths, run })).rejects.toThrow(/already in the library: do it again with replace/);
+    delete results["skills import"];
     expect(readFileSync(join(skillsDir(paths, A), "one", "SKILL.md"), "utf8")).toBe("v1");
     skill("one", { "SKILL.md": "v2" });
     await updateSkills({ paths, run }, ["one"]);

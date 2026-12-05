@@ -301,6 +301,14 @@ function checkRepository(repository: string): string {
   return value;
 }
 
+/** sbx asks before replacing a skill of the same name, which `--no-input` turns into a failure: said plainly. */
+function askedToReplace(error: unknown): never {
+  if (error instanceof Error && error.message.includes("prompts are disabled")) {
+    throw new Error("some of these skills are already in the library: do it again with replace to overwrite them");
+  }
+  throw error;
+}
+
 /**
  * Adds skills from a git repository to the library (`sbx skills add`), then refreshes the copies of
  * the hosts that have them. Without `replace`, sbx refuses to replace a skill of the same name.
@@ -317,14 +325,16 @@ export async function addSkills(
       ["skills", "add", "--no-input", ...(input.replace ? ["--force"] : []), ...(input.skills?.length ? ["--skill", input.skills.join(",")] : []), "--", repository],
       `sbx skills add ${repository}`,
       { timeoutMs: 600_000 },
-    ),
+    ).catch(askedToReplace),
   );
   await refreshSkills(deps, input.skills?.length ? input.skills : undefined);
 }
 
 /** Imports this host's skills (`~/.agents/skills`, `~/.claude/skills`, …) into the library, then refreshes the copies. */
 export async function importSkills(deps: { paths: HostPaths; run: SbxRunner }, replace = false): Promise<void> {
-  await libraryTurn(() => sbxOk(deps.run, ["skills", "import", "--no-input", ...(replace ? ["--force"] : [])], "sbx skills import", { timeoutMs: 300_000 }));
+  await libraryTurn(() =>
+    sbxOk(deps.run, ["skills", "import", "--no-input", ...(replace ? ["--force"] : [])], "sbx skills import", { timeoutMs: 300_000 }).catch(askedToReplace),
+  );
   await refreshSkills(deps);
 }
 
