@@ -215,16 +215,6 @@ describe("instance policy", () => {
       ],
     });
 
-  it("refuses an sbx older than the minimum before touching the instance's policy", async () => {
-    const calls: string[][] = [];
-    const run: SbxRunner = async (args) => {
-      calls.push(args);
-      return args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : ok(rules());
-    };
-    await expect(ensureInstance(run)).rejects.toThrow(/needs sbx 0\.55\.0 or later; this host has 0\.54\.1/);
-    expect(calls).toEqual([["version"]]);
-  });
-
   it("initializes a new instance deny-all", async () => {
     const calls: string[][] = [];
     let initialized = false;
@@ -238,7 +228,7 @@ describe("instance policy", () => {
       return initialized ? ok(rules()) : { code: 1, stdout: "", stderr: "error: global network policy has not been initialized" };
     };
     await ensureInstance(run);
-    expect(calls.map((args) => args.join(" "))).toEqual(["version", "policy ls --json", "policy init deny-all", "policy ls --json"]);
+    expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
   });
 
   /** An sbx whose settings remember what was set, with a few failures on demand. */
@@ -1510,6 +1500,21 @@ describe("provisioning", () => {
     return calls.find((args) => args[0] === "create")![3];
   }
 
+  it("refuses to create or recreate with an sbx older than the plugin's minimum, before anything is made", async () => {
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : base(args, options));
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/needs sbx 0\.55\.0 or later; this host has 0\.54\.1/);
+    expect(calls.filter((args) => args[0] !== "version")).toEqual([]);
+    expect(listRecords(paths)).toEqual([]);
+    deps.run = base;
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const created = await createHost(deps, hostsApi, { source: repo });
+    deps.run = async (args, options) => (args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : base(args, options));
+    const before = calls.length;
+    await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] })).rejects.toThrow(/needs sbx 0\.55\.0/);
+    expect(calls.slice(before).filter((args) => args[0] !== "version")).toEqual([]);
+  });
+
   it("creates, verifies, starts and registers a sandbox host", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const created = await createHost(deps, hostsApi, { source: repo, memoryMiB: 2048 });
@@ -2601,7 +2606,7 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, prepared.name)).toBeNull();
     expect(cancelCreation(prepared.name)).toBe(true);
     await expect(creation).rejects.toThrow(/Cancelled/);
-    expect(calls.filter((args) => args[0] !== "settings")).toEqual([]);
+    expect(calls.filter((args) => args[0] !== "settings" && args[0] !== "version")).toEqual([]);
     secure();
     await starting;
     expect(started).toBe(true);
