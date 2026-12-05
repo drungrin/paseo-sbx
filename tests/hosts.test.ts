@@ -104,6 +104,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     serverId: null,
     front: null,
     routes: [],
+    access: [],
     kube: false,
     kubeAccess: null,
     gatewayPlaceholder: null,
@@ -598,7 +599,10 @@ describe("network", () => {
     expect(gatewayRuleOf({ gatewayBaseUrl: "http://172.17.0.1:8317/" })).toBe("172.17.0.1:8317");
     expect(gatewayRuleOf({ gatewayBaseUrl: "https://gw.example/" })).toBe("gw.example:443");
     expect(gatewayRuleOf({ gatewayBaseUrl: null })).toBeNull();
-    expect(pluginRulesOf({ gatewayBaseUrl: null, front: { rule: "localhost:47000" } })).toEqual({ gateway: null, front: "localhost:47000" });
+    expect(pluginRulesOf({ gatewayBaseUrl: null, front: { rule: "localhost:47000" } })).toEqual({ gateway: null, front: "localhost:47000", endpoints: [] });
+    // Its agents' HTTPS endpoints, each once.
+    const endpoint = { rule: "api.example.com:8443" };
+    expect(pluginRulesOf({ gatewayBaseUrl: null, access: [endpoint, endpoint, { rule: null }] })).toMatchObject({ endpoints: ["api.example.com:8443"] });
   });
 });
 
@@ -1577,6 +1581,139 @@ describe("provisioning", () => {
     expect(existsSync(keyFile)).toBe(false);
   });
 
+  describe("agent endpoints", () => {
+    const TOKEN = "fake-endpoint-token-0001";
+    let inputs: Map<string, string>;
+
+    beforeEach(() => {
+      inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+      inputs = new Map();
+      const base = deps.run;
+      deps.run = async (args, options) => {
+        if (options?.input !== undefined) inputs.set(args.join(" "), options.input);
+        return base(args, options);
+      };
+    });
+
+    const indexOf = (match: (args: string[]) => boolean) => calls.findIndex(match);
+
+    it("gives an HTTPS endpoint its token through an sbx custom secret before the VM, and its rule after", async () => {
+      const created = await createHost(deps, hostsApi, {
+        source: repo,
+        agents: ["codex"],
+        access: { codex: { mode: "endpoint", url: "https://api.example.com:8443/v1", token: TOKEN, model: "gpt-x" } },
+      });
+      const name = nameOf();
+      const entry = created.record.access[0];
+      expect(entry).toMatchObject({ id: "codex", mode: "endpoint", url: "https://api.example.com:8443/v1", token: "sbx", rule: "api.example.com:8443", model: "gpt-x" });
+      const setCustom = indexOf((args) => args[1] === "set-custom");
+      expect(calls[setCustom]).toEqual(["secret", "set-custom", "--sandbox", name, "--host", "api.example.com", "--placeholder", entry.placeholder, "--value-stdin"]);
+      expect(inputs.get(calls[setCustom].join(" "))).toBe(TOKEN);
+      const create = indexOf((args) => args[0] === "create");
+      const rule = indexOf((args) => args.join(" ") === `policy allow network --sandbox ${name} api.example.com:8443`);
+      expect(setCustom).toBeLessThan(create);
+      expect(rule).toBeGreaterThan(create);
+      // The token on no command line and in no record; no openai binding for Codex; no front needed.
+      expect(calls.flat()).not.toContain(TOKEN);
+      expect(readFileSync(join(paths.recordsDir, `${name}.json`), "utf8")).not.toContain(TOKEN);
+      expect(existsSync(bindingsFile(paths))).toBe(false);
+      expect(created.record.front).toBeNull();
+      expect(created.record.agents).toEqual([{ id: "codex", enabled: true, reason: null }]);
+      expect(guestConfig?.agents?.providers.codex).toEqual({ enabled: false });
+      expect(guestConfig?.agents?.providers["codex-endpoint"]).toEqual({
+        enabled: true,
+        extends: "codex",
+        label: "Codex (endpoint)",
+        env: { OPENAI_BASE_URL: "https://api.example.com:8443/v1", OPENAI_API_KEY: entry.placeholder },
+        models: [{ id: "gpt-x", label: "gpt-x", isDefault: true }],
+      });
+      // Repository rules leave the endpoint's rule alone.
+      expect((await import("../server/hosts/gateway")).pluginRulesOf(readRecord(paths, name)!).endpoints).toEqual(["api.example.com:8443"]);
+    });
+
+    it("removes an HTTPS endpoint's secret when the VM is never made, and its rule too once it was", async () => {
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "create" ? { code: 1, stdout: "", stderr: "no VM today" } : base(args, options));
+      const access = { claude: { mode: "endpoint" as const, url: "https://api.example.com", token: TOKEN } };
+      await expect(createHost(deps, hostsApi, { source: repo, access })).rejects.toThrow(/no VM today/);
+      const first = calls.find((args) => args[1] === "set-custom")![3];
+      const placeholder = calls.find((args) => args[1] === "set-custom")![7];
+      expect(first).toMatch(/^paseo-host-app-/);
+      expect(calls).toContainEqual(["secret", "rm", "--placeholder", placeholder, "--sandbox", first, "-f"]);
+      expect(listRecords(paths)).toEqual([]);
+
+      deps.run = base;
+      calls.length = 0;
+      deps.waitHealthy = async () => {
+        throw new Error("B never answered");
+      };
+      await expect(createHost(deps, hostsApi, { source: repo, access })).rejects.toThrow(/B never answered/);
+      const second = nameOf();
+      const again = calls.find((args) => args[1] === "set-custom")![7];
+      expect(calls).toContainEqual(["policy", "rm", "network", "--sandbox", second, "--resource", "api.example.com:443", "-f"]);
+      expect(calls).toContainEqual(["secret", "rm", "--placeholder", again, "--sandbox", second, "-f"]);
+      expect(calls).toContainEqual(["rm", "-f", second]);
+      expect(listRecords(paths)).toEqual([]);
+    });
+
+    it("reaches a plain-HTTP endpoint through the host front, its token kept on this host", async () => {
+      const created = await createHost(deps, hostsApi, {
+        source: repo,
+        agents: ["antigravity"],
+        access: { antigravity: { mode: "endpoint", url: "http://127.0.0.1:4000", token: TOKEN } },
+      });
+      const { name, front } = created.record;
+      expect(front).toEqual({ port: 41235, rule: "localhost:41235" });
+      expect(created.record.routes).toEqual([{ name: "antigravity", kind: "endpoint" }]);
+      expect(created.record.access[0]).toMatchObject({ mode: "endpoint", token: "host", placeholder: null, rule: null });
+      const file = join(paths.root, "endpoints", `${name}.json`);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ antigravity: TOKEN });
+      // The VM gets the front's route and its key; never the token, and no sbx secret.
+      const key = frontKeys[0].trim();
+      expect(guestConfig?.agents?.providers.antigravity).toEqual({
+        enabled: true,
+        env: { GOOGLE_GEMINI_BASE_URL: "http://host.docker.internal:41235/r/antigravity", GEMINI_API_KEY: key },
+      });
+      expect([...inputs.values()].join("\n")).not.toContain(TOKEN);
+      expect(calls.some((args) => args[0] === "secret")).toBe(false);
+      await removeHost(deps, hostsApi, name);
+      expect(existsSync(file)).toBe(false);
+    });
+
+    it("writes Pi's endpoint files after its kit's settings", async () => {
+      await createHost(deps, hostsApi, {
+        source: repo,
+        agents: ["pi"],
+        access: { pi: { mode: "endpoint", url: "https://api.example.com/v1", token: TOKEN, apiType: "openai-completions", model: "m-1" } },
+      });
+      const written = calls.find((args) => args[0] === "exec" && args.at(-1)?.includes(".pi/agent"))!;
+      const files = JSON.parse(inputs.get(written.join(" "))!);
+      expect(files.settings).toEqual({ defaultProvider: "paseo-sbx", defaultModel: "m-1" });
+      expect(files.models.providers["paseo-sbx"]).toMatchObject({ baseUrl: "https://api.example.com/v1", api: "openai-completions" });
+      expect(files.models.providers["paseo-sbx"].apiKey).toMatch(/^sbx-cs-/);
+    });
+
+    it("refuses a Recreate whose HTTPS endpoint has no token again, before anything changes", async () => {
+      const created = await createHost(deps, hostsApi, { source: repo, access: { claude: { mode: "endpoint", url: "https://api.example.com", token: TOKEN, auth: "api-key" } } });
+      const before = calls.length;
+      await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] })).rejects.toThrow(/needs its token/);
+      expect(calls.slice(before).filter((args) => args[0] !== "version")).toEqual([]);
+      expect(readRecord(paths, created.record.name)).toMatchObject({ state: "active", recreating: false });
+      // Given again, the endpoint is kept with a new placeholder; another mode drops it and its rule.
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+      const again = await recreateHost(deps, hostsApi, created.record.name, {
+        agents: ["claude"],
+        access: { claude: { mode: "endpoint", url: "https://api.example.com", token: TOKEN, auth: "api-key" } },
+      });
+      expect(again.access[0]).toMatchObject({ mode: "endpoint", auth: "api-key", token: "sbx" });
+      expect(again.access[0].placeholder).not.toBe(created.record.access[0].placeholder);
+      const keyed = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], access: { claude: { mode: "key" } } });
+      expect(keyed.access).toEqual([expect.objectContaining({ id: "claude", mode: "key", url: null, rule: null })]);
+    });
+  });
+
   describe("Kubernetes", () => {
     let kubeAccess: KubeSelection;
 
@@ -2120,7 +2257,7 @@ exec "${realGit}" "$@"
       return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
     };
     const key = repoKey();
-    expect((await prepareHost({ source: worktree }, deps.readGateway)).repository).toBe(key);
+    expect((await prepareHost({ source: worktree }, deps)).repository).toBe(key);
     await reconcileNetwork(deps, (repository) => (repository === key ? ["shared.example"] : ["other.example"]), new Set([key]));
     const allows = calls.filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
     expect(allows).toEqual([
@@ -2649,7 +2786,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
     let started = false;
     const starting = startHost(deps, hostsApi, "paseo-host-app-0123abcd").then(() => (started = true));
-    const prepared = await prepareHost({ source: repo }, deps.readGateway);
+    const prepared = await prepareHost({ source: repo }, deps);
     const creation = createHost(deps, hostsApi, { source: repo }, prepared);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(started).toBe(false);
@@ -2933,24 +3070,41 @@ exec "${realGit}" "$@"
       },
       async () => ({}),
     );
-    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+    const listed = (await handlers.get("hosts.agent-credentials")!({}, {})) as { agents: Array<{ id: string; modes: unknown[]; defaultMode: string | null }> };
+    expect(listed).toMatchObject({
       gateway: true,
       gatewayError: null,
       global: null,
       signIns: null,
       globalError: expect.stringMatching(/sandboxd is not running/),
     });
+    // The cards' modes: Claude's gateway by default; the sign-in cannot be offered without the list.
+    expect(listed.agents.find((agent) => agent.id === "claude")).toMatchObject({ defaultMode: "gateway" });
+    expect(listed.agents.find((agent) => agent.id === "codex")).toEqual({
+      id: "codex",
+      modes: [
+        { mode: "signin", available: false, reason: "the instance's secrets could not be listed" },
+        { mode: "key", available: true, reason: null },
+        { mode: "endpoint", available: true, reason: null },
+      ],
+      defaultMode: "key",
+    });
     deps.readGateway = () => {
       throw new Error("settings.json is not valid JSON");
     };
     deps.run = async (args, options) => (args[0] === "secret" && args[1] === "ls" ? { code: 0, stdout: '{"secrets":[{"type":"service","name":"openai"}]}', stderr: "" } : base(args, options));
-    expect(await handlers.get("hosts.agent-credentials")!({}, {})).toEqual({
+    const broken = (await handlers.get("hosts.agent-credentials")!({}, {})) as { agents: Array<{ id: string; modes: Array<{ mode: string; available: boolean }>; defaultMode: string | null }> };
+    expect(broken).toMatchObject({
       gateway: false,
       gatewayError: "settings.json is not valid JSON",
       global: ["openai"],
       signIns: [],
       globalError: null,
     });
+    // A broken Claude settings file closes only the gateway: Claude's endpoint and key stay open, with no default.
+    const claude = broken.agents.find((agent) => agent.id === "claude")!;
+    expect(claude.defaultMode).toBeNull();
+    expect(claude.modes.map(({ mode, available }) => [mode, available])).toEqual([["gateway", false], ["endpoint", true], ["key", true]]);
   });
 
   it("refuses to publish on another host's connection port, through the RPC", async () => {

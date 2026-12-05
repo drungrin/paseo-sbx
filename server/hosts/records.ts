@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { derivedAccess } from "../../shared/access";
 import { hostRecordSchema, type HostRecord } from "../../shared/hosts";
 import type { HostPaths } from "./paths";
 
@@ -28,18 +29,25 @@ function recordFile(paths: HostPaths, name: string): string {
 }
 
 /**
- * A record as written before the host front: `kube` was the front itself (port, placeholder, rule).
- * Its port and rule are the front's now; its key file is read where it was (`kubernetes.ts`).
+ * A record as written by an earlier version. Before the host front, `kube` was the front itself
+ * (port, placeholder, rule): its port and rule are the front's now, and its key file is read where it
+ * was (`kubernetes.ts`). Before per-agent access, `access` is worked out from the rest.
  */
 export function upgradeRecord(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
-  const record = raw as Record<string, unknown>;
+  let record = raw as Record<string, unknown>;
   const kube = record.kube;
   // Every host recorded without Kubernetes has `kube: null`, which a boolean's default does not cover.
-  if (kube === null) return { ...record, kube: false };
-  if (typeof kube !== "object") return raw;
-  const { port, rule } = kube as { port?: unknown; rule?: unknown };
-  return { ...record, kube: true, front: record.front ?? { port, rule } };
+  if (kube === null) record = { ...record, kube: false };
+  else if (kube && typeof kube === "object") {
+    const { port, rule } = kube as { port?: unknown; rule?: unknown };
+    record = { ...record, kube: true, front: record.front ?? { port, rule } };
+  }
+  // A record from before per-agent access: worked out from what it kept (`derivedAccess`).
+  if (record.access === undefined && record.state !== "provisioning") {
+    record = { ...record, access: derivedAccess(record as Parameters<typeof derivedAccess>[0]) };
+  }
+  return record;
 }
 
 export function readRecord(paths: HostPaths, name: string): HostRecord | null {

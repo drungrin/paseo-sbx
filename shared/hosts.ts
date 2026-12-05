@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID } from "./catalog";
 
 /**
@@ -73,8 +74,17 @@ export const hostRecordSchema = z.object({
    * keeps the port and makes a new key.
    */
   front: z.object({ port: z.number().int(), rule: z.string() }).nullable().default(null),
-  /** The front's injection routes (`/r/<name>`): the Claude gateway, from the Claude settings on this host. */
-  routes: z.array(z.object({ name: z.string(), kind: z.enum(["claude-gateway"]) })).default([]),
+  /**
+   * The front's injection routes (`/r/<name>`): the Claude gateway, from the Claude settings on this
+   * host, and each agent's endpoint reached through the front (named after the agent).
+   */
+  routes: z.array(z.object({ name: z.string(), kind: z.enum(["claude-gateway", "endpoint"]) })).default([]),
+  /**
+   * How each agent of its mix reaches its model (`shared/access.ts`), decided when its VM was made:
+   * the mode, an endpoint's URL and options, and where its token lives, never the token. Records
+   * from before it get it worked out on read (`derivedAccess`).
+   */
+  access: z.array(accessEntrySchema).default([]),
   /** Its VM was made with Kubernetes, served on the front. */
   kube: z.boolean().default(false),
   /** Explicit grant for this sandbox; old unscoped records have none, even if they have a front. */
@@ -153,6 +163,13 @@ export const createHostRpc = defineRpc({
      * Only the services of its agents' credentials; the values go to sbx through stdin.
      */
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
+    /**
+     * How each agent reaches its model, by catalog id (`shared/access.ts`). An agent left out (or
+     * no map at all) gets what it got before endpoints existed: Claude the Host gateway when the
+     * Claude settings have one, else its key; Codex the ChatGPT sign-in when the instance has one,
+     * else its key; every other agent its key.
+     */
+    access: accessMapSchema.optional(),
   }),
   output: operationViewSchema,
 });
@@ -174,6 +191,17 @@ export const agentCredentialsRpc = defineRpc({
     /** Those of them that are a sign-in (ChatGPT for `openai`) rather than a key; null with `global`. */
     signIns: z.array(z.string()).nullable(),
     globalError: z.string().nullable(),
+    /**
+     * Each catalog agent's access modes on this instance now, in the card's order: whether each can
+     * be chosen (and why not), and the mode an agent left out of `access` gets.
+     */
+    agents: z.array(
+      z.object({
+        id: z.string(),
+        modes: z.array(z.object({ mode: accessModeSchema, available: z.boolean(), reason: z.string().nullable() })),
+        defaultMode: accessModeSchema.nullable(),
+      }),
+    ),
   }),
 });
 
@@ -234,6 +262,12 @@ export const recreateHostRpc = defineRpc({
     /** Chosen context; null explicitly removes access, omission keeps the existing choice. */
     kubeAccess: kubeSelectionSchema.extend({ keep: z.boolean().optional() }).nullable().optional(),
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
+    /**
+     * As in `hosts.create`. An agent left out keeps its recorded endpoint (an HTTPS one needs its
+     * token again, since sbx drops a sandbox's secrets with its VM: Recreate is refused before
+     * anything changes); any other mode follows the defaults of `hosts.create`.
+     */
+    access: accessMapSchema.optional(),
   }),
   output: operationViewSchema,
 });
@@ -260,7 +294,7 @@ export const hostBranchesRpc = defineRpc({
   }),
 });
 
-const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "front", "repository"]) });
+const ruleSchema = z.object({ resource: z.string(), source: z.enum(["kit", "gateway", "front", "endpoint", "repository"]) });
 
 /**
  * A sandbox host's network: the allow rules sbx applies to it (by source) and what it tried to

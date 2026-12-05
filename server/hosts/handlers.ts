@@ -35,6 +35,8 @@ import {
   type DockerSignInView,
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
+import { CATALOG } from "../../shared/catalog";
+import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
 import { pluginRulesOf } from "./gateway";
@@ -127,7 +129,7 @@ export function registerHostHandlers(
   });
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
-    const prepared = await prepareHost(input, deps.readGateway);
+    const prepared = await prepareHost(input, deps);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
       return {
@@ -162,7 +164,7 @@ export function registerHostHandlers(
     } catch (error) {
       globalError = error instanceof Error ? error.message : String(error);
     }
-    return { gateway, gatewayError, global, signIns, globalError };
+    return { gateway, gatewayError, global, signIns, globalError, agents: accessAvailability(CATALOG, { present: gateway, error: gatewayError }, signIns) };
   });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
@@ -198,10 +200,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });

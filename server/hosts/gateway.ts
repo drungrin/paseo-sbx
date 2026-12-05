@@ -63,7 +63,13 @@ export function gatewayRuleOf(record: { gatewayRule?: string | null; gatewayBase
   return `${url.hostname === "host.docker.internal" ? "localhost" : url.hostname}:${port}`;
 }
 
-/** The rules the plugin made for a host (`PluginRules`): its front's, and an old host's gateway rule. */
-export function pluginRulesOf(record: { gatewayRule?: string | null; gatewayBaseUrl: string | null; front?: { rule: string } | null }) {
-  return { gateway: gatewayRuleOf(record), front: record.front?.rule ?? null };
+/** The rules the plugin made for a host (`PluginRules`): its front's, its endpoints', and an old host's gateway rule. */
+export function pluginRulesOf(record: {
+  gatewayRule?: string | null;
+  gatewayBaseUrl: string | null;
+  front?: { rule: string } | null;
+  access?: readonly { rule: string | null }[];
+}) {
+  const endpoints = [...new Set((record.access ?? []).flatMap((entry) => (entry.rule ? [entry.rule] : [])))];
+  return { gateway: gatewayRuleOf(record), front: record.front?.rule ?? null, endpoints };
 }

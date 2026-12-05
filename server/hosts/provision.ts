@@ -3,14 +3,17 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
+import type { AccessInput } from "../../shared/access";
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
-import { agentStates, approvalsOf, checkSecrets, credentialModes, guestProviders, mixOf, servicesOf } from "./agents";
+import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
+import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, guestProviders, mixOf, piFiles, servicesOf, type GuestEndpoint } from "./agents";
 import { approveCredentials } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
-import { CLAUDE_GATEWAY_ROUTE, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
+import { removeEndpointTokens, writeEndpointTokens, readEndpointToken } from "./endpoint-tokens";
+import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
@@ -22,7 +25,7 @@ import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
 import { HostSbxError, hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
-import { removeHostSecret, setHostSecret } from "./secrets";
+import { listHostSecrets, removeCustomSecret, removeHostSecret, setCustomSecret, setHostSecret } from "./secrets";
 import { checkBranchName, cloneStaging, inspectSource, saveSandboxCommits, startBranch, type SourceInfo } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
@@ -58,6 +61,8 @@ export interface CreateHostInput {
   kubeAccess?: KubeSelection;
   /** Secrets for this sandbox only, stored before its VM is created. */
   secrets?: { service: string; value: string }[];
+  /** How each agent reaches its model, by catalog id (`shared/access.ts`); an agent left out gets the default. */
+  access?: Record<string, AccessInput>;
 }
 
 /** Creations running in this process, by sandbox name; Cancel aborts one. */
@@ -106,19 +111,26 @@ export interface PreparedHost {
   name: string;
   /** Its agents, from the catalog. */
   mix: CatalogAgent[];
-  /** The Claude gateway it gets: only with Claude, read once. */
+  /** The Claude gateway it gets: only with Claude in gateway mode, read once. */
   gateway: Gateway | null;
+  /** Each agent's access (`resolveAccess`), endpoint tokens included: never recorded. */
+  access: AgentAccess[];
+}
+
+/** The instance's global sign-ins, for the access checks (`resolveAccess`). */
+function signInsOf(run: SbxRunner): () => Promise<readonly string[]> {
+  return async () => (await listHostSecrets(run, "")).signIns;
 }
 
 /**
- * Reads the source, checks the agents and secrets asked for, reads the Claude gateway for a host
- * with Claude (its credential then; settings it cannot read stop only a host with Claude) and names
- * the sandbox, so the caller knows the name before creation starts.
+ * Reads the source, checks the agents, their access and the secrets asked for (the Claude settings
+ * are read only for Claude's gateway, or its default: settings it cannot read then stop only a host
+ * with Claude) and names the sandbox, so the caller knows the name before creation starts.
  */
-export async function prepareHost(input: CreateHostInput, readGateway: () => Gateway | null): Promise<PreparedHost> {
+export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run">): Promise<PreparedHost> {
   const mix = mixOf(input.agents);
-  const gateway = mix.some((agent) => agent.provider === "claude") ? readGateway() : null;
-  checkSecrets(mix, gateway !== null, input.secrets ?? []);
+  const { plan, gateway } = await resolveAccess(mix, input.access, { readGateway: deps.readGateway, signIns: signInsOf(deps.run) });
+  checkSecrets(mix, modesOf(plan), input.secrets ?? []);
   const source = await inspectSource(input.source);
   if (input.newBranch) {
     await checkBranchName(input.newBranch);
@@ -127,7 +139,7 @@ export async function prepareHost(input: CreateHostInput, readGateway: () => Gat
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway };
+  return { source, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -192,15 +204,29 @@ export async function removeSandbox(run: SbxRunner, name: string): Promise<void>
 }
 
 /**
- * Removes a sandbox's own secrets of these services; each is tried, and the ones that failed are
- * reported together. `sbx rm` removes them with the VM, but not those of a VM that never existed.
+ * Removes a sandbox's own secrets of these services, and its endpoints' custom secrets by
+ * placeholder; each is tried, and the ones that failed are reported together. `sbx rm` removes them
+ * with the VM, but not those of a VM that never existed.
  */
-async function removeSandboxSecrets(run: SbxRunner, name: string, services: readonly string[]): Promise<void> {
+async function removeSandboxSecrets(run: SbxRunner, name: string, services: readonly string[], placeholders: readonly string[] = []): Promise<void> {
   const failed: string[] = [];
   for (const service of new Set(services)) {
     await removeHostSecret(run, name, service).catch((error: unknown) => failed.push(message(error)));
   }
+  for (const placeholder of new Set(placeholders)) {
+    await removeCustomSecret(run, name, placeholder).catch((error: unknown) => failed.push(message(error)));
+  }
   if (failed.length > 0) throw new Error(`removing its secrets: ${failed.join("; ")}`);
+}
+
+/** Removes a sandbox's endpoint rules; one already gone is what was wanted. */
+async function removeEndpointRules(run: SbxRunner, name: string, rules: readonly string[]): Promise<void> {
+  for (const rule of new Set(rules)) {
+    const result = await run(["policy", "rm", "network", "--sandbox", name, "--resource", rule, "-f"]);
+    if (result.code !== 0 && !/not found|no (matching )?rule|does not exist/i.test(result.stderr + result.stdout)) {
+      throw new HostSbxError(`sbx policy rm ${rule}`, result);
+    }
+  }
 }
 
 /** Removes A's registration of a sandbox host if it is still there (the user may have removed it). */
@@ -244,6 +270,8 @@ interface SandboxBuild {
   title: string;
   mix: readonly CatalogAgent[];
   gateway: Gateway | null;
+  /** Each agent's access, endpoint tokens included. */
+  access: readonly AgentAccess[];
   secrets: readonly { service: string; value: string }[];
   memoryMiB: number | null;
   cpus: number | null;
@@ -268,6 +296,9 @@ interface SandboxBuild {
  */
 async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild): Promise<{ workspaceId: string; rules: string[] }> {
   const { name, staging, port, mix, gateway, signal, undo, step } = build;
+  const modes = modesOf(build.access);
+  const viaSbx = build.access.filter((entry) => entry.endpoint?.path === "sbx");
+  const viaFront = build.access.filter((entry) => entry.endpoint?.path === "host");
   // Before the VM: the mixins' install hooks read how each credential is given once, at create.
   if (build.secrets.length > 0) {
     step("Storing the sandbox's secrets");
@@ -275,10 +306,17 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
     undo.push(() => removeSandboxSecrets(deps.run, name, build.secrets.map((secret) => secret.service)));
     for (const { service, value } of build.secrets) await setHostSecret(deps.run, name, service, value);
   }
+  if (viaSbx.length > 0) {
+    step("Storing the agents' endpoint tokens");
+    // Before the VM, so that it starts with their placeholders; removed by placeholder even if it never comes to exist.
+    const placeholders = viaSbx.map((entry) => entry.endpoint!.placeholder!);
+    undo.push(() => removeSandboxSecrets(deps.run, name, [], placeholders));
+    for (const { endpoint } of viaSbx) await setCustomSecret(deps.run, name, endpoint!.url.hostname, endpoint!.placeholder!, endpoint!.token!);
+  }
 
   step("Creating the VM");
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
-  approveCredentials(deps.paths, approvalsOf(mix, gateway !== null));
+  approveCredentials(deps.paths, approvalsOf(mix, modes));
   undo.push(() => removeSandbox(deps.run, name));
   const create = ["create", "--clone", "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
   if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);
@@ -295,18 +333,44 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
-  if (gateway || build.kube) {
-    step(gateway && build.kube ? "Letting the VM reach the Claude gateway and Kubernetes" : gateway ? "Letting the VM reach the Claude gateway" : "Letting the VM reach this host's Kubernetes");
-    undo.push(async () => removeFrontKey(deps.paths, name));
+  if (viaSbx.length > 0) {
+    step("Letting the VM reach its agents' endpoints");
+    const rules = [...new Set(viaSbx.map((entry) => entry.endpoint!.rule!))];
+    // `sbx rm` drops them with the VM; removed here too, in case it is not removed.
+    undo.push(() => removeEndpointRules(deps.run, name, rules));
+    for (const rule of rules) await sbxOk(deps.run, ["policy", "allow", "network", "--sandbox", name, rule], `sbx policy allow ${rule}`);
+  }
+  // The front key, for B's endpoints through the front.
+  let frontKey: string | null = null;
+  let frontPort: number | null = null;
+  if (gateway || build.kube || viaFront.length > 0) {
+    const reach = [gateway ? "the Claude gateway" : null, viaFront.length > 0 ? "its agents' endpoints" : null, build.kube ? (gateway || viaFront.length > 0 ? "Kubernetes" : "this host's Kubernetes") : null].filter(Boolean);
+    step(`Letting the VM reach ${reach.length > 1 ? `${reach.slice(0, -1).join(", ")} and ${reach.at(-1)}` : reach[0]}`);
+    undo.push(async () => {
+      removeFrontKey(deps.paths, name);
+      removeEndpointTokens(deps.paths, name);
+    });
     const { front, key } = await installFront(deps.run, deps.paths, name, build.frontPort ?? (await unreservedPort(deps)));
     await writeFrontKey(deps.run, name, key);
+    writeEndpointTokens(
+      deps.paths,
+      name,
+      Object.fromEntries(viaFront.flatMap(({ agent, endpoint }) => (endpoint!.token ? [[agent.id, endpoint!.token]] : []))),
+    );
+    frontKey = key;
+    frontPort = front.port;
     updateRecord(deps.paths, name, {
       front,
-      routes: gateway ? [{ name: CLAUDE_GATEWAY_ROUTE, kind: "claude-gateway" }] : [],
+      routes: [
+        ...(gateway ? [{ name: CLAUDE_GATEWAY_ROUTE, kind: "claude-gateway" as const }] : []),
+        ...viaFront.map(({ agent }) => ({ name: agent.id, kind: "endpoint" as const })),
+      ],
       kube: build.kube !== null,
       ...(build.kube ? { kubeBinding: build.kube.access.bind(key) } : {}),
     });
   }
+  // Recorded before the repository's rules: its endpoints' rules are the plugin's (`pluginRulesOf`).
+  updateRecord(deps.paths, name, { access: accessEntries(build.access, {}) });
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
   const rules = await deps.networkRules(build.repository);
@@ -319,10 +383,17 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
 
   step("Starting Paseo in the VM");
   // An agent whose credential sbx did not give at create stays off: it would offer a sign-in in the VM.
-  const services = servicesOf(mix, gateway !== null);
-  const agents = agentStates(mix, await credentialModes(deps.run, name, services), gateway !== null);
-  const record = updateRecord(deps.paths, name, { agents });
-  await prepareGuest(deps.run, name, guestProviders(mix, agents));
+  const services = servicesOf(mix, modes);
+  const given = await credentialModes(deps.run, name, services);
+  const agents = agentStates(mix, given, modes);
+  const access = accessEntries(build.access, given);
+  const record = updateRecord(deps.paths, name, { agents, access });
+  const endpoints: Record<string, GuestEndpoint> = {};
+  for (const { agent, endpoint } of build.access) {
+    if (endpoint?.path === "sbx") endpoints[agent.id] = { baseUrl: baseUrlOf(endpoint.url), token: endpoint.placeholder! };
+    else if (endpoint && frontKey && frontPort !== null) endpoints[agent.id] = { baseUrl: frontRouteUrl(frontPort, agent.id), token: frontKey };
+  }
+  await prepareGuest(deps.run, name, guestProviders(mix, agents, access, endpoints), piFiles(access, endpoints));
   undo.push(async () => deps.daemons.stop(name));
   deps.daemons.start(record);
   await abortable(signal, deps.waitHealthy(port));
@@ -398,7 +469,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, repository, name, mix, gateway } = prepared ?? (await prepareHost(input, deps.readGateway));
+  const { source, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
   const base = input.branch ?? source.branch;
   if (!base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = input.newBranch ?? base;
@@ -441,6 +512,7 @@ export async function createHost(
       gatewayRule: null,
       front: null,
       routes: [],
+      access: [],
       kube: false,
       kubeAccess: access?.access ?? null,
       mcp: servers,
@@ -476,6 +548,7 @@ export async function createHost(
         title: `${basename(source.root)}/${branch}`,
         mix,
         gateway,
+        access: plan,
         secrets: input.secrets ?? [],
         memoryMiB: input.memoryMiB ?? null,
         cpus: input.cpus || null,
@@ -553,11 +626,13 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     await removeSandbox(deps.run, name);
     // Keys typed for it on New sandbox workspace, if its VM never came to exist.
     const services = [...new Set(record.mix.flatMap((entry) => catalogAgent(entry.id)?.credential?.service ?? []))];
-    if (!record.serverId) await removeSandboxSecrets(deps.run, name, services);
+    const placeholders = record.access.flatMap((entry) => (entry.placeholder ? [entry.placeholder] : []));
+    if (!record.serverId) await removeSandboxSecrets(deps.run, name, services, placeholders);
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
     removeFrontKey(deps.paths, name);
+    removeEndpointTokens(deps.paths, name);
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;
@@ -571,6 +646,8 @@ export interface RecreateHostInput {
   kubeAccess?: (KubeSelection & { keep?: boolean }) | null;
   /** Its own secrets, given again: the old VM's go with it. */
   secrets?: { service: string; value: string }[];
+  /** As at creation; an agent left out keeps its recorded endpoint (`resolveAccess`). */
+  access?: Record<string, AccessInput>;
 }
 
 /**
@@ -597,9 +674,16 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   if (record.state === "failed" && !record.recreating) throw new Error(`sandbox host ${name} failed while being created or removed: remove it`);
   if (!existsSync(record.staging)) throw new Error(`the staging clone ${record.staging} is gone: nothing to build from, remove the host`);
   const mix = mixOf(input.agents);
-  const gateway = mix.some((agent) => agent.provider === "claude") ? deps.readGateway() : null;
+  // Before anything changes: an HTTPS endpoint without its token again is refused here.
+  const { plan, gateway } = await resolveAccess(mix, input.access, {
+    readGateway: deps.readGateway,
+    signIns: signInsOf(deps.run),
+    recorded: record.access,
+    storedToken: (id) => readEndpointToken(deps.paths, name, id),
+  });
   const secrets = input.secrets ?? [];
-  checkSecrets(mix, gateway !== null, secrets);
+  checkSecrets(mix, modesOf(plan), secrets);
+  const viaFront = plan.some((entry) => entry.endpoint?.path === "host");
   const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
   const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
   await requireSbxVersion(deps.run);
@@ -650,8 +734,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     try {
       if (record.registrationId) await removeRegistration(hosts, record.registrationId);
       await removeSandbox(deps.run, name);
-      // The old VM had the old key; the new one gets a new key, a host with no front none.
+      // The old VM had the old key; the new one gets a new key, a host with no front none. Its
+      // endpoints' tokens kept here go with it: the plan above holds those it keeps.
       removeFrontKey(deps.paths, name);
+      removeEndpointTokens(deps.paths, name);
       const servers = await fixedMcpSet(deps, name, repository);
       current = updateRecord(deps.paths, name, {
         registrationId: null,
@@ -661,7 +747,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         gatewayBaseUrl: null,
         gatewayRule: null,
         // Its front's port stays held while the VM is made again: no other host takes it meanwhile.
-        front: gateway || access ? record.front : null,
+        front: gateway || access || viaFront ? record.front : null,
         routes: [],
         kube: false,
         kubeAccess: access?.access ?? null,
@@ -680,12 +766,13 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         title: `${basename(record.source)}/${record.branch}`,
         mix,
         gateway,
+        access: plan,
         secrets,
         memoryMiB,
         cpus,
         servers,
         kube: access ? { access } : null,
-        frontPort: gateway || access ? (record.front?.port ?? null) : null,
+        frontPort: gateway || access || viaFront ? (record.front?.port ?? null) : null,
         paseoRuntime,
         signal,
         undo,

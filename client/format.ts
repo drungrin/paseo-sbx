@@ -1,3 +1,4 @@
+import { accessSummary } from "../shared/access";
 import { catalogAgent, DEFAULT_MIX, knownMix, WORKLOAD } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import type { Tone } from "@drungrin/paseo-ui-kit";
@@ -47,15 +48,19 @@ export function startingMix(record: Pick<HostRecord, "workload" | "mix">): strin
   return own.length > 0 ? own : [...DEFAULT_MIX];
 }
 
-/** A host's agents: each with its version, on or off with why; an old host's Claude workload. */
-export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "agents">): string {
+/**
+ * A host's agents: each with its version, on or off with why, and how it reaches its model (mode,
+ * endpoint host and where the token lives); an old host's Claude workload.
+ */
+export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "agents"> & { access?: HostRecord["access"] }): string {
   if (!record.workload) return "Claude (old base)";
   return record.mix
     .map((entry) => {
       const name = catalogAgent(entry.id)?.displayName ?? entry.id;
       const state = record.agents.find((agent) => agent.id === entry.id);
       const status = !state ? "" : state.enabled ? " · on" : ` · off: ${state.reason ?? "no credential"}`;
-      return `${name} ${entry.version}${status}`;
+      const access = record.access?.find((item) => item.id === entry.id);
+      return `${name} ${entry.version}${status}${access ? ` · ${accessSummary(access)}` : ""}`;
     })
     .join("\n");
 }
@@ -63,4 +68,13 @@ export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "ag
 /** Recreate applies to a host that is not being created, and, failed, only to a failed Recreate. */
 export function recreatable(record: Pick<HostRecord, "state" | "recreating">): boolean {
   return record.state !== "provisioning" && (record.state !== "failed" || record.recreating);
+}
+
+/** What a host's front serves to its agents, by name, for the front's alert ("Claude's gateway and Codex's endpoint"). */
+export function frontRoutesLine(record: Pick<HostRecord, "routes">): string {
+  const names = record.routes.map((route) =>
+    route.kind === "claude-gateway" ? "Claude's gateway" : `${catalogAgent(route.name)?.displayName ?? route.name}'s endpoint`,
+  );
+  if (names.length === 0) return "The host front";
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }

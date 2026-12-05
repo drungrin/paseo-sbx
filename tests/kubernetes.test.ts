@@ -1147,6 +1147,7 @@ describe("a host's front", () => {
     const fields = {
       front,
       routes: [{ name: "claude", kind: "claude-gateway" as const }],
+      access: [],
       kube: access !== null,
       ...(access ? { kubeBinding: access.bind(key) } : {}),
     };

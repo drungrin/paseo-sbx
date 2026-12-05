@@ -11,6 +11,7 @@ const SOURCE_LABEL = {
   kit: "Agent kit",
   gateway: "Claude gateway (old host)",
   front: "Host front",
+  endpoint: "Agent endpoint",
   repository: "Repository",
 } as const;
 

@@ -48,3 +48,22 @@ export async function setHostSecret(run: SbxRunner, sandbox: string, service: st
 export async function removeHostSecret(run: SbxRunner, sandbox: string, service: string): Promise<void> {
   await sbxOk(run, ["secret", "rm", service, "--sandbox", sandbox, "-f"], `sbx secret rm ${service} for ${sandbox}`);
 }
+
+/**
+ * Stores an endpoint's token for one sandbox as an sbx custom secret on the endpoint's host, with the
+ * placeholder the plugin chose (what the VM is given): sbx's proxy swaps it for the token in the
+ * default credential headers of HTTPS requests to that host. No `--env`: the kit's own variable
+ * would win over it. The token reaches sbx through stdin only.
+ */
+export async function setCustomSecret(run: SbxRunner, sandbox: string, host: string, placeholder: string, token: string): Promise<void> {
+  const result = await run(["secret", "set-custom", "--sandbox", sandbox, "--host", host, "--placeholder", placeholder, "--value-stdin"], {
+    input: token,
+    timeoutMs: 60_000,
+  });
+  if (result.code !== 0) throw new HostSbxError(`sbx secret set-custom for ${sandbox}'s endpoint ${host}`, result);
+}
+
+/** Removes a sandbox's custom secret by its placeholder (sbx 0.55 also exits 0 when there is none). */
+export async function removeCustomSecret(run: SbxRunner, sandbox: string, placeholder: string): Promise<void> {
+  await sbxOk(run, ["secret", "rm", "--placeholder", placeholder, "--sandbox", sandbox, "-f"], `sbx secret rm of ${sandbox}'s endpoint secret`);
+}

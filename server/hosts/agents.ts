@@ -1,5 +1,7 @@
 import { catalogAgent, DEFAULT_MIX, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../../shared/catalog";
+import type { AccessEntry } from "../../shared/access";
 import type { HostRecord } from "../../shared/hosts";
+import type { AccessModes } from "./access";
 import type { CredentialApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
 
@@ -18,14 +20,18 @@ export function mixOf(ids: readonly string[] | undefined): CatalogAgent[] {
   return mix;
 }
 
-/** Claude's credential is the gateway when there is one: then no Anthropic key is bound or asked for. */
-function usesGateway(agent: CatalogAgent, gateway: boolean): boolean {
-  return agent.provider === "claude" && gateway;
+/**
+ * An agent whose access is not its service's credential (the Host gateway, an endpoint): no binding,
+ * key or sign-in of its service is used or asked for. An agent missing from `modes` uses its key.
+ */
+function ownAccess(agent: CatalogAgent, modes: AccessModes): boolean {
+  const mode = modes[agent.id] ?? "key";
+  return mode === "gateway" || mode === "endpoint";
 }
 
-/** The services a mix needs a credential for, each once: its agents', except Claude's with a gateway. */
-export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): string[] {
-  return [...new Set(mix.flatMap((agent) => (agent.credential && !usesGateway(agent, gateway) ? [agent.credential.service] : [])))];
+/** The services a mix needs a credential for, each once: those of its agents that use a key or sign-in. */
+export function servicesOf(mix: readonly CatalogAgent[], modes: AccessModes): string[] {
+  return [...new Set(mix.flatMap((agent) => (agent.credential && !ownAccess(agent, modes) ? [agent.credential.service] : [])))];
 }
 
 /**
@@ -36,16 +42,16 @@ export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): stri
  * kit's network policy allows, so this widens no sandbox's reach. A service whose sign-in the plugin
  * offers (`SIGN_INS`) also gets its sign-in's domains: choosing the agent approves either way in.
  */
-export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): CredentialApproval[] {
-  return servicesOf(mix, gateway).map((service) => {
+export function approvalsOf(mix: readonly CatalogAgent[], modes: AccessModes): CredentialApproval[] {
+  return servicesOf(mix, modes).map((service) => {
     const signIn = mix.map(signInOf).find((entry) => entry?.service === service);
     return { service, domains: serviceDomains(service), oauthDomains: signIn ? signIn.domains : null };
   });
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */
-export function checkSecrets(mix: readonly CatalogAgent[], gateway: boolean, secrets: readonly { service: string; value: string }[]): void {
-  const services = new Set(servicesOf(mix, gateway));
+export function checkSecrets(mix: readonly CatalogAgent[], modes: AccessModes, secrets: readonly { service: string; value: string }[]): void {
+  const services = new Set(servicesOf(mix, modes));
   const seen = new Set<string>();
   for (const { service, value } of secrets) {
     if (!services.has(service)) throw new Error(`No agent of this sandbox uses a ${service} secret`);
@@ -75,18 +81,20 @@ export async function credentialModes(run: SbxRunner, sandbox: string, services:
 }
 
 /**
- * Which agents B offers: one whose API key sbx gave at creation (or Claude with the gateway, or one
- * that needs none) is on, and so is one given a sign-in the plugin offers (Codex with ChatGPT). One
+ * Which agents B offers: one whose API key sbx gave at creation (or one with the gateway or an
+ * endpoint, or one that needs none) is on, and so is one given a sign-in the plugin offers (Codex
+ * with ChatGPT; a `signin` access needs it to be one). One
  * without is off, so that no agent offers a sign-in inside the VM; so is one whose stored
  * credential is a sign-in the plugin does not offer, or one given in a mode this version does not
  * know.
  */
-export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, string>, gateway: boolean): HostRecord["agents"] {
+export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, string>, access: AccessModes): HostRecord["agents"] {
   return mix.map((agent) => {
-    if (!agent.credential || usesGateway(agent, gateway)) return { id: agent.id, enabled: true, reason: null };
+    if (!agent.credential || ownAccess(agent, access)) return { id: agent.id, enabled: true, reason: null };
     const { label } = agent.credential;
     const signIn = signInOf(agent);
     const mode = modes[agent.credential.service] ?? "";
+    if (access[agent.id] === "signin" && mode !== "oauth") return { id: agent.id, enabled: false, reason: `sbx did not give the ${signIn?.label ?? ""} sign-in when it was created` };
     if (mode === "apikey" || (mode === "oauth" && signIn)) return { id: agent.id, enabled: true, reason: null };
     const reason =
       mode === "none"
@@ -121,13 +129,108 @@ const BUILT_IN_PROVIDERS = [
   "muse",
 ];
 
-/** B's providers, as its config takes them: the mix's on or off as decided, every other built-in one off. */
+/** A provider entry of B's config (`agents.providers.<id>`, Paseo's `ProviderOverrideSchema`), as the plugin writes it. */
+export interface GuestProvider {
+  enabled: boolean;
+  extends?: string;
+  label?: string;
+  env?: Record<string, string>;
+  models?: Array<{ id: string; label: string; isDefault: boolean }>;
+}
 
-export function guestProviders(mix: readonly CatalogAgent[], states: HostRecord["agents"]): Record<string, { enabled: boolean }> {
-  const providers: Record<string, { enabled: boolean }> = {};
+/** Where B reaches an agent's endpoint, and the value it sends as the token there. */
+export interface GuestEndpoint {
+  baseUrl: string;
+  /** sbx path: the custom secret's placeholder; front path: the sandbox's front key. */
+  token: string;
+}
+
+/** Codex's endpoint in B: a Paseo provider derived from Codex (`buildCodexCustomProviderConfig`). */
+export const CODEX_ENDPOINT_PROVIDER = "codex-endpoint";
+/** Pi's endpoint in its `models.json`. */
+export const PI_ENDPOINT_PROVIDER = "paseo-sbx";
+
+/** An endpoint URL as B is given it: without the trailing slash `URL` adds to a bare origin. */
+export function baseUrlOf(url: URL): string {
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+/**
+ * B's providers, as its config takes them: the mix's on or off as decided, every other built-in one
+ * off, and each endpoint wired in (`endpoints`, by agent id): Claude's and Antigravity's through
+ * their provider env, Codex's as a derived provider (the built-in one off: one Codex per sandbox),
+ * Pi's default model (its `models.json` is `piFiles`).
+ */
+export function guestProviders(
+  mix: readonly CatalogAgent[],
+  states: HostRecord["agents"],
+  access: readonly AccessEntry[] = [],
+  endpoints: Readonly<Record<string, GuestEndpoint>> = {},
+): Record<string, GuestProvider> {
+  const providers: Record<string, GuestProvider> = {};
   for (const id of BUILT_IN_PROVIDERS) providers[id] = { enabled: false };
   for (const agent of mix) {
-    providers[agent.provider] = { enabled: states.some((state) => state.id === agent.id && state.enabled) };
+    const enabled = states.some((state) => state.id === agent.id && state.enabled);
+    const entry = access.find((item) => item.id === agent.id && item.mode === "endpoint");
+    const endpoint = endpoints[agent.id];
+    if (!entry || !endpoint) {
+      providers[agent.provider] = { enabled };
+      continue;
+    }
+    const models = entry.model
+      ? [{ id: agent.id === "pi" ? `${PI_ENDPOINT_PROVIDER}/${entry.model}` : entry.model, label: entry.model, isDefault: true }]
+      : undefined;
+    const provider: GuestProvider = { enabled, ...(models ? { models } : {}) };
+    if (agent.id === "claude") {
+      const tokenEnv = entry.auth === "api-key" ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN";
+      provider.env = { ANTHROPIC_BASE_URL: endpoint.baseUrl, [tokenEnv]: endpoint.token };
+    } else if (agent.id === "antigravity") {
+      provider.env = { GOOGLE_GEMINI_BASE_URL: endpoint.baseUrl, GEMINI_API_KEY: endpoint.token };
+    } else if (agent.id === "codex") {
+      providers[agent.provider] = { enabled: false };
+      providers[CODEX_ENDPOINT_PROVIDER] = {
+        ...provider,
+        extends: "codex",
+        label: `${agent.displayName} (endpoint)`,
+        env: { OPENAI_BASE_URL: endpoint.baseUrl, OPENAI_API_KEY: endpoint.token },
+      };
+      continue;
+    }
+    providers[agent.provider] = provider;
   }
   return providers;
+}
+
+/**
+ * Pi's endpoint files: its `models.json` provider (the endpoint, its API type, the token B sends as
+ * a literal, and its one model) and the settings keys that make it Pi's default. Null without one.
+ */
+export function piFiles(access: readonly AccessEntry[], endpoints: Readonly<Record<string, GuestEndpoint>>): { models: unknown; settings: Record<string, string> } | null {
+  const entry = access.find((item) => item.id === "pi" && item.mode === "endpoint");
+  const endpoint = endpoints.pi;
+  if (!entry || !endpoint || !entry.apiType || !entry.model) return null;
+  return {
+    models: {
+      providers: {
+        [PI_ENDPOINT_PROVIDER]: {
+          name: "Endpoint",
+          baseUrl: endpoint.baseUrl,
+          api: entry.apiType,
+          apiKey: endpoint.token,
+          models: [
+            {
+              id: entry.model,
+              name: entry.model,
+              reasoning: false,
+              input: ["text"],
+              contextWindow: 128000,
+              maxTokens: 16384,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            },
+          ],
+        },
+      },
+    },
+    settings: { defaultProvider: PI_ENDPOINT_PROVIDER, defaultModel: entry.model },
+  };
 }
