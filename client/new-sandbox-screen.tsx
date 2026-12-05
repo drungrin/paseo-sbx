@@ -23,7 +23,8 @@ import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
-import { badKey, claudeBlocked, typedSecrets, type AgentCredentials } from "./agent-credentials";
+import { accessPayload, accessProblem, chosenMode, chosenModes, withoutTokens, type AccessDraft, type AccessDrafts } from "./agent-access";
+import { badKey, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentConfigDrawer, AgentLogo, AgentPicker, agentCredentialStatus } from "./agent-picker";
 import { DockerSignInSection } from "./docker-signin";
 import { baseName, errorMessage } from "./format";
@@ -73,6 +74,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [cpus, setCpus] = useState("");
   const [mix, setMix] = useState<string[] | null>(null);
   const [keys, setKeys] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<AccessDrafts>({});
   const [configuringAgentId, setConfiguringAgentId] = useState<string | null>(null);
   const [remembered, setRemembered] = useState<string | null>(null);
 
@@ -118,6 +120,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const cpuCount = parseCount(cpus, 1);
   const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
   const pendingPath = showCustomInput && otherPath.trim() !== "" && otherPath.trim() !== source;
+  const modes = chosenModes(mix ?? [], known, drafts);
+  const accessIssue = mix === null ? null : accessProblem(mix, known, drafts);
   const ready =
     docker.data?.signedIn !== false &&
     source !== null &&
@@ -128,8 +132,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     mix !== null &&
     mix.length > 0 &&
     !mixCredentialConflict(mix) &&
-    !claudeBlocked(mix, known) &&
-    !badKey(mix, known, keys) &&
+    accessIssue === null &&
+    !badKey(mix, known, keys, modes) &&
     kubernetes.ready &&
     memoryGiB !== "invalid" &&
     cpuCount !== "invalid";
@@ -158,7 +162,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   function submit() {
     if (!ready || source === null || base === null || mix === null) return;
-    const secrets = typedSecrets(mix, known, keys);
+    const secrets = typedSecrets(mix, known, keys, modes);
+    const access = accessPayload(mix, known, drafts);
     create.mutate(
       {
         source,
@@ -166,6 +171,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         agents: mix,
         ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
         ...(secrets.length > 0 ? { secrets } : {}),
+        ...(Object.keys(access).length > 0 ? { access } : {}),
         ...(newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
         ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
         ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
@@ -173,6 +179,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       {
         onSuccess: (created) => {
           setKeys({});
+          setDrafts(withoutTokens(drafts));
           setConfiguringAgentId(null);
           kubernetes.reset();
           open(created);
@@ -213,6 +220,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       credentials={known}
       keyValue={keys[configuringAgent.id] ?? ""}
       onKey={(value) => setKeys({ ...keys, [configuringAgent.id]: value })}
+      draft={drafts[configuringAgent.id]}
+      onDraft={(draft: AccessDraft) => setDrafts({ ...drafts, [configuringAgent.id]: draft })}
       onClose={() => setConfiguringAgentId(null)}
       mode="inline"
       compact={layout.compact}
@@ -226,11 +235,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       agents={selectedAgents}
       credentials={known}
       keys={keys}
+      drafts={drafts}
       memorySummary={memorySummary}
       cpuSummary={cpuSummary}
       kubeAvailable={kubernetes.available}
       kubeContext={kubernetes.selected ?? null}
       ready={ready}
+      reason={accessIssue}
       pending={create.isPending}
       onConfigureAgent={setConfiguringAgentId}
       onSubmit={submit}
@@ -244,8 +255,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       notes={[
         "The VM clones the selected branch's latest commit; untracked files (such as .env) and uncommitted changes stay out.",
         "Commits made inside the VM can be fetched back via `git fetch sandbox-<sandbox>` in the staging clone (see Sandbox hosts → Manage → Technical details).",
-        "Network access is denied by default except for the chosen agents' allowed hosts and your host Claude gateway.",
-        "Agent credentials are decided at creation time; an agent without a key starts turned off. Agent logos are their owners' trademarks.",
+        "Network access is denied by default except for the chosen agents' allowed hosts, their HTTPS endpoints, and the host front (Claude gateway, endpoints over HTTP, IP or loopback).",
+        "Agent credentials are decided at creation time: an API key, an endpoint (URL + token) for this sandbox, or Claude's gateway and Codex's ChatGPT sign-in; an agent without a key starts turned off. Agent logos are their owners' trademarks.",
       ]}
       compact={layout.compact}
       maxWidth={1120}
@@ -384,6 +395,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 onMix={setMix}
                 keys={keys}
                 onKeys={setKeys}
+                drafts={drafts}
+                onDrafts={setDrafts}
                 credentials={known}
                 configuringId={configuringAgentId}
                 onConfigure={setConfiguringAgentId}
@@ -483,6 +496,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             agents={selectedAgents}
             advancedSummary={advancedSummary}
             ready={ready}
+            reason={accessIssue}
             pending={create.isPending}
             onSubmit={submit}
           />
@@ -492,6 +506,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             keyValue={configuringAgent ? (keys[configuringAgent.id] ?? "") : ""}
             onKey={(value) => {
               if (configuringAgent) setKeys({ ...keys, [configuringAgent.id]: value });
+            }}
+            draft={configuringAgent ? drafts[configuringAgent.id] : undefined}
+            onDraft={(draft) => {
+              if (configuringAgent) setDrafts({ ...drafts, [configuringAgent.id]: draft });
             }}
             onClose={() => setConfiguringAgentId(null)}
             mode="modal"
@@ -511,11 +529,13 @@ function WorkspaceSummaryCard({
   agents,
   credentials,
   keys,
+  drafts,
   memorySummary,
   cpuSummary,
   kubeAvailable,
   kubeContext,
   ready,
+  reason,
   pending,
   onConfigureAgent,
   onSubmit,
@@ -527,11 +547,14 @@ function WorkspaceSummaryCard({
   agents: readonly CatalogAgent[];
   credentials: AgentCredentials | undefined;
   keys: Record<string, string>;
+  drafts: AccessDrafts;
   memorySummary: string;
   cpuSummary: string;
   kubeAvailable: boolean;
   kubeContext: string | null;
   ready: boolean;
+  /** Why Create waits on the agents' access (an incomplete endpoint), shown under it. */
+  reason: string | null;
   pending: boolean;
   onConfigureAgent(id: string): void;
   onSubmit(): void;
@@ -563,7 +586,8 @@ function WorkspaceSummaryCard({
         agents.length > 0 ? (
           <View style={{ gap: 6, marginTop: 2 }}>
             {agents.map((agent) => {
-              const status = agentCredentialStatus(agent, credentials, (keys[agent.id] ?? "").trim() !== "");
+              const draft = drafts[agent.id];
+              const status = agentCredentialStatus(agent, credentials, (keys[agent.id] ?? "").trim() !== "", chosenMode(agent, credentials, draft), draft);
               return (
                 <Pressable
                   key={agent.id}
@@ -636,9 +660,15 @@ function WorkspaceSummaryCard({
           disabled={!ready}
           onPress={onSubmit}
         />
-        <Text style={{ color: tokens.mutedForeground, fontSize: 11, textAlign: "center" }}>
-          Your local working copy stays untouched.
-        </Text>
+        {reason ? (
+          <Text accessibilityRole="alert" style={{ color: tokens.tones.warning.text, fontSize: 11, textAlign: "center" }}>
+            {reason}
+          </Text>
+        ) : (
+          <Text style={{ color: tokens.mutedForeground, fontSize: 11, textAlign: "center" }}>
+            Your local working copy stays untouched.
+          </Text>
+        )}
       </View>
     </Card>
   );
@@ -650,6 +680,7 @@ function CompactStickyFooter({
   agents,
   advancedSummary,
   ready,
+  reason,
   pending,
   onSubmit,
 }: {
@@ -658,6 +689,7 @@ function CompactStickyFooter({
   agents: readonly CatalogAgent[];
   advancedSummary: string;
   ready: boolean;
+  reason: string | null;
   pending: boolean;
   onSubmit(): void;
 }) {
@@ -676,6 +708,7 @@ function CompactStickyFooter({
           )}
           <Badge label={advancedSummary} tone="neutral" />
         </View>
+        {reason ? <Text style={{ color: tokens.tones.warning.text, fontSize: 11 }}>{reason}</Text> : null}
       </View>
       <Button
         label="Create sandbox workspace"

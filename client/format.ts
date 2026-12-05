@@ -60,7 +60,9 @@ export function hostAgentsLine(record: Pick<HostRecord, "workload" | "mix" | "ag
       const state = record.agents.find((agent) => agent.id === entry.id);
       const status = !state ? "" : state.enabled ? " · on" : ` · off: ${state.reason ?? "no credential"}`;
       const access = record.access?.find((item) => item.id === entry.id);
-      return `${name} ${entry.version}${status}${access ? ` · ${accessSummary(access)}` : ""}`;
+      // A record does not tell whether sbx gave Codex the ChatGPT sign-in before access was recorded.
+      const before = access?.id === "codex" && access.mode === "key" ? " (or the ChatGPT sign-in, if recorded before endpoints)" : "";
+      return `${name} ${entry.version}${status}${access ? ` · ${accessSummary(access)}${before}` : ""}`;
     })
     .join("\n");
 }
