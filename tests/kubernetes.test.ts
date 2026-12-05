@@ -1160,6 +1160,7 @@ describe("a host's front", () => {
       staging: join(root, "staging"),
       mounts: [],
       gitDir: null,
+      extraGitDirs: [],
       port: 40123,
       registrationId: "hst_1",
       serverId: "srv_b",

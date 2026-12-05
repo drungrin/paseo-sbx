@@ -519,6 +519,9 @@ function HostDetailView({
             <HelperText>No additional folders.</HelperText>
           )}
           {record.gitDir ? <MonoText muted>{`+ ${record.gitDir} · its git folder, read-write`}</MonoText> : null}
+          {record.extraGitDirs.map((dir) => (
+            <MonoText key={dir.path} muted>{`+ ${dir.path} · an extra worktree's git folder, ${dir.readOnly ? "read-only" : "read-write"}`}</MonoText>
+          ))}
           <HelperText>
             {record.template ? `From the template ${record.template.name} (a copy: changes to the template do not change this sandbox).` : "Not from a template."}
           </HelperText>

@@ -101,6 +101,7 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
     mounts: [],
     gitDir: null,
+    extraGitDirs: [],
     port: 40123,
     workload: null,
     mix: [],
@@ -3779,6 +3780,27 @@ exec "${realGit}" "$@"
       expect(daemons.stop).not.toHaveBeenCalled();
       expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
       expect(readRecord(paths, name)).toMatchObject({ state: "active", error: null });
+    });
+
+    it("mounts the git folder of an extra that is a worktree, with its mode, and finds it again on Recreate", async () => {
+      const worktree = join(root, "lone-wt");
+      gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
+      const gitDir = join(lone, ".git");
+      inspectMounts = [own(multi), own(worktree, true), own(gitDir, true), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: multi, mode: "direct", mounts: [{ path: worktree, readOnly: true }] });
+      expect(beforeSkills(createArgs()).slice(-4)).toEqual([multi, `${worktree}:ro`, `${gitDir}:ro`, `${paths.paseoRuntime}:ro`]);
+      expect(created.record).toMatchObject({ gitDir: null, extraGitDirs: [{ path: gitDir, readOnly: true }] });
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" && args[1] === "--json" ? ok("[]") : base(args, options));
+      // Writable now: its git folder too. Without the worktree: no git folder.
+      inspectMounts = [own(multi), own(worktree), own(gitDir), runtimeMount()];
+      const writable = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mounts: [{ path: worktree }] });
+      expect(beforeSkills(createArgs()).slice(-4)).toEqual([multi, worktree, gitDir, `${paths.paseoRuntime}:ro`]);
+      expect(writable.extraGitDirs).toEqual([{ path: gitDir, readOnly: false }]);
+      inspectMounts = [own(multi), own(libs), runtimeMount()];
+      const without = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mounts: [{ path: libs }] });
+      expect(beforeSkills(createArgs()).slice(-3)).toEqual([multi, libs, `${paths.paseoRuntime}:ro`]);
+      expect(without.extraGitDirs).toEqual([]);
     });
 
     it("refuses to start a host whose folder is gone, naming it, before B or the VM", async () => {

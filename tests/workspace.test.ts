@@ -18,6 +18,7 @@ import {
   planMounts,
   requestedMounts,
   workspaceArgs,
+  worktreeGitDirs,
 } from "../server/hosts/workspace";
 
 let root: string;
@@ -233,6 +234,7 @@ describe("extra folders (planMounts)", () => {
         { path: join(root, "docs"), target: "/work/docs", readOnly: false },
       ],
       gitDir: null,
+      extraGitDirs: [],
     });
     // A target equal to the host path is the default.
     expect(plan([{ path: join(root, "libs"), target: `${join(root, "libs")}/` }]).mounts).toEqual([{ path: join(root, "libs"), target: null, readOnly: false }]);
@@ -280,7 +282,7 @@ describe("extra folders (planMounts)", () => {
   it("refuses the git folder, or a folder in it, as an extra other than writable at its own path", () => {
     const gitDir = dir("lone", ".git");
     dir("lone", ".git", "hooks");
-    expect(plan([{ path: gitDir }], { gitDir })).toEqual({ mounts: [{ path: gitDir, target: null, readOnly: false }], gitDir: null });
+    expect(plan([{ path: gitDir }], { gitDir })).toEqual({ mounts: [{ path: gitDir, target: null, readOnly: false }], gitDir: null, extraGitDirs: [] });
     expect(() => plan([{ path: gitDir, readOnly: true }], { gitDir })).toThrow(/is the repository's git folder/);
     expect(() => plan([{ path: gitDir, target: "/work/git" }], { gitDir })).toThrow(/is the repository's git folder/);
     expect(() => plan([{ path: join(gitDir, "hooks"), target: "/work/hooks" }], { gitDir })).toThrow(/is inside the repository's git folder/);
@@ -295,9 +297,13 @@ describe("extra folders (planMounts)", () => {
   });
 
   it("gives sbx the workspace, the extras, the git folder, the runtime and the skills folder, and checks the same", () => {
-    const planned = { mounts: [{ path: "/l", target: null, readOnly: true }, { path: "/d", target: "/work/d", readOnly: false }, { path: "/e", target: "/work/e", readOnly: true }], gitDir: "/g/.git" };
+    const planned = {
+      mounts: [{ path: "/l", target: null, readOnly: true }, { path: "/d", target: "/work/d", readOnly: false }, { path: "/e", target: "/work/e", readOnly: true }],
+      gitDir: "/g/.git",
+      extraGitDirs: [{ path: "/w/.git", readOnly: false }, { path: "/v/.git", readOnly: true }],
+    };
     expect(workspaceArgs("/p", planned, "/rt", "/sk")).toEqual([
-      "/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/rt:ro", "/sk:/home/agent/.claude/skills:ro", "/sk:/home/agent/.agents/skills:ro",
+      "/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/w/.git", "/v/.git:ro", "/rt:ro", "/sk:/home/agent/.claude/skills:ro", "/sk:/home/agent/.agents/skills:ro",
     ]);
     const skills = [
       { path: "/sk", target: "/home/agent/.claude/skills", readOnly: true },
@@ -307,14 +313,70 @@ describe("extra folders (planMounts)", () => {
       { path: "/p", target: null, readOnly: false },
       ...planned.mounts,
       { path: "/g/.git", target: null, readOnly: false },
+      { path: "/w/.git", target: null, readOnly: false },
+      { path: "/v/.git", target: null, readOnly: true },
       { path: "/rt", target: null, readOnly: true },
       ...skills,
     ]);
-    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null }, "/rt", "/sk")).toEqual([{ path: "/rt", target: null, readOnly: true }, ...skills]);
+    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null, extraGitDirs: [] }, "/rt", "/sk")).toEqual([{ path: "/rt", target: null, readOnly: true }, ...skills]);
   });
 
   it("refuses an extra that targets the skills folders", () => {
     expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.claude/skills" }])).toThrow(/where the sandbox's skills are mounted/);
+  });
+});
+
+describe("extra worktrees' git folders", () => {
+  let main: string;
+  let wt: string;
+  let wt2: string;
+
+  beforeEach(() => {
+    main = repo(join(root, "repo"));
+    wt = join(root, "repo-wt");
+    wt2 = join(root, "repo-wt2");
+    git(main, "worktree", "add", "-q", wt, "-b", "wt");
+    git(main, "worktree", "add", "-q", wt2, "-b", "wt2");
+    dir("multi");
+  });
+
+  const plan = async (mounts: Parameters<typeof planMounts>[0]["mounts"], options: { mode?: "clone" | "direct"; primary?: string; gitDir?: string | null } = {}) =>
+    planMounts({ mode: options.mode ?? "direct", primary: options.primary ?? join(root, "multi"), gitDir: options.gitDir ?? null, mounts, paths, worktrees: await worktreeGitDirs(mounts) });
+
+  it("finds the git folder of an extra that is a worktree's top, and of no other", async () => {
+    dir("repo-wt", "sub");
+    const forged = dir("forged");
+    writeFileSync(join(forged, ".git"), `gitdir: ${join(main, ".git", "worktrees", "repo-wt")}\n`);
+    const found = await worktreeGitDirs([{ path: wt }, { path: join(wt, "sub") }, { path: main }, { path: dir("plain") }, { path: forged }, { path: join(root, "nowhere") }]);
+    // A folder inside a worktree, the main one, a plain folder, a forged .git and a missing path: none.
+    expect([...found]).toEqual([[wt, join(main, ".git")]]);
+  });
+
+  it("mounts it once, with the extra's mode, read-write when any extra needing it is", async () => {
+    expect((await plan([{ path: wt }])).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: false }]);
+    expect((await plan([{ path: wt, readOnly: true }])).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: true }]);
+    expect((await plan([{ path: wt, readOnly: true }, { path: wt2, readOnly: true }])).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: true }]);
+    expect((await plan([{ path: wt, readOnly: true }, { path: wt2, target: "/work/wt2" }])).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: false }]);
+  });
+
+  it("leaves it to what already mounts it at its own path, writable as needed", async () => {
+    // The direct workspace holding it, the workspace's own git folder, an extra holding it.
+    expect((await plan([{ path: wt }], { primary: main })).extraGitDirs).toEqual([]);
+    expect((await plan([{ path: wt }], { primary: wt2, gitDir: join(main, ".git") })).extraGitDirs).toEqual([]);
+    expect((await plan([{ path: wt }, { path: main }])).extraGitDirs).toEqual([]);
+    expect((await plan([{ path: wt, readOnly: true }, { path: main, readOnly: true }])).extraGitDirs).toEqual([]);
+    // A clone-mode VM never reaches the workspace's repository: its worktree goes without, as before.
+    expect((await plan([{ path: wt }], { mode: "clone", primary: main })).extraGitDirs).toEqual([]);
+  });
+
+  it("refuses what would hide or split it", async () => {
+    await expect(plan([{ path: wt }, { path: main, readOnly: true }])).rejects.toThrow(`${wt} is a worktree whose repository's git folder ${join(main, ".git")}, mounted with it, overlaps ${main}, where ${main} is mounted read-only`);
+    await expect(plan([{ path: wt }, { path: dir("libs"), target: join(main, ".git", "x") }])).rejects.toThrow(/mounted with it, overlaps .*\.git\/x, where .*libs is mounted/);
+  });
+
+  it("names it among a host's folders that are gone", () => {
+    const missing = missingFolders({ mode: "clone", source: main, mounts: [], gitDir: null, extraGitDirs: [{ path: join(root, "gone", ".git"), readOnly: true }] });
+    expect(missing).toEqual([{ path: join(root, "gone", ".git"), problem: `${join(root, "gone", ".git")} (the git folder of an extra worktree) is gone`, extra: true }]);
   });
 });
 

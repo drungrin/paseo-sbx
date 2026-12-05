@@ -23,7 +23,7 @@ import { checkSkills, readLibrary, removeSkillsDir, skillsDir, syncSkills } from
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
+import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
 import { syncPaseoRuntime } from "./paseo-install";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
@@ -178,7 +178,8 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
   } else {
     source = await inspectSource(input.source);
   }
-  const folders = planMounts({ mode, primary: source.root, gitDir, mounts: input.mounts ?? [], paths: deps.paths });
+  const mounts = input.mounts ?? [];
+  const folders = planMounts({ mode, primary: source.root, gitDir, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
   if (input.newBranch) {
     await checkBranchName(input.newBranch);
     // The clone has the base as its only local branch: a new branch of the same name cannot be cut.
@@ -605,6 +606,7 @@ export async function createHost(
       staging,
       mounts: folders.mounts,
       gitDir,
+      extraGitDirs: folders.extraGitDirs,
       port,
       workload: WORKLOAD.ref,
       mix: mixRecord(mix),
@@ -870,12 +872,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       if (problem) throw new Error(`${what} ${path} ${problem}: put it back, or remove the host`);
       checkFolder(path, deps.paths);
     }
-    folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths });
+    folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
   } else {
     if (!record.staging || !existsSync(record.staging)) {
       throw new Error(`the staging clone ${record.staging ?? ""} is gone: nothing to build from, remove the host`);
     }
-    folders = planMounts({ mode: "clone", primary: record.source, gitDir: null, mounts, paths: deps.paths });
+    folders = planMounts({ mode: "clone", primary: record.source, gitDir: null, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
   }
   const primary = record.mode === "direct" ? record.source : record.staging!;
   const mix = mixOf(input.agents);
@@ -993,6 +995,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         mcpLoaded: [],
         skills,
         mounts: folders.mounts,
+        extraGitDirs: folders.extraGitDirs,
       });
       const built = await buildSandbox(deps, hosts, {
         name,

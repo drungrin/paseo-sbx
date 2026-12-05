@@ -75,6 +75,7 @@ function host(name: string, overrides: Partial<HostRecord> = {}): HostRecord {
     staging: null,
     mounts: [],
     gitDir: null,
+    extraGitDirs: [],
     port: 40123,
     workload: null,
     mix: [],

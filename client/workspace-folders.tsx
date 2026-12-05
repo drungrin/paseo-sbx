@@ -36,16 +36,27 @@ function useSettled<T>(value: T, ms: number): T {
   return settled;
 }
 
-/** Warns when an extra folder is a worktree (or submodule) whose git folder lives elsewhere: git will not work in it in the VM. */
+/**
+ * Tells when an extra folder is in a worktree (or submodule) whose git folder lives elsewhere: the
+ * server mounts that git folder with the worktree's top folder (`planMounts`), not with a folder
+ * inside it.
+ */
 function WorktreeNotice({ path }: { path: string }) {
   const settled = useSettled(path.trim(), 600);
   const info = useHostBranches(settled.startsWith("/") ? settled : null, true);
   // Hidden until the path has settled: a row that moved up after a removal, or one being typed in,
   // never shows another path's answer.
   if (settled !== path.trim() || !info.data?.gitDirOutside) return null;
+  if (info.data.root !== settled.replace(/\/+$/, "")) {
+    return (
+      <HelperText tone="warning">
+        {`This folder is inside a worktree (or submodule) whose git data lives elsewhere: git will not work in it inside the VM. Add its top folder, ${info.data.root}, to have its git folder mounted with it.`}
+      </HelperText>
+    );
+  }
   return (
-    <HelperText tone="warning">
-      This folder's git data lives outside it (a worktree or submodule): git will not work in it inside the VM unless its repository's git folder is mounted too.
+    <HelperText>
+      This folder is a worktree (or submodule) whose git data lives elsewhere: its repository's git folder is mounted with it, at its own path, read-only if this folder is. Not in clone mode when that git folder is inside the workspace folder: git will not work in this folder inside the VM then.
     </HelperText>
   );
 }

@@ -31,6 +31,13 @@ export const hostMountSchema = z.object({
 });
 export type HostMount = z.infer<typeof hostMountSchema>;
 
+/** The git folder of an extra folder that is a worktree (or submodule), mounted with it at its own path. */
+export const gitDirMountSchema = z.object({
+  path: z.string(),
+  readOnly: z.boolean().default(false),
+});
+export type GitDirMount = z.infer<typeof gitDirMountSchema>;
+
 /** The VM user's home: kits install the agents there. */
 export const GUEST_HOME = "/home/agent";
 /** B's home in the VM, which its setup empties on every create and Recreate (`prepareGuest`). */
