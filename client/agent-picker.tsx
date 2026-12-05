@@ -7,15 +7,30 @@ import {
   Field,
   IconButton,
   Input,
+  Select,
   Tabs,
+  ToggleGroup,
   useKitTokens,
   type DrawerMode,
   type Tone,
 } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { Image, Platform, Text, View } from "react-native";
+import { AGENT_ACCESS, PI_API_TYPES, SBX_TOKEN_MIN, type AccessEntry, type AccessMode, type PiApiType } from "../shared/access";
 import { CATALOG, logoUri, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../shared/catalog";
-import { claudeBlocked, hasGateway, signedIn, type AgentCredentials } from "./agent-credentials";
+import {
+  MODE_CHOICE_LABEL,
+  blankDraft,
+  chosenMode,
+  draftPath,
+  draftSummary,
+  endpointProblem,
+  keptToken,
+  modeChoices,
+  type AccessDraft,
+  type AccessDrafts,
+} from "./agent-access";
+import { signedIn, type AgentCredentials } from "./agent-credentials";
 import { ChatGptSignIn } from "./chatgpt-signin";
 import { HelperText, MonoText } from "./frame";
 
@@ -23,35 +38,69 @@ function hostsOf(agent: CatalogAgent): string {
   return serviceDomains(agent.credential!.service).join(" and ");
 }
 
+const MODE_HINT: Record<AccessMode, string> = {
+  key: "The agent's own service, with a key for this sandbox or your global one.",
+  signin: "The instance's sign-in, kept by sbx.",
+  gateway: "Your host Claude gateway, through this sandbox's host front.",
+  endpoint: "An endpoint of your choice, for this sandbox only.",
+};
+
+function sentence(text: string): string {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+}
+
+/**
+ * An agent card's badge and its drawer's status: how the agent reaches its model in the chosen mode
+ * (`chosenMode`), and for an endpoint where its token lives, or why it cannot go yet.
+ */
 export function agentCredentialStatus(
   agent: CatalogAgent,
   credentials: AgentCredentials | undefined,
   typed: boolean,
+  mode: AccessMode | null,
+  draft?: AccessDraft,
+  recorded?: AccessEntry,
 ): { badge: string; tone: Tone; detail: string } {
-  if (!agent.credential) {
+  if (!agent.credential && modeChoices(agent, credentials).length === 0) {
     return { badge: "No key needed", tone: "success", detail: "Ready to run without a credential." };
   }
   if (!credentials) {
     return { badge: "Checking…", tone: "neutral", detail: "Checking stored credentials…" };
   }
-  if (agent.provider === "claude" && typeof credentials === "object" && credentials.gatewayError) {
-    return {
-      badge: "Settings error",
-      tone: "destructive",
-      detail: `Your Claude settings cannot be read (${credentials.gatewayError}). Fix them to create a sandbox with Claude.`,
-    };
+  if (mode === null) {
+    if (agent.provider === "claude" && typeof credentials === "object" && credentials.gatewayError) {
+      return {
+        badge: "Settings error",
+        tone: "destructive",
+        detail: `Your Claude settings cannot be read (${credentials.gatewayError}). Fix them to use the Claude gateway, or choose an API key or an endpoint.`,
+      };
+    }
+    return { badge: "Choose access", tone: "warning", detail: `Choose how ${agent.displayName} reaches its model.` };
   }
-  if (hasGateway(agent, credentials)) {
+  if (mode === "endpoint") {
+    const problem = draft ? endpointProblem(agent, draft, recorded) : `Enter ${agent.displayName}'s endpoint URL.`;
+    if (problem || !draft) return { badge: "Endpoint incomplete", tone: "warning", detail: problem ?? "" };
+    const path = draftPath(draft);
+    const detail =
+      path === "sbx"
+        ? "HTTPS on a DNS name: sbx hides the token. It is stored with sbx for this sandbox before the VM is created, the VM sees only a placeholder, and it goes with the sandbox."
+        : draft.token.trim() || keptToken(draft, recorded)
+          ? "HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and this sandbox's host front adds it. It goes with the sandbox."
+          : "HTTP, IP or loopback, with no token: this sandbox's host front reaches it as it is.";
+    return { badge: draftSummary(agent, draft, recorded), tone: "success", detail };
+  }
+  if (mode === "gateway") {
     return { badge: "Claude gateway", tone: "success", detail: "Signs in through your host Claude gateway." };
   }
   const signIn = signInOf(agent);
-  if (signIn && signedIn(agent, credentials)) {
+  if (mode === "signin" && signIn) {
     return {
       badge: `${signIn.label} sign-in`,
       tone: "success",
-      detail: `Uses your ${signIn.label} sign-in, shared by every sandbox host. It takes precedence over any ${agent.credential.label}, so none is asked for.`,
+      detail: `Uses your ${signIn.label} sign-in, shared by every sandbox host. It takes precedence over any ${agent.credential?.label ?? "key"}, so none is asked for.`,
     };
   }
+  if (!agent.credential) return { badge: "No key needed", tone: "success", detail: "Ready to run without a credential." };
   const approval = `Allows the sandbox to use this key on ${hostsOf(agent)}.`;
   if (typed) {
     return { badge: "Sandbox key", tone: "success", detail: `Uses the ${agent.credential.label} below for this sandbox only. ${approval}` };
@@ -77,6 +126,77 @@ export function agentCredentialStatus(
   };
 }
 
+/** The drawer's endpoint fields: URL, token, Claude's header, Pi's API type, the model id, and where the token will live. */
+function EndpointFields({ agent, draft, onDraft, recorded }: { agent: CatalogAgent; draft: AccessDraft; onDraft(draft: AccessDraft): void; recorded?: AccessEntry }) {
+  const wiring = AGENT_ACCESS[agent.id]?.endpoint;
+  const path = draftPath(draft);
+  const kept = keptToken(draft, recorded);
+  const tokenHint =
+    path === "sbx"
+      ? `HTTPS on a DNS name: sbx hides the token (a custom secret of this sandbox; at least ${SBX_TOKEN_MIN} characters). The VM sees only a placeholder.${recorded?.token === "sbx" ? " sbx dropped it with the old VM: enter it again." : ""}`
+      : path === "host"
+        ? `HTTP, IP or loopback: sbx substitutes nothing there, so the plugin keeps the token on this host (mode 0600) and the host front adds it. Optional.${kept ? " Leave it empty to keep the token stored for this URL: the server reuses it." : ""}`
+        : "Where it lives depends on the URL: sbx hides it for HTTPS on a DNS name; for HTTP, IP or loopback the plugin keeps it on this host.";
+  const set = (patch: Partial<AccessDraft>) => onDraft({ ...draft, ...patch });
+  return (
+    <View style={{ gap: 12 }}>
+      <Field label="Endpoint URL" hint={wiring ? `It must speak the ${wiring.speaks}.` : undefined}>
+        <Input
+          value={draft.url}
+          onChangeText={(url) => set({ url })}
+          accessibilityLabel={`${agent.displayName} endpoint URL`}
+          placeholder="https://api.example.com"
+          monospace
+        />
+      </Field>
+      <Field label="Token" hint={tokenHint}>
+        <Input
+          value={draft.token}
+          onChangeText={(token) => set({ token })}
+          accessibilityLabel={`${agent.displayName} endpoint token`}
+          placeholder={kept ? "Kept on this host" : "Paste the endpoint's token"}
+          secureTextEntry
+          revealable
+          monospace
+        />
+      </Field>
+      {agent.id === "claude" ? (
+        <Field label="Token header" hint="Bearer sets ANTHROPIC_AUTH_TOKEN; API key header sets ANTHROPIC_API_KEY (x-api-key).">
+          <ToggleGroup<"bearer" | "api-key">
+            value={draft.auth}
+            onChange={(auth) => set({ auth })}
+            accessibilityLabel="Claude Code token header"
+            options={[
+              { value: "bearer", label: "Bearer" },
+              { value: "api-key", label: "API key header" },
+            ]}
+          />
+        </Field>
+      ) : null}
+      {agent.id === "pi" ? (
+        <Field label="API type" hint="The protocol the endpoint speaks. Required.">
+          <Select<PiApiType>
+            value={draft.apiType}
+            onChange={(apiType) => set({ apiType })}
+            accessibilityLabel="Pi API type"
+            placeholder="Choose an API type"
+            options={PI_API_TYPES.map((type) => ({ value: type, label: type }))}
+          />
+        </Field>
+      ) : null}
+      <Field label={wiring?.modelRequired ? "Model id" : "Model id (optional)"} hint={wiring?.modelRequired ? "Required: it becomes the agent's default model." : "Leave empty for the agent's default."}>
+        <Input
+          value={draft.model}
+          onChangeText={(model) => set({ model })}
+          accessibilityLabel={`${agent.displayName} model id`}
+          placeholder="model-id"
+          monospace
+        />
+      </Field>
+    </View>
+  );
+}
+
 export function AgentLogo({ agent, size = 32 }: { agent: CatalogAgent; size?: number }) {
   const tokens = useKitTokens();
   const box = { width: size, height: size, borderRadius: size <= 24 ? tokens.radius.sm : tokens.radius.md };
@@ -98,6 +218,9 @@ export function AgentConfigDrawer({
   credentials,
   keyValue,
   onKey,
+  draft,
+  onDraft,
+  recorded,
   onClose,
   mode = "modal",
   compact = false,
@@ -106,6 +229,10 @@ export function AgentConfigDrawer({
   credentials: AgentCredentials | undefined;
   keyValue: string;
   onKey(value: string): void;
+  /** The agent's access as typed (none: the instance's default), and on Recreate its recorded one. */
+  draft: AccessDraft | undefined;
+  onDraft(draft: AccessDraft): void;
+  recorded?: AccessEntry;
   onClose(): void;
   mode?: DrawerMode;
   compact?: boolean;
@@ -115,15 +242,13 @@ export function AgentConfigDrawer({
 
   if (!agent) return null;
 
-  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "");
-  const asksKey =
-    Boolean(agent.credential) &&
-    Boolean(credentials) &&
-    !hasGateway(agent, credentials) &&
-    !signedIn(agent, credentials) &&
-    !claudeBlocked([agent.id], credentials);
+  const access = chosenMode(agent, credentials, draft);
+  const choices = modeChoices(agent, credentials);
+  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded);
+  const asksKey = Boolean(agent.credential) && access === "key";
   const offersSignIn =
-    signInOf(agent) !== null && typeof credentials === "object" && Array.isArray(credentials.signIns);
+    signInOf(agent) !== null && typeof credentials === "object" && Array.isArray(credentials.signIns) && access !== "endpoint";
+  const endpointDraft = access === "endpoint" ? (draft ?? blankDraft("endpoint")) : null;
   const keyError = /[\r\n]/.test(keyValue.trim()) ? "Key must be a single line." : null;
 
   return (
@@ -162,6 +287,26 @@ export function AgentConfigDrawer({
             title={status.badge}
             description={status.detail}
           />
+
+          {choices.length > 1 ? (
+            <Field label="Access" hint="Only the modes this instance offers can be chosen.">
+              <Select<AccessMode>
+                value={access}
+                onChange={(next) => onDraft({ ...(draft ?? blankDraft(next)), mode: next })}
+                accessibilityLabel={`${agent.displayName} access`}
+                placeholder="Choose how it reaches its model"
+                showDescriptionInTrigger
+                options={choices.map((choice) => ({
+                  value: choice.mode,
+                  label: MODE_CHOICE_LABEL[choice.mode],
+                  description: choice.reason ? `Unavailable: ${sentence(choice.reason)}` : MODE_HINT[choice.mode],
+                  disabled: !choice.available,
+                }))}
+              />
+            </Field>
+          ) : null}
+
+          {endpointDraft ? <EndpointFields agent={agent} draft={endpointDraft} onDraft={onDraft} recorded={recorded} /> : null}
 
           {asksKey ? (
             <Field
@@ -208,6 +353,13 @@ export function AgentConfigDrawer({
               <MonoText key={host}>{host}</MonoText>
             ))}
           </View>
+          {endpointDraft && draftPath(endpointDraft) ? (
+            <HelperText>
+              {draftPath(endpointDraft) === "sbx"
+                ? "Its endpoint's host and port are allowed too, for this sandbox only."
+                : "Its endpoint is reached through this sandbox's host front, on this host."}
+            </HelperText>
+          ) : null}
         </View>
       )}
     </Drawer>
@@ -222,6 +374,8 @@ function AgentCard({
   onConfigure,
   credentials,
   keyValue,
+  draft,
+  recorded,
   conflict,
 }: {
   agent: CatalogAgent;
@@ -231,10 +385,13 @@ function AgentCard({
   onConfigure(): void;
   credentials: AgentCredentials | undefined;
   keyValue: string;
+  draft: AccessDraft | undefined;
+  recorded?: AccessEntry;
   conflict: string | null;
 }) {
-  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "");
-  const keyError = /[\r\n]/.test(keyValue.trim()) ? "Key must be a single line." : null;
+  const access = chosenMode(agent, credentials, draft);
+  const status = agentCredentialStatus(agent, credentials, keyValue.trim() !== "", access, draft, recorded);
+  const keyError = access === "key" && /[\r\n]/.test(keyValue.trim()) ? "Key must be a single line." : null;
 
   return (
     <ChoiceCard
@@ -275,6 +432,9 @@ export function AgentPicker({
   onMix,
   keys,
   onKeys,
+  drafts,
+  onDrafts,
+  recorded = [],
   credentials,
   configuringId,
   onConfigure,
@@ -283,6 +443,10 @@ export function AgentPicker({
   onMix(mix: string[]): void;
   keys: Record<string, string>;
   onKeys(keys: Record<string, string>): void;
+  drafts: AccessDrafts;
+  onDrafts(drafts: AccessDrafts): void;
+  /** Recreate: the host's recorded access, for the token prompts. */
+  recorded?: readonly AccessEntry[];
   credentials: AgentCredentials | undefined;
   configuringId?: string | null;
   onConfigure?(id: string | null): void;
@@ -321,6 +485,8 @@ export function AgentPicker({
             onConfigure={() => setActiveId(activeId === agent.id ? null : agent.id)}
             credentials={credentials}
             keyValue={keys[agent.id] ?? ""}
+            draft={drafts[agent.id]}
+            recorded={recorded.find((entry) => entry.id === agent.id)}
             conflict={blocked}
           />
         );
@@ -334,6 +500,11 @@ export function AgentPicker({
           onKey={(value) => {
             if (activeAgent) onKeys({ ...keys, [activeAgent.id]: value });
           }}
+          draft={activeAgent ? drafts[activeAgent.id] : undefined}
+          onDraft={(draft) => {
+            if (activeAgent) onDrafts({ ...drafts, [activeAgent.id]: draft });
+          }}
+          recorded={activeAgent ? recorded.find((entry) => entry.id === activeAgent.id) : undefined}
           onClose={() => setActiveId(null)}
           mode="modal"
         />

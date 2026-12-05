@@ -3,15 +3,16 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 import { mixCredentialConflict } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
-import { badKey, claudeBlocked, ownSecretsAdvice, typedSecrets, type AgentCredentials } from "./agent-credentials";
+import { accessPayload, accessProblem, chosenModes, preloadDrafts, withoutTokens, type AccessDrafts } from "./agent-access";
+import { badKey, ownSecretsAdvice, typedSecrets, type ChosenModes } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
 import { errorMessage, recreatable, startingMix } from "./format";
 import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 
-function ownAdvice(own: readonly string[], mix: readonly string[], known: AgentCredentials | undefined): string {
-  const { onCards, others } = ownSecretsAdvice(own, mix, known);
+function ownAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes): string {
+  const { onCards, others } = ownSecretsAdvice(own, mix, modes);
   return [
     onCards.length > 0 ? ` Enter ${onCards.join(" and ")} again on its agent card to keep it.` : "",
     others.length > 0 ? ` Store ${others.join(", ")} again in Secrets after recreating.` : "",
@@ -31,13 +32,17 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
   const kubernetes = useSandboxKubernetes(record.name, record.kubeAccess);
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
+  // Starts from the recorded access: each agent's mode, an endpoint's URL and options, never a token.
+  const [drafts, setDrafts] = useState<AccessDrafts>(() => preloadDrafts(record.access));
   const [confirmOpen, setConfirmOpen] = useState(false);
 
+  const modes = chosenModes(mix, known, drafts);
+  const endpoints = record.access.filter((entry) => entry.mode === "endpoint");
   const blocker =
     mixCredentialConflict(mix) ??
     (mix.length === 0 ? "Select at least one agent." : null) ??
-    (claudeBlocked(mix, known) ? "Claude's gateway settings could not be read. Check the Claude Code card for details." : null) ??
-    (badKey(mix, known, keys) ? "An agent key is not a single line." : null) ??
+    accessProblem(mix, known, drafts, record.access) ??
+    (badKey(mix, keys, modes) ? "An agent key is not a single line." : null) ??
     (!recreatable(record) ? "This sandbox is no longer ready to recreate." : null) ??
     (!kubernetes.ready ? "Check the sandbox's Kubernetes selection or wait for its settings to finish loading." : null);
   const ready = blocker === null;
@@ -45,11 +50,23 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
 
   function submit() {
     if (!ready || recreate.isPending) return;
-    const typed = typedSecrets(mix, known, keys);
+    const typed = typedSecrets(mix, keys, modes);
+    const access = accessPayload(mix, known, drafts);
     setConfirmOpen(false);
     recreate.mutate(
-      { name: record.name, agents: mix, kubeAccess: kubernetes.grant, ...(typed.length > 0 ? { secrets: typed } : {}) },
-      { onSuccess: () => setKeys({}) },
+      {
+        name: record.name,
+        agents: mix,
+        kubeAccess: kubernetes.grant,
+        ...(typed.length > 0 ? { secrets: typed } : {}),
+        ...(Object.keys(access).length > 0 ? { access } : {}),
+      },
+      {
+        onSuccess: () => {
+          setKeys({});
+          setDrafts((current) => withoutTokens(current));
+        },
+      },
     );
   }
 
@@ -59,7 +76,22 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
         Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions while keeping this host's name, port, branch and staging clone.
       </HelperText>
 
-      <AgentPicker mix={mix} onMix={setMix} keys={keys} onKeys={setKeys} credentials={known} />
+      {endpoints.length > 0 ? (
+        <HelperText>
+          The agents start from their recorded access. An HTTPS endpoint's token is asked for again (sbx drops it with the VM); a token kept on this host for an endpoint is reused by the server as long as its URL stays the same.
+        </HelperText>
+      ) : null}
+
+      <AgentPicker
+        mix={mix}
+        onMix={setMix}
+        keys={keys}
+        onKeys={setKeys}
+        drafts={drafts}
+        onDrafts={setDrafts}
+        recorded={record.access}
+        credentials={known}
+      />
 
       {kubernetes.available ? (
         <Disclosure
@@ -94,6 +126,7 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
       ) : null}
 
       <Divider />
+      {blocker && !recreate.isPending ? <HelperText>{blocker}</HelperText> : null}
       <Actions>
         <Button
           label="Recreate VM…"
@@ -125,17 +158,18 @@ export function HostAgentsSection({ record }: { record: HostRecord }) {
                 "• Uncommitted changes inside the VM (existing commits are captured into the staging clone first).",
                 "• Agents and chat history inside this sandbox.",
                 own.length > 0
-                  ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, known)}`
+                  ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, modes)}`
                   : secrets.data
                     ? "• Sandbox-only secrets (none stored)."
                     : "• Any sandbox-only secrets.",
+                ...(endpoints.some((entry) => entry.token === "sbx") ? ["• HTTPS endpoint tokens kept by sbx (given again on the agent cards)."] : []),
               ].join("\n")}
             </HelperText>
           </View>
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
             <HelperText>
-              Committed work in the staging clone, published loopback ports, repository MCP servers, network rules, and the Claude gateway (when Claude is selected).
+              Committed work in the staging clone, published loopback ports, repository MCP servers, network rules, the Claude gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.
             </HelperText>
           </View>
         </View>

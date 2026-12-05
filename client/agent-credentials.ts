@@ -1,19 +1,24 @@
+import type { AccessMode } from "../shared/access";
 import { CATALOG, signInOf, type CatalogAgent } from "../shared/catalog";
 
 /**
  * What the agent cards know about the credentials: Claude's gateway (or why the Claude settings
- * cannot be read), the global secrets by service, and those that are a sign-in (null: not listed).
- * `failed`: none of it could be checked. Apart from the cards, with no React Native, so the rules
- * below are tested.
+ * cannot be read), the global secrets by service, those that are a sign-in (null: not listed), and
+ * each agent's access modes on this instance (`client/agent-access.ts`). `failed`: none of it could
+ * be checked. Apart from the cards, with no React Native, so the rules below are tested.
  */
 export type AgentCredentials =
-  | { gateway: boolean; gatewayError: string | null; global: readonly string[] | null; signIns?: readonly string[] | null }
+  | {
+      gateway: boolean;
+      gatewayError: string | null;
+      global: readonly string[] | null;
+      signIns?: readonly string[] | null;
+      agents?: ReadonlyArray<{ id: string; modes: ReadonlyArray<{ mode: AccessMode; available: boolean; reason: string | null }>; defaultMode: AccessMode | null }>;
+    }
   | "failed";
 
-/** Claude gets its credential from the gateway: no key is asked for or sent for it. */
-export function hasGateway(agent: CatalogAgent, credentials: AgentCredentials | undefined): boolean {
-  return agent.provider === "claude" && typeof credentials === "object" && credentials.gateway;
-}
+/** Each chosen agent's access mode (`chosenModes`): only an agent in `key` mode has a key on its card. */
+export type ChosenModes = Readonly<Record<string, AccessMode | null>>;
 
 /**
  * The agent's service has a global sign-in the plugin offers (Codex with ChatGPT): sbx gives it in
@@ -24,41 +29,36 @@ export function signedIn(agent: CatalogAgent, credentials: AgentCredentials | un
   return signIn !== null && typeof credentials === "object" && (credentials.signIns ?? []).includes(signIn.service);
 }
 
-/** Claude is chosen but its settings cannot be read: the creation would be refused, and no key helps. */
-export function claudeBlocked(mix: readonly string[], credentials: AgentCredentials | undefined): boolean {
-  return typeof credentials === "object" && credentials.gatewayError !== null && CATALOG.some((agent) => agent.provider === "claude" && mix.includes(agent.id));
-}
-
-function keyChoices(mix: readonly string[], credentials: AgentCredentials | undefined) {
+function keyChoices(mix: readonly string[], modes: ChosenModes) {
   return CATALOG.flatMap((agent) =>
-    mix.includes(agent.id) && agent.credential && !hasGateway(agent, credentials) && !signedIn(agent, credentials)
+    mix.includes(agent.id) && agent.credential && modes[agent.id] === "key"
       ? [{ id: agent.id, service: agent.credential.service }]
       : [],
   );
 }
 
-/** Distinct services eligible for typed keys; excludes Claude with a gateway and a signed-in agent. */
-export function keyServices(mix: readonly string[], credentials: AgentCredentials | undefined): string[] {
-  return [...new Set(keyChoices(mix, credentials).map(({ service }) => service))];
+/** Distinct services eligible for typed keys: those of the agents in `key` mode. */
+export function keyServices(mix: readonly string[], modes: ChosenModes): string[] {
+  return [...new Set(keyChoices(mix, modes).map(({ service }) => service))];
 }
 
 /** The keys typed on the cards that go with a creation or Recreate: the chosen agents' only, trimmed. */
-export function typedSecrets(mix: readonly string[], credentials: AgentCredentials | undefined, keys: Record<string, string>) {
-  return keyChoices(mix, credentials)
+export function typedSecrets(mix: readonly string[], keys: Record<string, string>, modes: ChosenModes) {
+  return keyChoices(mix, modes)
     .map(({ id, service }) => ({ service, value: (keys[id] ?? "").trim() }))
     .filter((secret) => secret.value !== "");
 }
 
 /** A typed key with a line break: Create (or Recreate) waits, and its card says why. */
-export function badKey(mix: readonly string[], credentials: AgentCredentials | undefined, keys: Record<string, string>): boolean {
-  return keyChoices(mix, credentials).some(({ id }) => /[\r\n]/.test((keys[id] ?? "").trim()));
+export function badKey(mix: readonly string[], keys: Record<string, string>, modes: ChosenModes): boolean {
+  return keyChoices(mix, modes).some(({ id }) => /[\r\n]/.test((keys[id] ?? "").trim()));
 }
 
 /**
  * A host's own secrets through Recreate: those a chosen agent's card asks for can be typed there
  * again; the others are stored again in Secrets once it is recreated.
  */
-export function ownSecretsAdvice(own: readonly string[], mix: readonly string[], credentials: AgentCredentials | undefined) {
-  const cards = new Set(keyServices(mix, credentials));
+export function ownSecretsAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes) {
+  const cards = new Set(keyServices(mix, modes));
   return { onCards: own.filter((service) => cards.has(service)), others: own.filter((service) => !cards.has(service)) };
 }
