@@ -208,7 +208,7 @@ export function McpServersSection({ hosts, templates }: { hosts: readonly Listed
                           <HelperText>
                             {templates
                               ? usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), users.templates)
-                              : `${usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), [])}; template usage unknown (the templates could not be listed)`}
+                              : `${usersLine(users.hosts.map((host) => ({ title: hostTitle(host.source, host.branch) })), [])}; template usage not known yet (the templates are not listed)`}
                           </HelperText>
                         </View>
                       }

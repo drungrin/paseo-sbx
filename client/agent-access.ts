@@ -140,8 +140,9 @@ export function endpointProblem(agent: CatalogAgent, draft: AccessDraft, recorde
   const path = endpointPath(url);
   const token = draft.token.trim();
   if (token && !/^[\x21-\x7e]+$/.test(token)) return `${name}'s endpoint token must be one line of visible ASCII characters.`;
+  // A template that had a token (HTTP or HTTPS) but lacks its value: the same URL needs one again.
+  if (!token && recorded?.stored === false && sameUrl(draft.url, recorded.url ?? "")) return `Enter ${name}'s endpoint token: the template lacks it.`;
   if (path === "sbx" && !token && !keptToken(draft, recorded)) {
-    if (recorded?.stored === false && sameUrl(draft.url, recorded.url ?? "")) return `Enter ${name}'s endpoint token: the template lacks it.`;
     return recorded?.token === "sbx" && recorded.stored === undefined
       ? `Enter ${name}'s endpoint token again: sbx dropped it with the old VM.`
       : `Enter ${name}'s endpoint token: an HTTPS endpoint gets it from sbx.`;

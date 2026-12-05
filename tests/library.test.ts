@@ -194,6 +194,9 @@ describe("templates", () => {
     const lacking = { ...claudeAccess, stored: false };
     expect(endpointProblem(claude, endpoint("https://api.example.com"), lacking)).toMatch(/the template lacks it/);
     expect(accessProblem(["claude"], undefined, { claude: endpoint("https://api.example.com") }, [claudeAccess])).toBeNull();
+    // So does one lacking an HTTP endpoint's token (the server refuses it too); another URL is the user's own.
+    expect(endpointProblem(codex, endpoint("http://10.0.0.2:8080/"), codexAccess)).toMatch(/the template lacks it/);
+    expect(endpointProblem(codex, endpoint("http://10.0.0.3:8080/"), codexAccess)).toBeNull();
     // A host record (no `stored`) still asks for an HTTPS token again.
     const { stored: _stored, ...record } = claudeAccess;
     expect(endpointProblem(claude, endpoint("https://api.example.com"), record)).toMatch(/sbx dropped it/);
