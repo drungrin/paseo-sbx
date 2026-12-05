@@ -1982,6 +1982,24 @@ describe("provisioning", () => {
     expect(cancelCreation(name)).toBe(false);
   });
 
+  it("leaves no B health check unhandled when cancelled just before it", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      deps.waitHealthy = async () => {
+        cancelCreation(nameOf());
+        throw new Error("B did not answer");
+      };
+      await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/Cancelled/);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("kills sbx create on Cancel", async () => {
     createHangs = true;
     const creation = createHost(deps, hostsApi, { source: repo });

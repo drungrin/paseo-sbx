@@ -89,7 +89,11 @@ class Cancelled extends Error {
 
 /** Rejects as soon as `signal` aborts, whatever `work` is still doing. */
 function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
-  if (signal.aborted) return Promise.reject(new Cancelled());
+  if (signal.aborted) {
+    // Already started: its failure, once nothing awaits it, would end the plugin's process.
+    work.catch(() => {});
+    return Promise.reject(new Cancelled());
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(new Cancelled());
     signal.addEventListener("abort", onAbort, { once: true });
