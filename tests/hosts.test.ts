@@ -2754,6 +2754,7 @@ exec "${realGit}" "$@"
     let lsFails: string | null = null;
     const base = deps.run;
     deps.run = async (args, options) => {
+      if (args[0] === "version") return ok("sbx version v0.56.0 abc (build 1)\n");
       if (args[0] === "ls") {
         if (lsFails) return { code: 1, stdout: "", stderr: lsFails };
         return signedIn ? ok("[]") : { code: 1, stdout: "", stderr: "error: not signed in to Docker" };
@@ -2771,7 +2772,7 @@ exec "${realGit}" "$@"
     );
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: false, problem: null, signIn: null, sbx: { version: "0.56.0", state: "unvalidated" } });
 
     const shown = handlers.get("hosts.docker-sign-in")!({}, {});
     login.stdout.emit("data", Buffer.from("Your one-time device confirmation code is: ABCD-EF12\nOpen this URL to sign in: https://login.docker.com/activate?user_code=ABCD-EF12\n"));
@@ -2780,9 +2781,13 @@ exec "${realGit}" "$@"
     login.emit("close", 0);
     await vi.waitFor(() => expect(daemons.start).toHaveBeenCalledTimes(1));
     expect(instanceSecured()).toBe(true);
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" } });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: true, signIn: { state: "done" }, sbx: { version: "0.56.0", state: "unvalidated" } });
     lsFails = "connection refused";
-    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({ signedIn: null, problem: expect.stringMatching(/connection refused/) });
+    expect(await handlers.get("hosts.docker-status")!({}, {})).toMatchObject({
+      signedIn: null,
+      problem: expect.stringMatching(/connection refused/),
+      sbx: { version: "0.56.0", state: "unvalidated" },
+    });
   });
 
   it("shares one securing between two bring-ups at once (one stop, one sandboxd restart)", async () => {

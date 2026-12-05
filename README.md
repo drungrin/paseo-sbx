@@ -62,7 +62,7 @@ A second sidebar item, for every sandbox host of this daemon.
 
 - Linux host with `sbx` 0.55 or later. This release was validated with `sbx` 0.55.0 and Paseo 0.19.0. The plugin reads `sbx version` (the `sbx` on the daemon's PATH): with an older sbx it refuses to create, recreate or start sandbox hosts and says why; with another version (newer, a pre-release, or one it cannot read) New sandbox workspace and the plugin's settings page say it has not been validated. The settings page shows the version in use.
 - Paseo 0.18 or later, with the daemon running from an npm install of `@getpaseo/cli` (a node prefix with `bin/node` and the CLI). Each VM mounts a copy of that install to run its Paseo; the desktop app's bundled runtime has none, and creation then fails with "no Paseo CLI install next to …". Developed with Paseo 0.18.2 and used with 0.19.0. Paseo 0.19 needs Node 22.16 or later, and the VMs run your install's own Node.
-- A short `XDG_RUNTIME_DIR` (the usual `/run/user/<uid>`): the plugin keeps a link to its sbx state there, so that sbx binds its sockets inside it (sbx 0.54 shares one socket link between every instance whose socket path would pass 104 characters).
+- A short `XDG_RUNTIME_DIR` (the usual `/run/user/<uid>`): the plugin keeps a link to its sbx state there, so that sbx binds its sockets inside it (seen with sbx 0.54: it shares one socket link between every instance whose socket path would pass 104 characters).
 - A Docker account to sign the plugin's sbx instance in, once (below). Your own `sbx login` does not count: the instance keeps its own sign-in.
 
 ## Install
