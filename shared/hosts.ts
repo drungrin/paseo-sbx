@@ -363,7 +363,7 @@ export const chatGptSignInCancelRpc = defineRpc({
   output: z.object({ cancelled: z.boolean() }),
 });
 
-/** Removes the instance's global OpenAI credential: new sandboxes then use an OpenAI API key. */
+/** Removes the instance's ChatGPT sign-in (its global `openai` credential), and refuses when that credential is an API key: new sandboxes then use an OpenAI API key. */
 export const chatGptSignOutRpc = defineRpc({
   name: "hosts.chatgpt-sign-out",
   input: z.object({}),

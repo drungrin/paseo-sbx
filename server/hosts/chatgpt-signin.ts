@@ -241,7 +241,8 @@ export async function signOutChatGpt(run: SbxRunner): Promise<void> {
   const { signIns } = await listHostSecrets(run, "");
   if (!signIns.includes("openai")) throw new Error("The instance has no ChatGPT sign-in: its global openai credential, if any, is an API key");
   await sbxOk(run, ["secret", "rm", "openai", "-f"], "sbx secret rm openai");
-  current = null;
+  // A sign-in another screen started meanwhile is kept.
+  if (chatGptSignInView()?.state !== "waiting") current = null;
 }
 
 /** sbx's own `error: ...` line, without the page it printed before. */
