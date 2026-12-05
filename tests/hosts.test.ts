@@ -2591,6 +2591,20 @@ exec "${realGit}" "$@"
     expect(calls.filter((args) => args[0] === "daemon")).toEqual([["daemon", "restart"]]);
   });
 
+  it("holds the hosts back on an sbx older than the minimum, then brings them up once it is updated", async () => {
+    writeRecord(paths, record({ name: "paseo-host-b-0000000b", state: "active", registrationId: "hst_1", serverId: "srv_b" }));
+    let version = "v0.54.1";
+    const base = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? ok(`sbx version ${version} 4bec4a5 (build 1)\n`) : base(args, options));
+    await bringUpHosts(deps);
+    expect(daemons.start).not.toHaveBeenCalled();
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBe("this host was not started: This plugin needs sbx 0.55.0 or later; this host has 0.54.1. Update sbx.");
+    version = "v0.55.0";
+    await bringUpHosts(deps);
+    expect(daemons.start).toHaveBeenCalledTimes(1);
+    expect(readRecord(paths, "paseo-host-b-0000000b")?.error).toBeNull();
+  });
+
   it("holds a Start until the instance is secured, and lets Cancel end a creation's wait", async () => {
     let secure!: () => void;
     setInstanceReady(new Promise<void>((resolve) => (secure = resolve)));

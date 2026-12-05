@@ -187,7 +187,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       {sbx && sbx.state !== "validated" ? (
         <Alert
           tone={sbx.state === "unsupported" ? "destructive" : "warning"}
-          title={sbx.state === "unsupported" ? "sbx is too old for this plugin" : "sbx version not validated"}
+          title={sbx.state === "unsupported" ? "sbx is too old for this plugin" : sbx.state === "unknown" ? "sbx version unknown" : "sbx version not validated"}
           description={sbxVersionMessage(sbx.version) ?? ""}
         />
       ) : null}

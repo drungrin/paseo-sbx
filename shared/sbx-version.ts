@@ -10,7 +10,8 @@ export const PASEO_VALIDATED = "0.19.0";
 
 /**
  * `validated`: the version this release was checked with. `unvalidated`: at least the minimum, but
- * another version (newer, or a pre-release). `unsupported`: older than the minimum. `unknown`: sbx's
+ * another version (newer, or a pre-release of a newer one). `unsupported`: older than the minimum,
+ * a pre-release of the minimum included. `unknown`: sbx's
  * version could not be read (a dev or nightly build, or sbx failed).
  */
 export type SbxVersionState = "validated" | "unvalidated" | "unsupported" | "unknown";
@@ -36,7 +37,9 @@ export function compareVersions(a: string, b: string): number {
 
 export function sbxVersionState(version: string | null): SbxVersionState {
   if (version === null) return "unknown";
-  if (compareVersions(version, SBX_MINIMUM) < 0) return "unsupported";
+  const toMinimum = compareVersions(version, SBX_MINIMUM);
+  // A pre-release of the minimum comes before it.
+  if (toMinimum < 0 || (toMinimum === 0 && version.includes("-"))) return "unsupported";
   return version === SBX_VALIDATED ? "validated" : "unvalidated";
 }
 
