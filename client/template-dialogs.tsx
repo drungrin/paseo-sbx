@@ -125,7 +125,15 @@ export function TurnIntoTemplateDialog({ record, visible, onClose }: { record: L
           <Button label="Close" variant="primary" onPress={close} />
         ) : asking ? (
           <>
-            <Button label="Save without them" variant="secondary" disabled={save.isPending} onPress={() => setAsked(true)} />
+            <Button
+              label="Save without them"
+              variant="secondary"
+              disabled={save.isPending}
+              onPress={() => {
+                save.reset();
+                setAsked(true);
+              }}
+            />
             <Button label="Save values" busyLabel="Saving…" variant="primary" busy={save.isPending} disabled={typed.length === 0 || Boolean(badValue)} onPress={second} />
           </>
         ) : (

@@ -185,8 +185,7 @@ export function SkillsLibrarySection() {
         }
       >
         <HelperText>
-          This removes the skill from the library. It is refused while a sandbox has it chosen (turn it off there first). Templates that have it then flag it
-          as missing.
+          This removes the skill from the library. It is refused while a sandbox has it chosen or a template has it (drop it there first).
         </HelperText>
       </Dialog>
     </View>

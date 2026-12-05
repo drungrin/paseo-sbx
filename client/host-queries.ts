@@ -324,10 +324,14 @@ export function useHostMcp(name: string | null) {
   });
 }
 
-/** The MCP servers registered in the sandbox-host instance, with no host (the MCP servers tab, New sandbox). */
-export function useMcpRegistry() {
+/**
+ * The MCP servers registered in the sandbox-host instance, with no host (the MCP servers tab, New
+ * sandbox, the template editor). Each read runs `sbx mcp ls` and one `sbx mcp inspect` per server:
+ * only the MCP servers tab polls (`poll`); changes made in the screens refresh it at once.
+ */
+export function useMcpRegistry(poll = false) {
   const get = useRpc(mcpRegistryRpc);
-  return useQuery({ queryKey: ["mcp-registry"], queryFn: () => get({}), refetchInterval: 30_000 });
+  return useQuery({ queryKey: ["mcp-registry"], queryFn: () => get({}), refetchInterval: poll ? 30_000 : false });
 }
 
 /** After the registry changed: every view of it, and the templates (which flag servers gone). */

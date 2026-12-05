@@ -181,9 +181,18 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     if (!fromTemplate.current) repositoryWorkspace();
   }, [repository, branches.data?.root, settingsReady]);
 
+  // The template picked was deleted meanwhile: back to this repository's own choices, saying why.
+  const [templateGone, setTemplateGone] = useState<string | null>(null);
+  useEffect(() => {
+    if (templateId === null || !templates.data || template) return;
+    pickTemplate(null);
+    setTemplateGone("The template picked was deleted: the form is back to this repository's own choices.");
+  }, [templateId, templates.data, template]);
+
   /** Fills the form from a template (null: back to this repository's own choices). */
   function pickTemplate(next: TemplateView | null) {
     setTemplateId(next?.id ?? null);
+    setTemplateGone(null);
     fromTemplate.current = next !== null;
     setKeys({});
     setMissingValues({});
@@ -210,7 +219,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     setMode(next.mode);
     setExtras(mountDrafts(next.mounts));
     // Its context is only pre-selected: the switch goes on, and the context is chosen again (a fresh ticket).
-    if (next.kubeAccess) kubernetes.setEnabled(true);
+    if (next.kubeAccess && kubernetes.available) kubernetes.setEnabled(true);
   }
 
   const projectList = projects
@@ -246,6 +255,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const shownMcp = mcp ?? (registryNames ? preselection.filter((name) => registryNames.includes(name)) : preselection);
   const goneSkills = libraryNames ? shownSkills.filter((name) => !libraryNames.includes(name)) : [];
   const goneMcp = registryNames ? shownMcp.filter((name) => !registryNames.includes(name)) : [];
+  // A library (or, from a template, a registry) that cannot be read refuses the creation on the server: Create waits.
+  const readIssue =
+    !libraryNames && !library.isLoading && (template ? template.skills.length > 0 : skills === null)
+      ? "The skills library cannot be read: Create waits until it can (Retry under Skills)."
+      : template && !registryNames && !registry.isLoading && template.mcp.length > 0
+        ? "The MCP servers cannot be listed: Create waits until they can (Retry under MCP servers)."
+        : null;
   const templateIssue = template
     ? goneSkills.length > 0
       ? `Remove the skills no longer in the library: ${goneSkills.join(", ")}.`
@@ -253,7 +269,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         ? `Remove the MCP servers no longer registered: ${goneMcp.join(", ")}.`
         : uncovered.length > 0
           ? `Enter the values the template lacks: ${listLine(uncovered.map((service) => `the ${service} secret`))}.`
-          : template.kubeAccess && kubernetes.enabled && !kubernetes.grant
+          : template.kubeAccess && kubernetes.available && kubernetes.enabled && !kubernetes.grant
             ? `Choose the Kubernetes context again (the template pre-selects ${template.kubeAccess.context}), or turn Kubernetes off.`
             : null
     : null;
@@ -273,6 +289,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     !badKey(mix, keys, modes) &&
     !badMissing &&
     templateIssue === null &&
+    readIssue === null &&
     kubernetes.ready &&
     memoryMiB !== "invalid" &&
     cpuCount !== "invalid";
@@ -319,7 +336,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     // preloaded (see the preload above). The mode kept is the choice (`mode`), not `effectiveMode`: a
     // folder forced to Direct opens in Clone again once it can be cloned. A template's choices are
     // not this repository's: nothing is remembered from them.
-    if (repository && !template) void remember(repository, mix, mode, mounts);
+    if (repository && templateId === null) void remember(repository, mix, mode, mounts);
     create.mutate(
       {
         source,
@@ -389,7 +406,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const repoDisplayName = matchedProject?.displayName ?? (branches.data ? baseName(branches.data.root) : source ? baseName(source) : null);
 
   const templateKeys = template ? storedSecrets(template) : [];
-  const blocker = accessIssue ?? templateIssue ?? (countPending ? "Counting uncommitted changes…" : null);
+  const blocker = accessIssue ?? templateIssue ?? readIssue ?? (countPending ? "Counting uncommitted changes…" : null);
   const skillsSummary = libraryNames || skills !== null ? `${shownSkills.length}${libraryNames ? ` of ${libraryNames.length}` : ""}` : "Every library skill";
   const mcpSummary = registryNames || mcp !== null ? String(shownMcp.length) : "Repository's pre-selection";
   const templateOptions: SelectOption<string>[] = [
@@ -419,7 +436,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       mcp: shownMcp,
       memoryMiB: memoryMiB === "invalid" ? null : memoryMiB,
       cpus: cpuCount === "invalid" ? null : cpuCount,
-      kubeAccess: grant ? { context: grant.context, file: grant.file } : template?.kubeAccess && kubernetes.enabled ? template.kubeAccess : null,
+      kubeAccess: grant ? { context: grant.context, file: grant.file } : template?.kubeAccess && kubernetes.available && kubernetes.enabled ? template.kubeAccess : null,
       mode,
       mounts: mountPayload(extras),
     };
@@ -505,7 +522,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               />
             </Field>
             {templates.error ? <Alert tone="warning" title="Templates could not be listed" description={errorMessage(templates.error)} /> : null}
-            {template ? <TemplateNotes template={template} kubeAgain={Boolean(template.kubeAccess) && !kubernetes.grant} /> : null}
+            {templateGone ? <Alert tone="warning" title="Template deleted" description={templateGone} /> : null}
+            {template ? <TemplateNotes template={template} kubeAgain={Boolean(template.kubeAccess) && !kubernetes.grant} kubeAvailable={kubernetes.available} /> : null}
             {template && lacking.length > 0 ? (
               <View style={{ gap: 10 }}>
                 <HelperText>The template lacks these sandbox-only secrets: enter them (an agent card's key counts for its service).</HelperText>
@@ -751,9 +769,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               ) : library.isLoading ? (
                 <Skeleton lines={2} height={14} />
               ) : (
-                <HelperText tone="warning">
-                  {`The skills library cannot be read${library.data?.error ? ` (${library.data.error})` : library.error ? ` (${errorMessage(library.error)})` : ""}: ${template ? "the template's skills" : "every library skill"} will be used.`}
-                </HelperText>
+                <View style={{ gap: 6 }}>
+                  <HelperText tone="warning">
+                    {`The skills library cannot be read${library.data?.error ? ` (${library.data.error})` : library.error ? ` (${errorMessage(library.error)})` : ""}${
+                      template && template.skills.length === 0 ? "." : ": Create waits until it can be read."
+                    }`}
+                  </HelperText>
+                  <Actions>
+                    <Button label="Retry" size="sm" variant="secondary" busy={library.isFetching} onPress={() => void library.refetch()} />
+                  </Actions>
+                </View>
               )}
             </Field>
             <Divider />
@@ -777,7 +802,18 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               ) : registry.isLoading ? (
                 <Skeleton lines={2} height={14} />
               ) : (
-                <HelperText tone="warning">{`The MCP servers cannot be listed now: ${template ? "the template's" : "this repository's pre-selection"} will be used.`}</HelperText>
+                <View style={{ gap: 6 }}>
+                  <HelperText tone="warning">
+                    {template
+                      ? template.mcp.length > 0
+                        ? "The MCP servers cannot be listed now: Create waits until they can."
+                        : "The MCP servers cannot be listed now."
+                      : "The MCP servers cannot be listed now: this repository's pre-selection will be used."}
+                  </HelperText>
+                  <Actions>
+                    <Button label="Retry" size="sm" variant="secondary" busy={registry.isFetching} onPress={() => void registry.refetch()} />
+                  </Actions>
+                </View>
               )}
             </Field>
           </Card>
@@ -937,7 +973,7 @@ function SaveTemplateCard({ template, saved, onSave }: { template: TemplateView 
 }
 
 /** Under the template picker: what the template holds, what it stores and lacks, and what is gone or must be chosen again. */
-function TemplateNotes({ template, kubeAgain }: { template: TemplateView; kubeAgain: boolean }) {
+function TemplateNotes({ template, kubeAgain, kubeAvailable }: { template: TemplateView; kubeAgain: boolean; kubeAvailable: boolean }) {
   const credentials = templateCredentialsLine(template);
   const tokensLacking = template.credentials.filter((entry) => entry.kind === "token" && !entry.stored);
   return (
@@ -953,7 +989,9 @@ function TemplateNotes({ template, kubeAgain }: { template: TemplateView; kubeAg
       {template.missingMcp && template.missingMcp.length > 0 ? (
         <HelperText tone="warning">{`MCP servers no longer registered: ${template.missingMcp.join(", ")}. Remove them below, or edit the template.`}</HelperText>
       ) : null}
-      {kubeAgain && template.kubeAccess ? (
+      {template.kubeAccess && !kubeAvailable ? (
+        <HelperText>{`It pre-selects the Kubernetes context ${template.kubeAccess.context}, but Kubernetes is off in the plugin's settings: the sandbox is created without it.`}</HelperText>
+      ) : kubeAgain && template.kubeAccess ? (
         <HelperText tone="warning">{`Kubernetes: choose ${template.kubeAccess.context} again under Resources & access, or turn it off.`}</HelperText>
       ) : null}
     </View>
