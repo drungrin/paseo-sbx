@@ -67,3 +67,17 @@ export function ownSecretsAdvice(own: readonly string[], mix: readonly string[],
 export function templateHasKey(agent: CatalogAgent, templateKeys: readonly string[]): boolean {
   return Boolean(agent.credential) && templateKeys.includes(agent.credential!.service);
 }
+
+/**
+ * The host's agents recorded with a sign-in the instance no longer has (Codex after a ChatGPT
+ * sign-out): sbx has nothing to give them. Empty while the sign-ins are unknown.
+ */
+export function lostSignIns(access: ReadonlyArray<{ id: string; mode: AccessMode }>, credentials: AgentCredentials | undefined): { name: string; label: string }[] {
+  if (typeof credentials !== "object" || credentials.signIns == null) return [];
+  const signIns = credentials.signIns;
+  return access.flatMap((entry) => {
+    const agent = entry.mode === "signin" ? CATALOG.find((item) => item.id === entry.id) : undefined;
+    const signIn = agent ? signInOf(agent) : null;
+    return agent && signIn && !signIns.includes(signIn.service) ? [{ name: agent.displayName, label: signIn.label }] : [];
+  });
+}

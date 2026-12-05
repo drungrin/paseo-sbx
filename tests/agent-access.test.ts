@@ -12,7 +12,7 @@ import {
   withoutTokens,
   type AccessDraft,
 } from "../client/agent-access";
-import { badKey, keyServices, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
+import { badKey, keyServices, lostSignIns, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine } from "../client/format";
 import { accessEntrySchema, derivedAccess, type AccessEntry, type AccessMode } from "../shared/access";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
@@ -185,5 +185,18 @@ describe("Recreate's access", () => {
     expect(accessPayload(["codex", "pi"], { ...(instance as Listed), signIns: null }, drafts)).toEqual({ pi: { mode: "key" } });
     // Known and without the sign-in, the key goes as chosen.
     expect(accessPayload(["codex"], instance, drafts)).toEqual({ codex: { mode: "key" } });
+  });
+});
+
+describe("a sign-in gone from the instance", () => {
+  const access = [accessEntrySchema.parse({ id: "codex", mode: "signin" }), accessEntrySchema.parse({ id: "claude", mode: "gateway" })];
+
+  it("names an agent recorded with the sign-in once the instance has none, and nothing while unknown", () => {
+    expect(lostSignIns(access, instance)).toEqual([{ name: "Codex", label: "ChatGPT" }]);
+    expect(lostSignIns(access, credentials([], { signIns: ["openai"] }))).toEqual([]);
+    expect(lostSignIns([accessEntrySchema.parse({ id: "codex", mode: "key" })], instance)).toEqual([]);
+    expect(lostSignIns(access, credentials([], { signIns: null }))).toEqual([]);
+    expect(lostSignIns(access, "failed")).toEqual([]);
+    expect(lostSignIns(access, undefined)).toEqual([]);
   });
 });
