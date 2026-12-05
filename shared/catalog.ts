@@ -18,8 +18,12 @@ export interface CatalogAgent {
   provider: string;
   /** The network rules the mixin adds (`host:port`). */
   hosts: readonly string[];
-  /** Its credential: the sbx secret service, the domains its API key is injected into, what to call it. */
-  credential: { service: string; apiKeyDomains: readonly string[]; label: string } | null;
+  /**
+   * Its credential: the sbx secret service, the domains its API key is injected into, the domains
+   * of the sign-in its kit declares (empty without one; the plugin offers only `SIGN_INS`), and
+   * what to call the key.
+   */
+  credential: { service: string; apiKeyDomains: readonly string[]; oauthDomains: readonly string[]; label: string } | null;
   /** Every credential service declared by the kit, even if it is not offered on the card. */
   credentialServices: readonly string[];
   capabilitiesDigest: string;
@@ -46,6 +50,22 @@ export function catalogAgent(id: string): CatalogAgent | undefined {
  */
 export function serviceDomains(service: string): string[] {
   return [...new Set(CATALOG.flatMap((agent) => (agent.credential?.service === service ? agent.credential.apiKeyDomains : [])))];
+}
+
+/**
+ * The sign-ins the plugin offers, by credential service. sbx 0.55 runs only OpenAI's from the host
+ * (`sbx secret set openai --oauth`), and only for the whole instance; a stored sign-in takes
+ * precedence over an API key, even one stored for a single sandbox.
+ */
+export const SIGN_INS: Readonly<Record<string, { label: string }>> = { openai: { label: "ChatGPT" } };
+
+/** The sign-in offered for an agent's credential, with the domains to approve for it, if any. */
+export function signInOf(agent: Pick<CatalogAgent, "credential">): { service: string; label: string; domains: string[] } | null {
+  const service = agent.credential?.service;
+  const offered = service ? SIGN_INS[service] : undefined;
+  if (!service || !offered) return null;
+  const domains = [...new Set(CATALOG.flatMap((entry) => (entry.credential?.service === service ? entry.credential.oauthDomains : [])))];
+  return domains.length > 0 ? { service, label: offered.label, domains } : null;
 }
 
 /** The catalog's agents among `ids`, in catalog order, each once. */

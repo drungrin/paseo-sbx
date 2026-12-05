@@ -30,6 +30,9 @@ export const CATALOG_DATA = {
           "api.anthropic.com",
           "mcp-proxy.anthropic.com"
         ],
+        "oauthDomains": [
+          "platform.claude.com"
+        ],
         "label": "Anthropic API key"
       },
       "credentialServices": [
@@ -64,6 +67,10 @@ export const CATALOG_DATA = {
           "api.openai.com",
           "openai.com"
         ],
+        "oauthDomains": [
+          "auth.openai.com",
+          "chatgpt.com"
+        ],
         "label": "OpenAI API key"
       },
       "credentialServices": [
@@ -89,6 +96,10 @@ export const CATALOG_DATA = {
       "credential": {
         "service": "anthropic",
         "apiKeyDomains": [
+          "api.anthropic.com"
+        ],
+        "oauthDomains": [
+          "platform.claude.com",
           "api.anthropic.com"
         ],
         "label": "Anthropic API key"
@@ -131,6 +142,7 @@ export const CATALOG_DATA = {
         "apiKeyDomains": [
           "generativelanguage.googleapis.com"
         ],
+        "oauthDomains": [],
         "label": "Gemini API key"
       },
       "credentialServices": [

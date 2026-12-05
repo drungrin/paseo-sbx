@@ -1,6 +1,6 @@
-import { catalogAgent, DEFAULT_MIX, mixCredentialConflict, serviceDomains, type CatalogAgent } from "../../shared/catalog";
+import { catalogAgent, DEFAULT_MIX, mixCredentialConflict, serviceDomains, signInOf, type CatalogAgent } from "../../shared/catalog";
 import type { HostRecord } from "../../shared/hosts";
-import type { ApiKeyApproval } from "./bindings";
+import type { CredentialApproval } from "./bindings";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /** Returns a non-empty, deduplicated list of known, compatible agents for Create or Recreate. */
@@ -29,14 +29,18 @@ export function servicesOf(mix: readonly CatalogAgent[], gateway: boolean): stri
 }
 
 /**
- * The bindings a mix needs from sbx (`approveApiKeys`): one per service it uses, with the domains
+ * The bindings a mix needs from sbx (`approveCredentials`): one per service it uses, with the domains
  * of every catalog agent of that service, not just the mix's. A binding holds for the whole
  * instance and each creation rewrites it, so a sandbox with Pi alone must not take
  * `mcp-proxy.anthropic.com` away from an existing one with Claude. An agent only reaches what its
- * kit's network policy allows, so this widens no sandbox's reach.
+ * kit's network policy allows, so this widens no sandbox's reach. A service whose sign-in the plugin
+ * offers (`SIGN_INS`) also gets its sign-in's domains: choosing the agent approves either way in.
  */
-export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): ApiKeyApproval[] {
-  return servicesOf(mix, gateway).map((service) => ({ service, domains: serviceDomains(service) }));
+export function approvalsOf(mix: readonly CatalogAgent[], gateway: boolean): CredentialApproval[] {
+  return servicesOf(mix, gateway).map((service) => {
+    const signIn = mix.map(signInOf).find((entry) => entry?.service === service);
+    return { service, domains: serviceDomains(service), oauthDomains: signIn ? signIn.domains : null };
+  });
 }
 
 /** Refuses a per-sandbox secret for a service none of the mix's credentials uses, or two for one. */
@@ -72,21 +76,23 @@ export async function credentialModes(run: SbxRunner, sandbox: string, services:
 
 /**
  * Which agents B offers: one whose API key sbx gave at creation (or Claude with the gateway, or one
- * that needs none) is on. One without is off, so that no agent offers a sign-in inside the VM; so
- * is one whose stored credential is an OAuth sign-in, which the plugin's bindings do not approve
- * yet, or one given in a mode this version does not know.
+ * that needs none) is on, and so is one given a sign-in the plugin offers (Codex with ChatGPT). One
+ * without is off, so that no agent offers a sign-in inside the VM; so is one whose stored
+ * credential is a sign-in the plugin does not offer, or one given in a mode this version does not
+ * know.
  */
 export function agentStates(mix: readonly CatalogAgent[], modes: Record<string, string>, gateway: boolean): HostRecord["agents"] {
   return mix.map((agent) => {
     if (!agent.credential || usesGateway(agent, gateway)) return { id: agent.id, enabled: true, reason: null };
     const { label } = agent.credential;
+    const signIn = signInOf(agent);
     const mode = modes[agent.credential.service] ?? "";
-    if (mode === "apikey") return { id: agent.id, enabled: true, reason: null };
+    if (mode === "apikey" || (mode === "oauth" && signIn)) return { id: agent.id, enabled: true, reason: null };
     const reason =
       mode === "none"
-        ? `no ${label} when it was created`
+        ? `no ${label}${signIn ? ` or ${signIn.label} sign-in` : ""} when it was created`
         : mode === "oauth"
-          ? "its stored credential is a sign-in, which this version does not offer yet"
+          ? "its stored credential is a sign-in, which the plugin does not offer for this agent"
           : mode === ""
             ? "sbx did not say how it gave its credential"
             : `sbx gave its credential as "${mode}", which this version does not know`;

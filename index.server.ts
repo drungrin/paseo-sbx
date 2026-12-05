@@ -3,6 +3,7 @@ import { sandboxSettings, type SandboxSettings } from "./shared/settings";
 import { migrateSettings } from "./server/settings-migration";
 import { HostDaemons, sbxSpawner, waitHealthy } from "./server/hosts/daemon";
 import { readGateway } from "./server/hosts/gateway";
+import { cancelChatGptSignIn } from "./server/hosts/chatgpt-signin";
 import { cancelDockerSignIn, sbxLoginSpawner } from "./server/hosts/docker-signin";
 import { reconcileNetwork, registerHostHandlers, startHostRuntime } from "./server/hosts/handlers";
 import { instanceReady, instanceSecured } from "./server/hosts/instance";
@@ -117,6 +118,7 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     unsubscribe();
     cancelDockerSignIn(false);
+    cancelChatGptSignIn();
     hostObserver.stop();
     hostDeps.daemons.stopAll();
     fronts.stopAll();

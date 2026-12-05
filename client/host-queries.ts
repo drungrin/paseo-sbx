@@ -4,6 +4,11 @@ import {
   addHostMcpRpc,
   agentCredentialsRpc,
   cancelHostRpc,
+  chatGptSignInCancelRpc,
+  chatGptSignInFinishRpc,
+  chatGptSignInRpc,
+  chatGptSignInStatusRpc,
+  chatGptSignOutRpc,
   checkHostAccessRpc,
   createHostRpc,
   dockerSignInCancelRpc,
@@ -249,6 +254,37 @@ export function useDockerSignIn() {
   return {
     start: useMutation({ mutationFn: () => start({}), onSettled: settle }),
     cancel: useMutation({ mutationFn: () => cancel({}), onSettled: settle }),
+  };
+}
+
+/** The ChatGPT sign-in under way, polled fast while it waits (a browser on this host finishes it by itself). */
+export function useChatGptSignInStatus() {
+  const get = useRpc(chatGptSignInStatusRpc);
+  return useQuery({
+    queryKey: ["chatgpt-sign-in"],
+    queryFn: () => get({}),
+    refetchInterval: (query) => (query.state.data?.signIn?.state === "waiting" ? 2000 : false),
+  });
+}
+
+/** Start, finish and cancel the ChatGPT sign-in, and sign out; each refreshes what the cards show. */
+export function useChatGptSignIn() {
+  const start = useRpc(chatGptSignInRpc);
+  const finish = useRpc(chatGptSignInFinishRpc);
+  const cancel = useRpc(chatGptSignInCancelRpc);
+  const signOut = useRpc(chatGptSignOutRpc);
+  const client = useQueryClient();
+  const settle = () =>
+    Promise.all([
+      client.invalidateQueries({ queryKey: ["chatgpt-sign-in"] }),
+      client.invalidateQueries({ queryKey: ["agent-credentials"] }),
+      client.invalidateQueries({ queryKey: ["host-secrets"] }),
+    ]);
+  return {
+    start: useMutation({ mutationFn: () => start({}), onSettled: settle }),
+    finish: useMutation({ mutationFn: (address: string) => finish({ address }), onSettled: settle }),
+    cancel: useMutation({ mutationFn: () => cancel({}), onSettled: settle }),
+    signOut: useMutation({ mutationFn: () => signOut({}), onSettled: settle }),
   };
 }
 

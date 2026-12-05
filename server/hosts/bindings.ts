@@ -16,9 +16,12 @@ export function bindingsFile(paths: Pick<HostPaths, "sbxConfig">): string {
   return join(paths.sbxConfig, "sbx", "credentials.yaml");
 }
 
-export interface ApiKeyApproval {
+export interface CredentialApproval {
   service: string;
+  /** The domains its API key may be injected into. */
   domains: readonly string[];
+  /** The sign-in's domains, for a service whose sign-in the plugin offers; null for an API key only. */
+  oauthDomains: readonly string[] | null;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -26,13 +29,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Makes each service's binding exactly an API key on the catalog's domains: its block is replaced,
- * never merged, so a narrower catalog narrows it and an OAuth approval made elsewhere does not stay.
+ * Makes each service's binding exactly what the catalog approves: an API key on its domains, plus
+ * the sign-in's domains for a service whose sign-in the plugin offers. Its block is replaced, never
+ * merged, so a narrower catalog narrows it and an OAuth approval made elsewhere does not stay.
  * Other services and keys are left as they are. The file is written as JSON (YAML sbx reads) through
  * a temporary file and a rename, synchronously: two creations in this process cannot interleave.
  * A file that is not JSON was written outside the plugin: it is refused rather than overwritten.
  */
-export function approveApiKeys(paths: Pick<HostPaths, "sbxConfig">, approvals: readonly ApiKeyApproval[]): void {
+export function approveCredentials(paths: Pick<HostPaths, "sbxConfig">, approvals: readonly CredentialApproval[]): void {
   if (approvals.length === 0) return;
   const file = bindingsFile(paths);
   let text: string | null = null;
@@ -58,7 +62,9 @@ export function approveApiKeys(paths: Pick<HostPaths, "sbxConfig">, approvals: r
     throw new Error(`${file} has bindings that are not an object: fix or remove it, then create the sandbox again`);
   }
   const bindings = isObject(current.bindings) ? { ...current.bindings } : {};
-  for (const { service, domains } of approvals) bindings[service] = { apiKey: { domains: [...domains] } };
+  for (const { service, domains, oauthDomains } of approvals) {
+    bindings[service] = { apiKey: { domains: [...domains] }, ...(oauthDomains ? { oauth: { domains: [...oauthDomains] } } : {}) };
+  }
   const next = `${JSON.stringify({ ...current, bindings }, null, 2)}\n`;
   if (next === text) return;
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });

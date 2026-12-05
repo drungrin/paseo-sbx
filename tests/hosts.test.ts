@@ -914,14 +914,15 @@ describe("secrets", () => {
   it("lists the service secrets that apply to a sandbox, by scope, without MCP keys or other sandboxes'", async () => {
     result = ok(JSON.stringify({
       secrets: [
-        { scope: "global", type: "service", name: "github" },
+        { scope: "global", type: "service", name: "github", secret: "(stored)" },
+        { scope: "global", type: "service", name: "openai", secret: "(oauth configured)" },
         { scope: "global", type: "service", name: "mcp:exa:api-key" },
         { scope: "s", type: "service", name: "openai" },
         { scope: "t", type: "service", name: "anthropic" },
       ],
       custom_secrets: [{ scope: "s", env: "ANTHROPIC_AUTH_TOKEN" }],
     }));
-    expect(await listHostSecrets(run, "s")).toEqual({ sandbox: ["openai"], global: ["github"] });
+    expect(await listHostSecrets(run, "s")).toEqual({ sandbox: ["openai"], global: ["github", "openai"], signIns: ["openai"] });
     result = ok("{}");
     await expect(listHostSecrets(run, "s")).rejects.toThrow(/no secrets list/);
   });
@@ -1624,15 +1625,17 @@ describe("provisioning", () => {
       inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     });
 
-    it("gives a Codex-only host no gateway, binds the OpenAI key, and leaves Codex off without one", async () => {
+    it("gives a Codex-only host no gateway, binds the OpenAI key and ChatGPT sign-in, and leaves Codex off without either", async () => {
       const created = await createHost(deps, hostsApi, { source: repo, agents: ["codex"] });
       expect(kits()).toEqual([codex().ref]);
       // No gateway secret, rule or environment: the host has no Claude.
       expect(calls.some((args) => args[0] === "secret")).toBe(false);
       expect(calls.some((args) => args[0] === "policy" && args[1] === "allow")).toBe(false);
       expect(created.record).toMatchObject({ gatewayPlaceholder: null, gatewayBaseUrl: null, gatewayRule: null });
-      expect(bindings()).toEqual({ bindings: { openai: { apiKey: { domains: ["api.openai.com", "openai.com"] } } } });
-      expect(created.record.agents).toEqual([{ id: "codex", enabled: false, reason: "no OpenAI API key when it was created" }]);
+      expect(bindings()).toEqual({
+        bindings: { openai: { apiKey: { domains: ["api.openai.com", "openai.com"] }, oauth: { domains: ["auth.openai.com", "chatgpt.com"] } } },
+      });
+      expect(created.record.agents).toEqual([{ id: "codex", enabled: false, reason: "no OpenAI API key or ChatGPT sign-in when it was created" }]);
       expect(guestConfig?.agents?.providers).toMatchObject({ codex: { enabled: false }, claude: { enabled: false }, copilot: { enabled: false } });
     });
 
@@ -2854,6 +2857,7 @@ exec "${realGit}" "$@"
       gateway: true,
       gatewayError: null,
       global: null,
+      signIns: null,
       globalError: expect.stringMatching(/sandboxd is not running/),
     });
     deps.readGateway = () => {
@@ -2864,6 +2868,7 @@ exec "${realGit}" "$@"
       gateway: false,
       gatewayError: "settings.json is not valid JSON",
       global: ["openai"],
+      signIns: [],
       globalError: null,
     });
   });
@@ -2923,6 +2928,11 @@ exec "${realGit}" "$@"
       "hosts.docker-status",
       "hosts.docker-sign-in",
       "hosts.docker-sign-in-cancel",
+      "hosts.chatgpt-sign-in-status",
+      "hosts.chatgpt-sign-in",
+      "hosts.chatgpt-sign-in-finish",
+      "hosts.chatgpt-sign-in-cancel",
+      "hosts.chatgpt-sign-out",
       "hosts.create",
       "hosts.cancel",
       "hosts.branches",

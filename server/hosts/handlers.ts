@@ -8,6 +8,11 @@ import {
   checkHostAccessRpc,
   hostNetworkRpc,
   createHostRpc,
+  chatGptSignInCancelRpc,
+  chatGptSignInFinishRpc,
+  chatGptSignInRpc,
+  chatGptSignInStatusRpc,
+  chatGptSignOutRpc,
   dockerSignInCancelRpc,
   dockerSignInRpc,
   dockerStatusRpc,
@@ -36,6 +41,15 @@ import { pluginRulesOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp } from "./mcp";
 import type { HostObserver } from "./observer";
+import {
+  cancelChatGptSignIn,
+  chatGptSignInView,
+  finishChatGptSignIn,
+  sbxChatGptSpawner,
+  signOutChatGpt,
+  startChatGptSignIn,
+  type SignInSpawner,
+} from "./chatgpt-signin";
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
@@ -74,6 +88,7 @@ export function registerHostHandlers(
   spawnLogin: LoginSpawner,
   /** Every repository's MCP servers (plugin settings, `hostMcp`). */
   mcpChoices: () => Promise<Record<string, string[]>>,
+  spawnChatGpt: SignInSpawner = sbxChatGptSpawner(deps.paths),
 ): void {
   server.handle(getOperationRpc, ({ id }) => getOperation(id));
   server.handle(dockerStatusRpc, async () => {
@@ -97,6 +112,14 @@ export function registerHostHandlers(
     }),
   );
   server.handle(dockerSignInCancelRpc, async () => ({ cancelled: cancelDockerSignIn() }));
+  server.handle(chatGptSignInStatusRpc, async () => ({ signIn: chatGptSignInView() }));
+  server.handle(chatGptSignInRpc, async () => startChatGptSignIn(spawnChatGpt));
+  server.handle(chatGptSignInFinishRpc, async ({ address }) => finishChatGptSignIn(address));
+  server.handle(chatGptSignInCancelRpc, async () => ({ cancelled: cancelChatGptSignIn() }));
+  server.handle(chatGptSignOutRpc, async () => {
+    await signOutChatGpt(deps.run);
+    return {};
+  });
   server.handle(createHostRpc, async (input, { paseo }) => {
     observer.attach(paseo.hosts);
     const prepared = await prepareHost(input, deps.readGateway);
@@ -127,13 +150,14 @@ export function registerHostHandlers(
     }
     // Apart: a failed list must not hide the gateway, or Claude's card would ask for a key the creation refuses.
     let global: string[] | null = null;
+    let signIns: string[] | null = null;
     let globalError: string | null = null;
     try {
-      global = (await listHostSecrets(deps.run, "")).global;
+      ({ global, signIns } = await listHostSecrets(deps.run, ""));
     } catch (error) {
       globalError = error instanceof Error ? error.message : String(error);
     }
-    return { gateway, gatewayError, global, globalError };
+    return { gateway, gatewayError, global, signIns, globalError };
   });
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);

@@ -70,8 +70,11 @@ export interface CheckedKit {
   version: string;
   /** The runtime network allow list. */
   hosts: string[];
-  /** Each credential's service and the domains its API key is injected into. */
-  credentials: { service: string; apiKeyDomains: string[] }[];
+  /**
+   * Each credential's service, the domains its API key is injected into, and, when it declares a
+   * sign-in, its token endpoint's host and resource hosts (empty without one).
+   */
+  credentials: { service: string; apiKeyDomains: string[]; oauthDomains: string[] }[];
   /** sha256 of the capabilities, so a version that changes any of them shows in the diff. */
   capabilitiesDigest: string;
 }
@@ -122,7 +125,7 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
       if (typeof config.service !== "string" || config.service === "") fail("credential without a service");
       const service = config.service as string;
       if (credentials.some((credential) => credential.service === service)) fail(`two ${service} credentials`);
-      // The plugin offers an agent through its API key only (OAuth comes later): one without is refused.
+      // Every catalog agent can run on an API key; a sign-in is offered only for some (`SIGN_INS`).
       if (config.apiKey === undefined) fail(`${service} credential without an API key`);
       const apiKey = record(config.apiKey);
       // A named variable without proxyManaged would carry the real key into the VM.
@@ -134,14 +137,15 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
         const domain = record(entry).domain;
         return typeof domain === "string" && domain !== "" ? domain : fail(`${service} API key inject entry without a domain`);
       });
-      credentials.push({ service, apiKeyDomains: [...new Set(domains)] });
+      const oauthDomains = oauth ? oauthHosts(service, oauth, fail) : [];
+      credentials.push({ service, apiKeyDomains: [...new Set(domains)], oauthDomains });
     }
     if (type === "agent-skills@1" && config.mode !== undefined && config.mode !== "off" && config.mode !== "readonly") {
       fail(`agent skills mode ${String(config.mode)} is not allowed (readonly at most)`);
     }
   }
   const allowedHosts = new Set(hosts.map((host) => host.replace(/:\d+$/, "")));
-  for (const domain of credentials.flatMap((credential) => credential.apiKeyDomains)) {
+  for (const domain of credentials.flatMap((credential) => [...credential.apiKeyDomains, ...credential.oauthDomains])) {
     if (!allowedHosts.has(domain)) fail(`credential domain ${domain} is not in its network policy`);
   }
   return {
@@ -150,6 +154,15 @@ export function checkDescriptor(name: string, kind: "workload" | "mixin", descri
     credentials,
     capabilitiesDigest: `sha256:${createHash("sha256").update(canonical(capabilities)).digest("hex")}`,
   };
+}
+
+/** A sign-in's domains, as sbx's approval lists them: its token endpoint's host, then its resource hosts. */
+function oauthHosts(service: string, oauth: Record<string, unknown>, fail: (why: string) => never): string[] {
+  const host = record(oauth.tokenEndpoint).host;
+  if (typeof host !== "string" || host === "") fail(`${service} OAuth credential without a token endpoint host`);
+  const resources = oauth.resourceHosts === undefined ? [] : strings(oauth.resourceHosts, `${service} OAuth resourceHosts`);
+  if (resources.some((entry) => entry === "")) fail(`${service} OAuth resource host is empty`);
+  return [...new Set([host as string, ...resources])];
 }
 
 /** Reads `metadata.<key>` from a DHI `info.yaml` (flat `key: value` lines under `metadata:`). */
