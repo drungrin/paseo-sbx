@@ -1803,6 +1803,18 @@ describe("provisioning", () => {
       });
       expect([...inputs.values()].join("\n")).not.toContain(TOKEN);
       expect(calls.some((args) => args[0] === "secret")).toBe(false);
+      // Recreate asks for no token: the new VM gets the same front route with its own new key, the
+      // front still adds the token kept on this host, and the VM never sees it.
+      const base = deps.run;
+      deps.run = async (args, options) => (args[0] === "ls" ? ok("[]") : base(args, options));
+      const again = await recreateHost(deps, hostsApi, name, { agents: ["antigravity"] });
+      expect(again.front?.port).toBe(41235);
+      expect(again.access[0]).toMatchObject({ mode: "endpoint", url: "http://127.0.0.1:4000/", token: "host" });
+      const newKey = frontKeys.at(-1)!.trim();
+      expect(newKey).not.toBe(key);
+      expect(guestConfig?.agents?.providers.antigravity).toEqual({ enabled: true, env: { GOOGLE_GEMINI_BASE_URL: "http://host.docker.internal:41235/r/antigravity", GEMINI_API_KEY: newKey } });
+      expect(frontToken(paths, name, "antigravity", "http://127.0.0.1:4000/")).toBe(TOKEN);
+      expect([...inputs.values()].join("\n")).not.toContain(TOKEN);
       await removeHost(deps, hostsApi, name);
       expect(existsSync(file)).toBe(false);
     });
