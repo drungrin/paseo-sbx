@@ -4,7 +4,9 @@ import { hostTitle } from "../../shared/workspace";
 import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN } from "../../shared/mcp";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
+import { redactedResult } from "./secrets";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+import { templatesWithMcp } from "./template-store";
 
 /**
  * MCP servers of sandbox hosts. They are registered in the sandbox-host instance (its own registry,
@@ -131,7 +133,7 @@ export async function addHostMcp(run: SbxRunner, input: NewHostMcp): Promise<Hos
     const stored = await run(["secret", "set", "-f", `mcp:${input.name}:api-key`], { input: input.apiKey.value.trim(), timeoutMs: 60_000 });
     if (stored.code !== 0) {
       const undone = await run(["mcp", "rm", input.name, "--force"]);
-      const error = new HostSbxError(`sbx secret set mcp:${input.name}:api-key`, stored);
+      const error = new HostSbxError(`sbx secret set mcp:${input.name}:api-key`, redactedResult(stored, [input.apiKey.value, input.apiKey.value.trim()]));
       if (undone.code === 0) throw error;
       throw new Error(`${error.message}; ${input.name} stays registered without its key: remove it from this screen and register it again`);
     }
@@ -315,6 +317,10 @@ export async function removeHostMcp(deps: { paths: HostPaths; run: SbxRunner }, 
   const chosen = listRecords(deps.paths).filter((record) => record.mcp.includes(name));
   if (chosen.length > 0) {
     throw new Error(`${name} is turned on for ${chosen.map(hostRef).join("; ")}: turn it off there first`);
+  }
+  const templates = templatesWithMcp(deps.paths, name);
+  if (templates.length > 0) {
+    throw new Error(`${name} is in the template${templates.length > 1 ? "s" : ""} ${templates.map((template) => `"${template.name}"`).join(", ")}: drop it there first`);
   }
   for (const record of listRecords(deps.paths)) {
     if (WITH_SANDBOX.has(record.state) && record.mcpLoaded.includes(name)) {

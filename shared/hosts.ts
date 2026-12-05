@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
-import { AGENT_ID } from "./catalog";
+import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
 import { SKILL_NAME_PATTERN } from "./skills";
 import { hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
@@ -11,6 +11,9 @@ import { hostMountSchema, mountInputSchema, workspaceModeSchema } from "./worksp
  * this daemon (host A) as a connected host. Recorded on the host side only. `serverId` is the one
  * field that comes from B, which reports it: treat it as untrusted, never as an identity.
  */
+/** A template's id (`templates/<id>.json`), made by the plugin. */
+export const TEMPLATE_ID = /^t-[a-z0-9]{6,32}$/;
+
 /** Recreate's first step: until it ends, the VM, with its commits and uncommitted work, is still there. */
 export const CAPTURING_COMMITS = "Bringing in the VM's commits";
 
@@ -18,7 +21,7 @@ export const CAPTURING_COMMITS = "Bringing in the VM's commits";
 export const CANCELLING = "Cancelling: removing what was created";
 
 /** A context explicitly selected in the named kubeconfig (a path or KUBECONFIG path list). */
-const kubeAccessSchema = z.object({ context: z.string().min(1), file: z.string().min(1) });
+export const kubeAccessSchema = z.object({ context: z.string().min(1), file: z.string().min(1) });
 export type KubeAccess = z.infer<typeof kubeAccessSchema>;
 const kubeSelectionSchema = kubeAccessSchema.extend({ ticket: z.string().min(1) });
 export type KubeSelection = z.infer<typeof kubeSelectionSchema>;
@@ -131,6 +134,11 @@ export const hostRecordSchema = z.object({
    */
   skills: z.array(z.string()).nullable().default(null),
   /**
+   * The template it was created from (`hosts.create`'s `template`), as it was named then; null when
+   * none. A copy: later changes to the template change nothing here.
+   */
+  template: z.object({ id: z.string(), name: z.string() }).nullable().default(null),
+  /**
    * Ports of the VM published on this host's loopback for web apps (B's own is `port`), as of the
    * last publish, unpublish or Stop. Kept while the host is stopped so that no other host takes
    * them, and published again on Start if sbx did not bring them back.
@@ -156,6 +164,12 @@ export const hostRecordSchema = z.object({
   createdAt: z.number(),
 });
 export type HostRecord = z.infer<typeof hostRecordSchema>;
+
+/** The agents Recreate, and turning a host into a template, start from: its own (Claude for an old-base host), those still offered. */
+export function startingMix(record: Pick<HostRecord, "workload" | "mix">): string[] {
+  const own = record.workload ? knownMix(record.mix.map((entry) => entry.id)) : ["claude"];
+  return own.length > 0 ? own : [...DEFAULT_MIX];
+}
 
 /** Whether a settings key is a repository key (`git:` or `dir:`), rather than a path (settings before version 5). */
 export function isRepositoryKey(key: string): boolean {
@@ -192,18 +206,24 @@ export const createHostRpc = defineRpc({
     newBranch: z.string().min(1).optional(),
     /** Extra folders mounted directly in the VM, in both modes; none when omitted. */
     mounts: z.array(mountInputSchema).optional(),
-    memoryMiB: z.number().int().min(512).optional(),
-    /** 0 or omitted: sbx's default. */
-    cpus: z.number().int().min(0).optional(),
+    /** Null: sbx's default (with a template: rather than the template's). */
+    memoryMiB: z.number().int().min(512).nullable().optional(),
+    /** 0, null or omitted: sbx's default (with a template, omitted is the template's). */
+    cpus: z.number().int().min(0).nullable().optional(),
     /** Catalog ids of the agents it gets (`shared/catalog.ts`); at least one. Omitted: Claude. */
     agents: z.array(z.string().regex(AGENT_ID)).min(1).optional(),
-    /** One context selected for this sandbox; omitted means no Kubernetes. */
-    kubeAccess: kubeSelectionSchema.optional(),
+    /**
+     * One context selected for this sandbox, with a fresh selection ticket; omitted or null means no
+     * Kubernetes. With a template that pre-selects a context, omitting it is refused: select it again
+     * (the ticket proves the user chose it now) or pass null.
+     */
+    kubeAccess: kubeSelectionSchema.nullable().optional(),
     /**
      * Secrets for this sandbox only, stored before the VM is created so its agents start with them.
-     * Only the services of its agents' credentials; the values go to sbx through stdin.
+     * Any service sbx keeps secrets for (`SECRET_SERVICES`), one value each; the values go to sbx
+     * through stdin. With a template: merged over its secrets by service; null drops its secrets.
      */
-    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
+    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).nullable().optional(),
     /**
      * How each agent reaches its model, by catalog id (`shared/access.ts`). An agent left out (or
      * no map at all) gets what it got before endpoints existed: Claude the Host gateway when the
@@ -218,6 +238,17 @@ export const createHostRpc = defineRpc({
     mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
     /** Skills of the library it gets (`hosts.skills-library`). Omitted: every skill the library has now. */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    /**
+     * A template (`templates.list`) to start from. A field left out comes from it: agents, access,
+     * secrets, skills, MCP, memory and CPUs, workspace mode and extra folders. `null` or `[]` clears
+     * memory, CPUs, skills, MCP, extra folders and Kubernetes; `access` and `secrets` are merged by
+     * agent and by service instead, what is given winning (`secrets: null` drops the template's
+     * secrets; an agent left out of `agents` drops its access). A token or secret value not given
+     * comes from the template's credentials (a token only for the same URL), and one the template
+     * lacks is refused, named. A skill or MCP server of the template that
+     * is gone refuses the creation, named. Kubernetes: see `kubeAccess`.
+     */
+    template: z.string().regex(TEMPLATE_ID).optional(),
   }),
   output: operationViewSchema,
 });
@@ -299,8 +330,9 @@ export const reconcileHostsRpc = defineRpc({
 /**
  * Builds a sandbox host's VM again with these agents (its mix, now at the catalog's versions), keeping
  * its name, port, branch and staging clone. The VM's commits are first brought into the staging
- * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, B's agents and their
- * history, and the host's own secrets (`secrets` stores the ones given again, before the new VM).
+ * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, and B's agents and
+ * their history. The host's own secrets in sbx go with the old VM; the new VM gets them again from
+ * the plugin's credentials copy of the host, `secrets` winning.
  */
 export const recreateHostRpc = defineRpc({
   name: "hosts.recreate",
@@ -309,11 +341,17 @@ export const recreateHostRpc = defineRpc({
     agents: z.array(z.string().regex(AGENT_ID)).min(1),
     /** Chosen context; null explicitly removes access, omission keeps the existing choice. */
     kubeAccess: kubeSelectionSchema.extend({ keep: z.boolean().optional() }).nullable().optional(),
+    /**
+     * Its own secrets: merged over the ones its credentials copy keeps, these winning. A secret sbx
+     * has for the host that is neither kept nor given (set before the plugin kept a copy) refuses
+     * the Recreate before anything changes, named.
+     */
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
     /**
-     * As in `hosts.create`. An agent left out keeps its recorded endpoint (an HTTPS one needs its
-     * token again, since sbx drops a sandbox's secrets with its VM: Recreate is refused before
-     * anything changes); any other mode follows the defaults of `hosts.create`.
+     * As in `hosts.create`. An agent left out keeps its recorded endpoint, with the token kept for
+     * that URL; a host made before the copy needs an HTTPS endpoint's token (or a front endpoint's
+     * no longer stored) again, and Recreate is refused before anything changes. Any other mode
+     * follows the defaults of `hosts.create`.
      */
     access: accessMapSchema.optional(),
     /** Its extra folders from now on; omitted keeps the recorded ones (checked again). */
@@ -550,6 +588,7 @@ export const setHostMcpRpc = defineRpc({
 });
 
 const hostRefSchema = z.object({ name: z.string(), title: z.string() });
+const templateRefSchema = z.object({ id: z.string(), name: z.string() });
 
 /**
  * The skills library: sbx's skills store of the sandbox-host instance (`sbx skills`), each skill with
@@ -561,7 +600,8 @@ export const skillsLibraryRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     store: z.string().nullable(),
-    skills: z.array(z.object({ name: z.string(), hosts: z.array(hostRefSchema) })),
+    /** Each skill with the hosts that chose it and the templates that have it. */
+    skills: z.array(z.object({ name: z.string(), hosts: z.array(hostRefSchema), templates: z.array(templateRefSchema) })),
     error: z.string().nullable(),
     /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
     instanceEnv: z.string(),
@@ -790,4 +830,144 @@ export const unpublishHostPortRpc = defineRpc({
   name: "hosts.port-unpublish",
   input: portInput,
   output: operationViewSchema,
+});
+
+/**
+ * Templates: what a new sandbox starts from, kept by the plugin (`templates/<id>.json`; the server
+ * cannot write plugin settings), with the values of its credentials apart, in a file only this user
+ * reads, never sent back. A template is a copy: a host made from it, or the host it came from, does
+ * not change when it changes.
+ */
+export const templateAccessSchema = accessEntrySchema.pick({ id: true, mode: true, url: true, auth: true, apiType: true, model: true, token: true });
+export type TemplateAccess = z.infer<typeof templateAccessSchema>;
+
+export const templateSchema = z.object({
+  id: z.string().regex(TEMPLATE_ID),
+  name: z.string().min(1).max(80),
+  /** The sandbox host it was turned from, if any (its name then). */
+  from: z.string().nullable().default(null),
+  /** Catalog ids, as `hosts.create` takes them. */
+  agents: z.array(z.string().regex(AGENT_ID)).min(1),
+  /**
+   * The agents' access that is not their default: endpoints (with where the token lives: `sbx`,
+   * `host` or `none`, as a host's record says), the gateway, and Claude's key. An agent left out
+   * gets the default at creation.
+   */
+  access: z.array(templateAccessSchema).default([]),
+  /** The services of its sandbox-only secrets (their values are in its credentials, or missing). */
+  secrets: z.array(z.string()).default([]),
+  skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).default([]),
+  mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).default([]),
+  memoryMiB: z.number().int().min(512).nullable().default(null),
+  cpus: z.number().int().min(1).nullable().default(null),
+  /** A context it pre-selects: creation still needs it selected again, with a fresh ticket. */
+  kubeAccess: kubeAccessSchema.nullable().default(null),
+  /** Editable defaults for New sandbox. */
+  mode: workspaceModeSchema.default("clone"),
+  mounts: z.array(mountInputSchema).default([]),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Template = z.infer<typeof templateSchema>;
+
+/** One credential a template has or lacks: a sandbox-only secret (by service) or an agent's endpoint token. Never its value. */
+const templateCredentialSchema = z.object({
+  kind: z.enum(["secret", "token"]),
+  /** The service, or the agent's catalog id. */
+  key: z.string(),
+  /** A token's endpoint URL. */
+  url: z.string().nullable(),
+  stored: z.boolean(),
+});
+
+export const templateViewSchema = templateSchema.extend({
+  credentials: z.array(templateCredentialSchema),
+  /** Its skills no longer in the library, and its MCP servers no longer registered: creation from it is refused until it is edited. Null when sbx could not tell. */
+  missingSkills: z.array(z.string()).nullable(),
+  missingMcp: z.array(z.string()).nullable(),
+});
+export type TemplateView = z.infer<typeof templateViewSchema>;
+
+export const listTemplatesRpc = defineRpc({
+  name: "templates.list",
+  input: z.object({}),
+  output: z.object({
+    templates: z.array(templateViewSchema),
+    /** Why the library or the MCP registry could not be read (the `missing…` lists are then null). */
+    error: z.string().nullable(),
+  }),
+});
+
+const templateNameSchema = z.string().trim().min(1).max(80);
+const secretValuesSchema = z.array(z.object({ service: z.string(), value: z.string().min(1) }));
+
+/**
+ * Turns a sandbox host with a usable VM into a template: its agents (`startingMix`), their access,
+ * its sandbox-only secrets, skills (all the library has now for a host from before per-sandbox
+ * skills), MCP servers, memory, CPUs, Kubernetes context, workspace mode and extra folders, and the
+ * values of its credentials from the copy the plugin keeps. A value the copy lacks (a host made
+ * before it kept one) can be given here; one not given is saved as missing (`credentials`), and
+ * creation from the template asks for it. A name already taken needs `replace`, which overwrites
+ * that template.
+ */
+export const saveTemplateFromHostRpc = defineRpc({
+  name: "templates.save-from-host",
+  input: z.object({
+    host: z.string(),
+    name: templateNameSchema,
+    secrets: secretValuesSchema.optional(),
+    /** Endpoint tokens by agent, for the ones the copy lacks (or to replace one). */
+    tokens: z.record(z.string(), z.string().min(1).max(8192)).optional(),
+    replace: z.boolean().optional(),
+  }),
+  output: z.object({ template: templateViewSchema }),
+});
+
+/**
+ * Saves New sandbox's choices as a template: what it says is what a creation from it gets (skills
+ * or MCP servers omitted are none, not the defaults of a creation without a template). With
+ * `fromTemplateId` (the template the form started from), a secret listed without a value and an
+ * endpoint without a token take that template's (a token only for the same URL). A value neither
+ * given nor inherited is saved as missing.
+ */
+export const saveTemplateRpc = defineRpc({
+  name: "templates.save",
+  input: z.object({
+    name: templateNameSchema,
+    fromTemplateId: z.string().regex(TEMPLATE_ID).optional(),
+    replace: z.boolean().optional(),
+    agents: z.array(z.string().regex(AGENT_ID)).min(1),
+    access: accessMapSchema.optional(),
+    /** Its sandbox-only secrets: a value omitted comes from `fromTemplateId`. */
+    secrets: z.array(z.object({ service: z.string(), value: z.string().min(1).optional() })).optional(),
+    skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
+    memoryMiB: z.number().int().min(512).nullable().optional(),
+    cpus: z.number().int().min(0).nullable().optional(),
+    kubeAccess: kubeAccessSchema.nullable().optional(),
+    mode: workspaceModeSchema.optional(),
+    mounts: z.array(mountInputSchema).optional(),
+  }),
+  output: z.object({ template: templateViewSchema }),
+});
+
+/** Renames a template and changes its skills, MCP servers and resources; what is omitted stays. Agents and credentials change by saving it again. */
+export const editTemplateRpc = defineRpc({
+  name: "templates.edit",
+  input: z.object({
+    id: z.string().regex(TEMPLATE_ID),
+    name: templateNameSchema.optional(),
+    skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
+    memoryMiB: z.number().int().min(512).nullable().optional(),
+    cpus: z.number().int().min(0).nullable().optional(),
+  }),
+  output: z.object({ template: templateViewSchema }),
+});
+
+/** Removes a template and its credentials; hosts made from it are not touched. */
+export const removeTemplateRpc = defineRpc({
+  name: "templates.remove",
+  input: z.object({ id: z.string().regex(TEMPLATE_ID) }),
+  output: z.object({ removed: z.boolean() }),
 });

@@ -1,5 +1,5 @@
 import { accessSummary } from "../shared/access";
-import { catalogAgent, DEFAULT_MIX, knownMix, WORKLOAD } from "../shared/catalog";
+import { catalogAgent, WORKLOAD } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import type { Tone } from "@drungrin/paseo-ui-kit";
 
@@ -42,11 +42,8 @@ export function newerVersions(record: Pick<HostRecord, "workload" | "mix">): boo
   return record.workload !== WORKLOAD.ref || record.mix.some((entry) => catalogAgent(entry.id)?.ref !== entry.ref);
 }
 
-/** The agents Recreate starts from: the host's own (Claude for an old-base host), those still offered. */
-export function startingMix(record: Pick<HostRecord, "workload" | "mix">): string[] {
-  const own = record.workload ? knownMix(record.mix.map((entry) => entry.id)) : ["claude"];
-  return own.length > 0 ? own : [...DEFAULT_MIX];
-}
+/** The agents Recreate starts from (`shared/hosts.ts`, shared with "turn into a template"). */
+export { startingMix } from "../shared/hosts";
 
 /**
  * A host's agents: each with its version, on or off with why, and how it reaches its model (mode,

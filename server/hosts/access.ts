@@ -47,9 +47,12 @@ export interface AccessContext {
   readGateway: () => Gateway | null;
   /** The instance's global sign-ins by service (`listHostSecrets`); asked only when a mode needs it. */
   signIns: () => Promise<readonly string[]>;
-  /** Recreate: the host's recorded access, and a token the front keeps on this host for an agent. */
+  /**
+   * Recreate: the host's recorded access, and the token kept on this host for an agent's endpoint
+   * at that URL (`credentials.ts`), whichever path the token takes.
+   */
   recorded?: readonly AccessEntry[];
-  storedToken?: (id: string) => string | null;
+  storedToken?: (id: string, url: string) => string | null;
 }
 
 function oneLine(value: string): string | null {
@@ -86,7 +89,7 @@ export function planEndpoint(agent: CatalogAgent, input: Extract<AccessInput, { 
     token = oneLine(input.token);
     // The front puts it in a header: Node refuses anything else there.
     if (!token || !/^[\x21-\x7e]+$/.test(token)) throw new Error(`${name}'s endpoint token must be one line of visible ASCII characters, not empty`);
-  } else if (path === "host") token = kept;
+  } else token = kept;
   if (path === "sbx" && !token) throw new Error(`${name}'s endpoint needs its token: an HTTPS endpoint gets it from sbx, which keeps it only with the sandbox`);
   if (path === "sbx" && token!.length < SBX_TOKEN_MIN) throw new Error(`${name}'s endpoint token must have at least ${SBX_TOKEN_MIN} characters (sbx's minimum)`);
   const auth = agent.id === "claude" ? (input.auth ?? "bearer") : null;
@@ -167,9 +170,14 @@ export async function resolveAccess(
       } catch {
         // planEndpoint says why it is not a URL
       }
-      const kept = sameUrl && recorded?.token === "host" ? (context.storedToken?.(agent.id) ?? null) : null;
-      if (sameUrl && recorded?.token === "host" && chosen.token === undefined && kept === null) {
-        throw new Error(`${name}'s endpoint token is no longer stored on this host: give it again`);
+      const tokened = recorded?.token === "host" || recorded?.token === "sbx";
+      const kept = sameUrl && tokened ? (context.storedToken?.(agent.id, recorded!.url!) ?? null) : null;
+      if (sameUrl && tokened && chosen.token === undefined && kept === null) {
+        throw new Error(
+          recorded?.token === "sbx"
+            ? `${name}'s endpoint token is not kept on this host (sbx keeps it only with the sandbox, and this host was made before the plugin kept a copy): give it again`
+            : `${name}'s endpoint token is no longer stored on this host: give it again`,
+        );
       }
       endpoint = planEndpoint(agent, chosen, kept);
     }

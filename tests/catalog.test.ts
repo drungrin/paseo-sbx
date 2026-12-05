@@ -159,8 +159,12 @@ describe("agents of a host", () => {
     expect(serviceDomains("anthropic")).toEqual(anthropic.domains);
     expect(servicesOf(mixOf(["claude"]), GATEWAY)).toEqual([]);
     expect(servicesOf(mixOf(["pi", "antigravity"]), {})).toEqual(["anthropic", "google"]);
-    expect(() => checkSecrets(mixOf(["pi"]), {}, [{ service: "anthropic", value: "k" }])).not.toThrow();
-    expect(() => checkSecrets(mixOf(["pi"]), {}, [{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
+    expect(() => checkSecrets([{ service: "anthropic", value: "k" }])).not.toThrow();
+    expect(() => checkSecrets([{ service: "anthropic", value: "k" }, { service: "anthropic", value: "k" }])).toThrow(/Two anthropic/);
+    // A service no agent of the sandbox uses passes (the Secrets tab's github token, one a template brings); one sbx does not know does not.
+    expect(() => checkSecrets([{ service: "github", value: "ghp-fake" }])).not.toThrow();
+    expect(() => checkSecrets([{ service: "nosuch", value: "k" }])).toThrow(/not a service sbx keeps secrets for/);
+    expect(() => checkSecrets([{ service: "github", value: "two\nlines" }])).toThrow(/one line/);
   });
 
   it("turns on agents whose kits received keys and leaves the others off", () => {

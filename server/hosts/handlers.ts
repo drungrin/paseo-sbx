@@ -40,6 +40,11 @@ import {
   stopHostRpc,
   unpublishHostPortRpc,
   updateSkillsRpc,
+  listTemplatesRpc,
+  saveTemplateFromHostRpc,
+  saveTemplateRpc,
+  editTemplateRpc,
+  removeTemplateRpc,
   type DockerSignInView,
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
@@ -64,6 +69,8 @@ import {
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
+import { keepHostSecret, readHostCredentials } from "./credentials";
+import { applyTemplate, deleteTemplate, editTemplate, listTemplateViews, saveTemplate, saveTemplateFromHost } from "./templates";
 import { sbxVersionMessage } from "../../shared/sbx-version";
 import { readSbxVersion } from "./sbx-version";
 import { syncPaseoRuntime } from "./paseo-install";
@@ -136,8 +143,10 @@ export function registerHostHandlers(
     await signOutChatGpt(deps.run);
     return {};
   });
-  server.handle(createHostRpc, async (input, { paseo }) => {
+  server.handle(createHostRpc, async ({ template, ...given }, { paseo }) => {
     observer.attach(paseo.hosts);
+    // A template fills in what is not given, before anything is checked or made.
+    const input = template ? await applyTemplate(deps, { ...given, template }) : given;
     const prepared = await prepareHost(input, deps);
     return runOperation("create-host", prepared.name, async () => {
       const created = await createHost(deps, paseo.hosts, input, prepared);
@@ -303,15 +312,26 @@ export function registerHostHandlers(
     return { ...(await listHostSecrets(deps.run, name)), instanceEnv: instanceEnv(deps.paths) };
   });
   server.handle(setHostSecretRpc, async ({ name, service, value }) => {
-    existingRecord(deps, name);
+    notBeingMade(deps, name);
+    // Its copy is read first: one that cannot be read refuses this before sbx changes.
+    readHostCredentials(deps.paths, name);
     await setHostSecret(deps.run, name, service, value);
+    // Its copy follows, so that Recreate and "turn into a template" have it.
+    keepHostSecret(deps.paths, name, service, value.trim());
     return { stored: true };
   });
   server.handle(removeHostSecretRpc, async ({ name, service }) => {
-    existingRecord(deps, name);
+    notBeingMade(deps, name);
+    readHostCredentials(deps.paths, name);
     await removeHostSecret(deps.run, name, service);
+    keepHostSecret(deps.paths, name, service, null);
     return { removed: true };
   });
+  server.handle(listTemplatesRpc, async () => listTemplateViews(deps));
+  server.handle(saveTemplateFromHostRpc, async (input) => ({ template: await saveTemplateFromHost(deps, { ...input, host: checkedName(input.host) }) }));
+  server.handle(saveTemplateRpc, async (input) => ({ template: await saveTemplate(deps, input) }));
+  server.handle(editTemplateRpc, async (input) => ({ template: await editTemplate(deps, input) }));
+  server.handle(removeTemplateRpc, async ({ id }) => ({ removed: deleteTemplate(deps.paths, id) }));
   server.handle(removeHostRpc, async ({ name }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("remove-host", checkedName(name), async () => {
@@ -323,6 +343,13 @@ export function registerHostHandlers(
 
 /** The operations' target for the skills library's changes (no host name looks like it). */
 const SKILLS_LIBRARY = "skills library";
+
+/** A host whose own secrets may change: not while a creation or Recreate reads and rewrites them. */
+function notBeingMade(deps: HostDeps, name: string) {
+  const record = existingRecord(deps, name);
+  if (isCreating(name) || record.state === "provisioning") throw new Error(`sandbox host ${name} is being made: its secrets change once it is up`);
+  return record;
+}
 
 function existingRecord(deps: HostDeps, name: string) {
   const record = readRecord(deps.paths, checkedName(name));
