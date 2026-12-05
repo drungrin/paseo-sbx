@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   Card,
+  ChoiceCard,
   Combobox,
   Disclosure,
   Field,
@@ -23,6 +24,7 @@ import { Pressable, Text, View } from "react-native";
 import { CATALOG, catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict, type CatalogAgent } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
 import { sandboxSettings } from "../shared/settings";
+import { mountLine, type WorkspaceMode } from "../shared/workspace";
 import { accessPayload, accessProblem, chosenMode, chosenModes, withoutTokens, type AccessDraft, type AccessDrafts } from "./agent-access";
 import { badKey, typedSecrets, type AgentCredentials } from "./agent-credentials";
 import { AgentConfigDrawer, AgentLogo, AgentPicker, agentCredentialStatus } from "./agent-picker";
@@ -32,6 +34,8 @@ import { Actions, Divider, Frame, HelperText, ResponsiveRow } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { saveSettings, useAgentCredentials, useCreateHost, useDockerStatus, useHostBranches, useHostRecords } from "./host-queries";
 import { InProgressSection } from "./hosts-screen";
+import { mountDrafts, mountPayload, mountsInvalid, type MountDraft } from "./mount-drafts";
+import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
 
 function parseCount(value: string, min: number): number | null | "invalid" {
   const trimmed = value.trim();
@@ -45,6 +49,8 @@ interface ProjectInfo {
   id: string;
   displayName: string;
   rootPath: string;
+  /** A project outside git (or a plain directory) can only be mounted directly. */
+  git: boolean;
 }
 
 /** Subscribes to one ProjectRef snapshot and reports changes to the parent's Combobox options map. */
@@ -53,8 +59,8 @@ function ProjectObserver({ project, onSnapshot }: { project: ProjectRef; onSnaps
   const key = `${project.hostId}:${project.id}`;
   useEffect(() => {
     if (!snapshot) return;
-    onSnapshot({ id: key, displayName: snapshot.displayName, rootPath: snapshot.rootPath });
-  }, [key, snapshot?.displayName, snapshot?.rootPath, onSnapshot]);
+    onSnapshot({ id: key, displayName: snapshot.displayName, rootPath: snapshot.rootPath, git: snapshot.kind === "git" });
+  }, [key, snapshot?.displayName, snapshot?.rootPath, snapshot?.kind, onSnapshot]);
   return null;
 }
 
@@ -63,13 +69,16 @@ function ProjectObserver({ project, onSnapshot }: { project: ProjectRef; onSnaps
  * pickers, compact agent cards with a lateral configuration drawer, and live workspace summary.
  */
 export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScreenProps) {
-  const projects = useProjects({ hosts: [host.id], where: (project) => project.kind === "git", orderBy: "displayName" });
+  // Folders outside git too: direct mode mounts any folder (a multi-repo parent, say).
+  const projects = useProjects({ hosts: [host.id], orderBy: "displayName" });
   const [projectMap, setProjectMap] = useState<Record<string, ProjectInfo>>({});
   const [customMode, setCustomMode] = useState(false);
   const [source, setSource] = useState<string | null>(null);
   const [otherPath, setOtherPath] = useState("");
   const [base, setBase] = useState<string | null>(null);
   const [newBranch, setNewBranch] = useState("");
+  const [mode, setMode] = useState<WorkspaceMode>("clone");
+  const [extras, setExtras] = useState<MountDraft[]>([]);
   const [memory, setMemory] = useState("");
   const [cpus, setCpus] = useState("");
   const [mix, setMix] = useState<string[] | null>(null);
@@ -81,7 +90,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const handleProjectSnapshot = useCallback((info: ProjectInfo) => {
     setProjectMap((prev) => {
       const existing = prev[info.id];
-      if (existing && existing.displayName === info.displayName && existing.rootPath === info.rootPath) return prev;
+      if (existing && existing.displayName === info.displayName && existing.rootPath === info.rootPath && existing.git === info.git) return prev;
       return { ...prev, [info.id]: info };
     });
   }, []);
@@ -92,7 +101,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const create = useCreateHost();
   const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
-  const branches = useHostBranches(source);
+  const branches = useHostBranches(source, true);
+  // A repository with commits can be cloned; anything else only mounted directly.
+  const cloneable = branches.data ? branches.data.git && branches.data.branches.length > 0 : true;
+  const effectiveMode: WorkspaceMode = cloneable ? mode : "direct";
+  // The uncommitted count needs `git status`, which the folders answer skips: asked only for a clone.
+  const counted = useHostBranches(branches.data && cloneable && effectiveMode === "clone" ? branches.data.root : null);
+  const uncommitted = effectiveMode === "clone" ? (counted.data?.uncommitted ?? 0) : 0;
+  // A clone waits for the count, so the uncommitted alert is seen before Create.
+  const countPending = effectiveMode === "clone" && cloneable && !counted.data && !counted.error;
   const docker = useDockerStatus();
 
   useEffect(() => setBase(branches.data?.current ?? null), [branches.data?.root]);
@@ -105,6 +122,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
   }, [repository, settingsReady]);
+  // Each repository starts from the mode and extra folders last chosen for it.
+  useEffect(() => {
+    if (settings.status !== "ready") return;
+    setMode(repository ? (settings.values.hostWorkspaceMode[repository] ?? "clone") : "clone");
+    // A sibling worktree remembered as an extra is this folder itself here: left out.
+    const root = branches.data?.root;
+    setExtras(repository ? mountDrafts((settings.values.hostMounts[repository] ?? []).filter((mount) => mount.path !== root)) : []);
+  }, [repository, branches.data?.root, settingsReady]);
 
   const projectList = projects
     .map((project) => projectMap[`${project.hostId}:${project.id}`])
@@ -112,13 +137,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const projectOptions: SelectOption<string>[] = projectList.map((entry) => ({
     value: entry.rootPath,
     label: entry.displayName,
-    description: entry.rootPath,
+    description: entry.git ? entry.rootPath : `${entry.rootPath} · folder, direct only`,
   }));
   const showCustomInput = customMode || projects.length === 0;
 
   const memoryGiB = parseCount(memory, 1);
   const cpuCount = parseCount(cpus, 1);
-  const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
+  const sameAsBase = effectiveMode === "clone" && newBranch.trim() !== "" && newBranch.trim() === base;
+  const extrasInvalid = mountsInvalid(extras);
+  const cloneReason = branches.data?.git ? "Not available: this repository has no commit yet." : "Not available: this folder is not a git repository.";
   const pendingPath = showCustomInput && otherPath.trim() !== "" && otherPath.trim() !== source;
   const modes = chosenModes(mix ?? [], known, drafts);
   const accessIssue = mix === null ? null : accessProblem(mix, known, drafts);
@@ -127,8 +154,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     source !== null &&
     !pendingPath &&
     Boolean(branches.data) &&
-    base !== null &&
+    (effectiveMode === "direct" || base !== null) &&
+    !countPending &&
     !sameAsBase &&
+    !extrasInvalid &&
     mix !== null &&
     mix.length > 0 &&
     !mixCredentialConflict(mix) &&
@@ -144,35 +173,53 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     }
   }
 
-  async function remember(agents: string[]) {
-    if (!repository || settings.status !== "ready") return;
+  async function remember(repository: string, agents: string[], workspaceMode: WorkspaceMode, mounts: ReturnType<typeof mountPayload>) {
+    if (settings.status !== "ready") return;
     const values = settings.values;
-    if (values.hostAgents[repository]?.join() === agents.join() && values.hostAgentsDefault.join() === agents.join()) return;
+    if (
+      values.hostAgents[repository]?.join() === agents.join() &&
+      values.hostAgentsDefault.join() === agents.join() &&
+      (values.hostWorkspaceMode[repository] ?? "clone") === workspaceMode &&
+      JSON.stringify(values.hostMounts[repository] ?? []) === JSON.stringify(mounts)
+    ) {
+      return;
+    }
     try {
       await saveSettings(settings, {
         ...values,
         hostAgents: { ...values.hostAgents, [repository]: agents },
         hostAgentsDefault: agents,
+        hostWorkspaceMode: { ...values.hostWorkspaceMode, [repository]: workspaceMode },
+        hostMounts: { ...values.hostMounts, [repository]: mounts },
       });
       setRemembered(null);
     } catch (error) {
-      setRemembered(`Could not save agents as this repository's default: ${errorMessage(error)}`);
+      setRemembered(`Could not save this repository's choices: ${errorMessage(error)}`);
     }
   }
 
   function submit() {
-    if (!ready || source === null || base === null || mix === null) return;
+    if (!ready || source === null || mix === null) return;
+    if (effectiveMode === "clone" && base === null) return;
     const secrets = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts);
+    const mounts = mountPayload(extras);
+    // Saved as the creation starts, as the agents always were: a creation takes minutes and the
+    // screen may be left (or reloaded) meanwhile. A sibling worktree saved as an extra is left out when
+    // preloaded (see the preload above). The mode kept is the choice (`mode`), not `effectiveMode`: a
+    // folder forced to Direct opens in Clone again once it can be cloned.
+    if (repository) void remember(repository, mix, mode, mounts);
     create.mutate(
       {
         source,
-        branch: base,
+        mode: effectiveMode,
+        ...(effectiveMode === "clone" && base !== null ? { branch: base } : {}),
+        ...(mounts.length > 0 ? { mounts } : {}),
         agents: mix,
         ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
         ...(secrets.length > 0 ? { secrets } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
-        ...(newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
+        ...(effectiveMode === "clone" && newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
         ...(typeof memoryGiB === "number" ? { memoryMiB: memoryGiB * 1024 } : {}),
         ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
       },
@@ -186,7 +233,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         },
       },
     );
-    void remember(mix);
   }
 
   const hosts = records.data?.hosts ?? [];
@@ -230,8 +276,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     <WorkspaceSummaryCard
       repoName={repoDisplayName}
       repoPath={branches.data?.root ?? source}
-      baseBranch={base}
-      newBranch={newBranch.trim() || null}
+      mode={branches.data ? effectiveMode : null}
+      git={branches.data?.git ?? true}
+      baseBranch={effectiveMode === "clone" ? base : (branches.data?.current ?? null)}
+      newBranch={effectiveMode === "clone" ? newBranch.trim() || null : null}
+      extras={mountPayload(extras)}
       agents={selectedAgents}
       credentials={known}
       keys={keys}
@@ -241,7 +290,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       kubeAvailable={kubernetes.available}
       kubeContext={kubernetes.selected ?? null}
       ready={ready}
-      reason={accessIssue}
+      reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
       pending={create.isPending}
       onConfigureAgent={setConfiguringAgentId}
       onSubmit={submit}
@@ -251,10 +300,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   return (
     <Frame
       title="New sandbox workspace"
-      description="Spin up an isolated Docker Sandboxes microVM with a clone of committed files. Your local working copy stays untouched."
+      description="Spin up an isolated Docker Sandboxes microVM with its own Paseo, working on a clone of committed files or directly in your folder, plus any extra folders you add."
       notes={[
-        "The VM clones the selected branch's latest commit; untracked files (such as .env) and uncommitted changes stay out.",
-        "Commits made inside the VM can be fetched back via `git fetch sandbox-<sandbox>` in the staging clone (see Sandbox hosts → Manage → Technical details).",
+        "Clone mode: the VM clones the selected branch's latest commit; untracked files (such as .env) and uncommitted changes stay out, and your working copy stays untouched.",
+        "Commits made inside a clone can be fetched back via `git fetch sandbox-<sandbox>` in the staging clone (see Sandbox hosts → Manage → Technical details).",
+        "Direct mode and extra folders: the VM mounts your folders themselves, so changes land on this host at once. A read-only extra folder can only be read.",
         "Network access is denied by default except for the chosen agents' allowed hosts, their HTTPS endpoints, and the host front (Host gateway, endpoints over HTTP, IP or loopback).",
         "Agent credentials are decided at creation time: an API key, an endpoint (URL + token) for this sandbox, or Claude's gateway and Codex's ChatGPT sign-in; an agent in API key mode without a key starts turned off. Agent logos are their owners' trademarks.",
       ]}
@@ -269,10 +319,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       <DockerSignInSection />
 
       <SplitLayout compact={layout.compact} asideWidth={340} hideAsideOnCompact aside={asidePanel}>
-        <Section title="1 · Repository & branch">
+        <Section title="1 · Workspace">
           <Card>
             {projects.length > 0 ? (
-              <Field label="Repository">
+              <Field label="Folder">
                 <Combobox<string>
                   value={customMode ? null : source}
                   options={projectOptions}
@@ -281,13 +331,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                     setOtherPath("");
                     setSource(path);
                   }}
-                  accessibilityLabel="Repository"
-                  placeholder={customMode ? "Custom repository path" : "Select a repository…"}
-                  searchPlaceholder="Search repositories…"
+                  accessibilityLabel="Workspace folder"
+                  placeholder={customMode ? "Custom folder path" : "Select a repository or folder…"}
+                  searchPlaceholder="Search projects…"
                   showDescriptionInTrigger
                   footerAction={{
                     label: "Custom",
-                    description: "Use another repository or worktree path…",
+                    description: "Use another repository, worktree or folder path…",
                     onPress: () => {
                       setCustomMode(true);
                       if (source && !otherPath) setOtherPath(source);
@@ -296,16 +346,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 />
               </Field>
             ) : (
-              <HelperText>No git projects registered on this host yet. Enter an absolute repository path below.</HelperText>
+              <HelperText>No projects registered on this host yet. Enter an absolute path below.</HelperText>
             )}
 
             {showCustomInput ? (
               <View style={{ gap: 8 }}>
-                <Field label="Repository path" hint="Absolute path to a git repository on this host.">
+                <Field label="Folder path" hint="Absolute path on this host: a git repository or worktree (clone or direct), or any folder (direct).">
                   <Input
                     value={otherPath}
                     onChangeText={setOtherPath}
-                    accessibilityLabel="Other repository or worktree path"
+                    accessibilityLabel="Other repository or folder path"
                     placeholder="/home/you/projects/app"
                     monospace
                     onSubmitEditing={() => otherPath.trim() && setSource(otherPath.trim())}
@@ -313,7 +363,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 </Field>
                 <Actions>
                   {pendingPath ? (
-                    <Button label="Load repository" size="sm" variant="secondary" onPress={() => setSource(otherPath.trim())} />
+                    <Button label="Load folder" size="sm" variant="secondary" onPress={() => setSource(otherPath.trim())} />
                   ) : null}
                   {projects.length > 0 ? (
                     <Button
@@ -332,50 +382,93 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
             {branches.isFetching && !branches.data ? <Skeleton lines={2} height={16} /> : null}
             {branches.error ? (
-              <Alert tone="destructive" title="Could not read repository" description={errorMessage(branches.error)} />
+              <Alert tone="destructive" title="Could not read folder" description={errorMessage(branches.error)} />
             ) : null}
 
             {branches.data ? (
               <>
                 <Divider />
-                <ResponsiveRow compact={layout.compact}>
-                  <View style={{ flex: 1 }}>
-                    <Field label="Base branch" hint={`From ${baseName(branches.data.root)}`}>
-                      <Combobox<string>
-                        value={base}
-                        options={branchOptions}
-                        onChange={setBase}
-                        accessibilityLabel="Base branch"
-                        placeholder="Select a branch"
-                        searchPlaceholder="Search branches…"
-                      />
-                    </Field>
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Field
-                      label="New branch (optional)"
-                      hint={`Created inside the VM from ${base ?? "base"}.`}
-                      error={sameAsBase ? "Must differ from the base branch." : null}
-                    >
-                      <Input
-                        value={newBranch}
-                        onChangeText={setNewBranch}
-                        accessibilityLabel="New branch name"
-                        placeholder="feat/my-change"
-                        monospace
-                        invalid={sameAsBase}
-                      />
-                    </Field>
-                  </View>
-                </ResponsiveRow>
-
-                {branches.data.uncommitted > 0 ? (
+                <View role="radiogroup" accessibilityLabel="Workspace mode" style={{ gap: 8 }}>
+                  <ChoiceCard
+                    mode="radio"
+                    title={MODE_TEXT.clone.title}
+                    description={cloneable ? MODE_TEXT.clone.description : cloneReason}
+                    accessibilityLabel={cloneable ? MODE_TEXT.clone.title : `${MODE_TEXT.clone.title}. ${cloneReason}`}
+                    selected={effectiveMode === "clone"}
+                    disabled={!cloneable}
+                    onPress={() => setMode("clone")}
+                  />
+                  <ChoiceCard
+                    mode="radio"
+                    title={MODE_TEXT.direct.title}
+                    description={MODE_TEXT.direct.description}
+                    selected={effectiveMode === "direct"}
+                    onPress={() => setMode("direct")}
+                  />
+                </View>
+                {effectiveMode === "direct" ? (
                   <Alert
                     tone="warning"
-                    title={`${branches.data.uncommitted} tracked ${branches.data.uncommitted === 1 ? "file has" : "files have"} uncommitted changes`}
-                    description="The sandbox starts from the latest commit on the selected branch."
+                    title={
+                      branches.data.git
+                        ? branches.data.current
+                          ? `Your folder, on ${branches.data.current}`
+                          : "Your folder (no branch checked out)"
+                        : "Your folder (not a git repository)"
+                    }
+                    description={`${DIRECT_RISK} The plugin never switches branches in it, and Remove never deletes it.`}
                   />
                 ) : null}
+
+                {effectiveMode === "clone" ? (
+                  <>
+                    <ResponsiveRow compact={layout.compact}>
+                      <View style={{ flex: 1 }}>
+                        <Field label="Base branch" hint={`From ${baseName(branches.data.root)}`}>
+                          <Combobox<string>
+                            value={base}
+                            options={branchOptions}
+                            onChange={setBase}
+                            accessibilityLabel="Base branch"
+                            placeholder="Select a branch"
+                            searchPlaceholder="Search branches…"
+                          />
+                        </Field>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Field
+                          label="New branch (optional)"
+                          hint={`Created inside the VM from ${base ?? "base"}.`}
+                          error={sameAsBase ? "Must differ from the base branch." : null}
+                        >
+                          <Input
+                            value={newBranch}
+                            onChangeText={setNewBranch}
+                            accessibilityLabel="New branch name"
+                            placeholder="feat/my-change"
+                            monospace
+                            invalid={sameAsBase}
+                          />
+                        </Field>
+                      </View>
+                    </ResponsiveRow>
+
+                    {countPending ? <HelperText>Counting uncommitted changes…</HelperText> : null}
+                    {counted.error ? (
+                      <Alert tone="warning" title="Could not count uncommitted changes" description={errorMessage(counted.error)} />
+                    ) : null}
+                    {uncommitted > 0 ? (
+                      <Alert
+                        tone="warning"
+                        title={`${uncommitted} tracked ${uncommitted === 1 ? "file has" : "files have"} uncommitted changes`}
+                        description="The sandbox starts from the latest commit on the selected branch."
+                      />
+                    ) : null}
+                  </>
+                ) : null}
+
+                <Divider />
+                <ExtraFolders drafts={extras} onDrafts={setExtras} compact={layout.compact} />
               </>
             ) : null}
           </Card>
@@ -415,7 +508,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               />
             ) : null}
 
-            <HelperText>Your agent selection is remembered as the starting choice for this repository. Use the settings button on an agent to configure credentials or inspect network hosts.</HelperText>
+            <HelperText>Your agents, workspace mode and extra folders are remembered as the starting choice for this repository or folder. Use the settings button on an agent to configure credentials or inspect network hosts.</HelperText>
           </Card>
         </Section>
 
@@ -476,7 +569,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             description={errorMessage(create.error)}
           />
         ) : null}
-        {remembered ? <Alert tone="warning" title="Default agents not saved" description={remembered} /> : null}
+        {remembered ? <Alert tone="warning" title="Choices not saved" description={remembered} /> : null}
         {create.data && create.data.uncommitted > 0 ? (
           <Alert
             tone="neutral"
@@ -492,11 +585,17 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         <>
           <CompactStickyFooter
             repoName={repoDisplayName}
-            branch={newBranch.trim() ? `${newBranch.trim()} (from ${base ?? "—"})` : base}
+            branch={
+              effectiveMode === "direct"
+                ? `${branches.data?.current ?? "folder"} · direct`
+                : newBranch.trim()
+                  ? `${newBranch.trim()} (from ${base ?? "—"})`
+                  : base
+            }
             agents={selectedAgents}
             advancedSummary={advancedSummary}
             ready={ready}
-            reason={accessIssue}
+            reason={accessIssue ?? (countPending ? "Counting uncommitted changes…" : null)}
             pending={create.isPending}
             onSubmit={submit}
           />
@@ -524,8 +623,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 function WorkspaceSummaryCard({
   repoName,
   repoPath,
+  mode,
+  git,
   baseBranch,
   newBranch,
+  extras,
   agents,
   credentials,
   keys,
@@ -542,8 +644,12 @@ function WorkspaceSummaryCard({
 }: {
   repoName: string | null;
   repoPath: string | null;
+  /** Null until the folder is read. */
+  mode: WorkspaceMode | null;
+  git: boolean;
   baseBranch: string | null;
   newBranch: string | null;
+  extras: readonly { path: string; target?: string; readOnly?: boolean }[];
   agents: readonly CatalogAgent[];
   credentials: AgentCredentials | undefined;
   keys: Record<string, string>;
@@ -563,21 +669,52 @@ function WorkspaceSummaryCard({
 
   const items: SummaryItem[] = [
     {
-      label: "Repository",
+      label: "Workspace",
       leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
       value: repoName ?? "Not selected",
       description: repoPath ?? "Choose a workspace or custom path",
       tone: repoName ? undefined : "neutral",
     },
     {
-      label: "Base branch",
-      leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
-      value: baseBranch ?? "—",
+      label: "Mode",
+      leading: <Icon name="layers" size={15} color={tokens.mutedForeground} />,
+      value: mode ? MODE_TEXT[mode].short : "—",
     },
+    ...(mode === "direct"
+      ? [
+          {
+            label: "Branch",
+            leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
+            value: git ? (baseBranch ?? "None checked out") : "Not a git repository",
+          },
+        ]
+      : [
+          {
+            label: "Base branch",
+            leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
+            value: baseBranch ?? "—",
+          },
+          {
+            label: "New branch",
+            leading: <Icon name="git-branch-plus" size={15} color={tokens.mutedForeground} />,
+            value: newBranch ?? "—",
+          },
+        ]),
     {
-      label: "New branch",
-      leading: <Icon name="git-branch-plus" size={15} color={tokens.mutedForeground} />,
-      value: newBranch ?? "—",
+      label: `Additional folders (${extras.length})`,
+      leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
+      value:
+        extras.length > 0 ? (
+          <View style={{ gap: 2, marginTop: 2 }}>
+            {extras.map((extra, index) => (
+              <Text key={index} selectable style={{ color: tokens.foreground, fontSize: 11, fontFamily: "monospace" }}>
+                {mountLine(extra)}
+              </Text>
+            ))}
+          </View>
+        ) : (
+          "None"
+        ),
     },
     {
       label: `Agents (${agents.length})`,
@@ -670,7 +807,7 @@ function WorkspaceSummaryCard({
           </Text>
         ) : (
           <Text style={{ color: tokens.mutedForeground, fontSize: 11, textAlign: "center" }}>
-            Your local working copy stays untouched.
+            {mode === "direct" ? "The VM works in your folder itself." : "Your local working copy stays untouched."}
           </Text>
         )}
       </View>

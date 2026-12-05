@@ -18,8 +18,9 @@ import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
+import { hostTitle, mountLine } from "../shared/workspace";
 import { DockerSignInSection } from "./docker-signin";
-import { baseName, errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
+import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
 import { HostKubernetesSection } from "./host-kubernetes";
@@ -37,6 +38,7 @@ import {
   useUnpublishHostPort,
 } from "./host-queries";
 import { HostSecretsSection } from "./host-secrets";
+import { MODE_TEXT } from "./workspace-folders";
 
 type HostRow = ListedHost;
 type Busy = { isPending: boolean; variables?: unknown };
@@ -75,7 +77,7 @@ export function InProgressSection({
             <ItemRow
               key={record.name}
               first={index === 0}
-              title={`${baseName(record.source)}/${record.branch}`}
+              title={hostTitle(record.source, record.branch)}
               badge={
                 <StatusChip
                   label={record.state === "failed" ? "Failed" : record.creating ? "Creating" : "Interrupted"}
@@ -125,7 +127,7 @@ export function InProgressSection({
 
       <Dialog
         visible={removing !== null}
-        title={removing ? `Remove ${baseName(removing.source)}/${removing.branch}?` : "Remove sandbox?"}
+        title={removing ? `Remove ${hostTitle(removing.source, removing.branch)}?` : "Remove sandbox?"}
         onClose={() => setRemoving(null)}
         actions={
           <>
@@ -145,11 +147,13 @@ export function InProgressSection({
         }
       >
         <HelperText>
-          {removing?.recreating
-            ? removing.step === CAPTURING_COMMITS
-              ? "This deletes the VM and its captured commits in the staging clone."
-              : "This deletes the VM, its agents, and its commits in the staging clone."
-            : "This cleans up the incomplete VM and leftover staging files."}
+          {removing?.mode === "direct"
+            ? "This deletes the VM and its agents. Your folder and the additional folders stay on this host, untouched."
+            : removing?.recreating
+              ? removing.step === CAPTURING_COMMITS
+                ? "This deletes the VM and its captured commits in the staging clone."
+                : "This deletes the VM, its agents, and its commits in the staging clone."
+              : "This cleans up the incomplete VM and leftover staging files."}
         </HelperText>
       </Dialog>
     </Section>
@@ -440,7 +444,7 @@ function HostDetailView({
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <View style={{ gap: 2, flex: 1, minWidth: 180 }}>
             <Text style={{ color: tokens.foreground, fontSize: 18, fontWeight: "700" }}>
-              {baseName(record.source)}/{record.branch}
+              {hostTitle(record.source, record.branch)}
             </Text>
             <MonoText muted>{record.name}</MonoText>
           </View>
@@ -474,6 +478,27 @@ function HostDetailView({
               }
             />
           </View>
+        </View>
+
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: tokens.mutedForeground, fontSize: 11, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.6 }}>
+            Workspace
+          </Text>
+          <Text selectable style={{ color: tokens.foreground, fontSize: 13, lineHeight: 19 }}>
+            {record.mode === "direct" ? `${MODE_TEXT.direct.short} · ${record.source}` : `${MODE_TEXT.clone.short} · staging clone at ${record.staging ?? "—"}`}
+          </Text>
+          {record.mounts.length > 0 ? (
+            <View accessibilityLabel="Additional folders" style={{ gap: 2 }}>
+              {record.mounts.map((mount) => (
+                <MonoText key={mount.path} muted>
+                  {`+ ${mountLine(mount)}`}
+                </MonoText>
+              ))}
+            </View>
+          ) : (
+            <HelperText>No additional folders.</HelperText>
+          )}
+          {record.gitDir ? <MonoText muted>{`+ ${record.gitDir} · its git folder, read-write`}</MonoText> : null}
         </View>
 
         <View style={{ gap: 4 }}>
@@ -532,8 +557,9 @@ function HostDetailView({
             <MonoText muted>{`Sandbox: ${record.name}`}</MonoText>
             <MonoText muted>{`Image: ${data?.image ?? "—"}`}</MonoText>
             <MonoText muted>{`Paseo daemon: 127.0.0.1:${record.port}`}</MonoText>
-            <MonoText muted>{`Repository: ${record.source}`}</MonoText>
-            <MonoText muted>{`Staging clone: ${record.staging}`}</MonoText>
+            <MonoText muted>{`${record.mode === "direct" ? "Folder" : "Repository"}: ${record.source}`}</MonoText>
+            {record.staging ? <MonoText muted>{`Staging clone: ${record.staging}`}</MonoText> : null}
+            {record.gitDir ? <MonoText muted>{`Git folder (mounted): ${record.gitDir}`}</MonoText> : null}
           </View>
         </Disclosure>
       </Card>
@@ -553,7 +579,7 @@ function HostDetailView({
       />
 
       {tab === "ports" ? <PortsSection record={record} compact={compact} /> : null}
-      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} /> : null}
+      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} compact={compact} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} /> : null}
       {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}
       {tab === "mcp" ? <HostMcpSection record={record} /> : null}
@@ -598,9 +624,9 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       description="Manage isolated Docker Sandboxes VMs, their ports, agents, network rules, MCP servers and secrets."
       notes={[
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
-        "Remove deletes the VM, its agents and history, and the staging clone. Fetch any commits you want to keep first (`git fetch sandbox-<sandbox>` in the staging clone).",
+        "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
-        "Recreate (under a host's Agents tab) rebuilds the VM on the same branch with updated agents while keeping commits in the staging clone.",
+        "Recreate (under a host's Agents tab) rebuilds the VM with updated agents and additional folders, keeping its name, port and workspace mode; in clone mode also its branch and the commits in the staging clone.",
       ]}
       compact={layout.compact}
       theme={theme}
@@ -654,7 +680,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
                       <ItemRow
                         key={record.name}
                         first={index === 0}
-                        title={`${baseName(record.source)}/${record.branch}`}
+                        title={hostTitle(record.source, record.branch)}
                         stacked={layout.compact}
                         badge={
                           <>
@@ -739,7 +765,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
 
       <Dialog
         visible={removing !== null}
-        title={removing ? `Remove ${baseName(removing.source)}/${removing.branch}?` : "Remove sandbox host?"}
+        title={removing ? `Remove ${hostTitle(removing.source, removing.branch)}?` : "Remove sandbox host?"}
         onClose={() => setRemoving(null)}
         actions={
           <>
@@ -759,7 +785,9 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         }
       >
         <HelperText>
-          This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first.
+          {removing?.mode === "direct"
+            ? "This permanently deletes the VM, its agents and chat history. Your folder and the additional folders stay on this host, untouched."
+            : "This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first. The additional folders stay on this host, untouched."}
         </HelperText>
       </Dialog>
     </Frame>

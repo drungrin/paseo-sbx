@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import type { AccessInput } from "../../shared/access";
-import type { MountInput, WorkspaceMode } from "../../shared/workspace";
+import { hostTitle, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
@@ -196,11 +196,6 @@ async function unreservedPort(deps: Pick<HostDeps, "paths" | "freePort">): Promi
     if (!reserved.has(port)) return port;
   }
   throw new Error("no free port that no sandbox host holds: try again");
-}
-
-/** A host's workspace title: `<folder>/<branch>`, or the folder alone with no branch. */
-export function hostTitle(source: string, branch: string | null): string {
-  return branch ? `${basename(source)}/${branch}` : basename(source);
 }
 
 export function hostLabel(source: string, branch: string | null): string {

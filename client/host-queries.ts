@@ -70,12 +70,16 @@ export function useHostRecords(creating = false) {
   });
 }
 
-/** Branches of a repository on this host; null source while none is chosen. */
-export function useHostBranches(source: string | null) {
+/**
+ * The branches of a folder on this host; off while `source` is null. With `folders`, a folder outside git or a repository with
+ * no commit is answered too (direct mode), and no `git status` runs there (`uncommitted` is 0): ask
+ * again without it for a clone's uncommitted count.
+ */
+export function useHostBranches(source: string | null, folders = false) {
   const get = useRpc(hostBranchesRpc);
   return useQuery({
-    queryKey: ["host-branches", source],
-    queryFn: () => get({ source: source! }),
+    queryKey: ["host-branches", source, folders],
+    queryFn: () => get({ source: source!, ...(folders ? { folders: true } : {}) }),
     enabled: source !== null,
     retry: false,
   });
