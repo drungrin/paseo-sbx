@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
@@ -7,6 +7,7 @@ import type { AccessInput } from "../../shared/access";
 import { hostTitle, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
+import { MCP_NAME_PATTERN } from "../../shared/mcp";
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
 import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, guestProviders, mixOf, piFiles, servicesOf, type GuestEndpoint } from "./agents";
 import { approveCredentials } from "./bindings";
@@ -17,7 +18,8 @@ import { removeEndpointTokens, writeEndpointTokens, readEndpointToken } from "./
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
-import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
+import { applyHostMcp, mcpSettled, registeredHostMcp, staticMcp } from "./mcp";
+import { checkSkills, readLibrary, removeSkillsDir, skillsDir, syncSkills } from "./skills";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
@@ -43,7 +45,7 @@ export interface HostDeps {
   waitHealthy: (port: number) => Promise<void>;
   /** A repository's network rules (plugin settings), by repository key (`repositoryKey`). */
   networkRules: (repository: string) => Promise<string[]>;
-  /** A repository's MCP servers (plugin settings), by repository key. */
+  /** A repository's MCP pre-selection for its next sandbox (plugin settings, `hostMcp`), by repository key. */
   mcpServers: (repository: string) => Promise<string[]>;
   /** The hosts' fronts (Host gateway, Kubernetes); `daemons` starts and stops them with B. */
   fronts: HostFronts;
@@ -71,6 +73,10 @@ export interface CreateHostInput {
   secrets?: { service: string; value: string }[];
   /** How each agent reaches its model, by catalog id (`shared/access.ts`); an agent left out gets the default. */
   access?: Record<string, AccessInput>;
+  /** Its MCP servers (registered names); omitted: the repository's pre-selection, registered ones only. */
+  mcp?: string[];
+  /** Its skills from the library; omitted: every skill the library has now. */
+  skills?: string[];
 }
 
 /** Creations running in this process, by sandbox name; Cancel aborts one. */
@@ -132,6 +138,10 @@ export interface PreparedHost {
   gateway: Gateway | null;
   /** Each agent's access (`resolveAccess`), endpoint tokens included: never recorded. */
   access: AgentAccess[];
+  /** The MCP servers it is to have, resolved once (`chooseMcp`). */
+  mcp: string[];
+  /** Its skills, resolved once (`chooseSkills`). */
+  skills: string[];
 }
 
 /** The instance's global sign-ins, for the access checks (`resolveAccess`). */
@@ -145,7 +155,7 @@ function signInsOf(run: SbxRunner): () => Promise<readonly string[]> {
  * with Claude), checks the folders the VM is to get (`planMounts`; in direct mode the workspace
  * folder too) and names the sandbox, so the caller knows the name before creation starts.
  */
-export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run" | "paths">): Promise<PreparedHost> {
+export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run" | "paths" | "mcpServers">): Promise<PreparedHost> {
   const mix = mixOf(input.agents);
   const mode = input.mode ?? "clone";
   if (mode === "direct" && (input.branch || input.newBranch)) {
@@ -171,7 +181,59 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  return { source, mode, gitDir, folders, repository: await repositoryKey(source.root), name: hostName(source.root), mix, gateway, access: plan };
+  const repository = await repositoryKey(source.root);
+  const name = hostName(source.root);
+  // Its MCP servers and skills are read from sbx: not from one older than the plugin's minimum.
+  await requireSbxVersion(deps.run);
+  const mcp = await chooseMcp(deps, name, input.mcp ?? null, () => deps.mcpServers(repository));
+  const skills = await chooseSkills(deps.run, input.skills ?? null);
+  return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, skills };
+}
+
+/**
+ * The MCP servers a new or recreated sandbox is to have, resolved once: the ones given, each of them
+ * registered (else refused, named); without them, the fallback (the repository's pre-selection)
+ * filtered to the registered ones. A registry sbx cannot list refuses given servers, and keeps the
+ * whole pre-selection: the catch-up after creation tries them and shows why.
+ */
+export async function chooseMcp(
+  deps: Pick<HostDeps, "run">,
+  name: string,
+  given: readonly string[] | null,
+  fallback: () => Promise<readonly string[]>,
+): Promise<string[]> {
+  if (given) {
+    const wanted = [...new Set(given)];
+    for (const server of wanted) if (!MCP_NAME_PATTERN.test(server)) throw new Error(`not an MCP server name: ${JSON.stringify(server)}`);
+    if (wanted.length === 0) return [];
+    const known = new Set(await registeredHostMcp(deps.run));
+    const unknown = wanted.filter((server) => !known.has(server));
+    if (unknown.length > 0) throw new Error(`MCP servers not registered: ${unknown.join(", ")}`);
+    return wanted;
+  }
+  const preselected = [...new Set(await fallback())];
+  if (preselected.length === 0) return [];
+  try {
+    const known = new Set(await registeredHostMcp(deps.run));
+    return preselected.filter((server) => known.has(server));
+  } catch (error) {
+    console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
+    return preselected;
+  }
+}
+
+/**
+ * A new sandbox's skills: the ones given, each in the library (else refused, named); without them,
+ * every skill the library has now, as sandboxes saw before they had their own. A library sbx cannot
+ * read then refuses the creation, with why, rather than make a sandbox with none.
+ */
+async function chooseSkills(run: SbxRunner, given: readonly string[] | null): Promise<string[]> {
+  if (given) return checkSkills(run, given);
+  try {
+    return (await readLibrary(run)).skills;
+  } catch (error) {
+    throw new Error(`the skills library cannot be read, so the sandbox would get none of its skills: ${message(error)}`);
+  }
 }
 
 export function freeLoopbackPort(): Promise<number> {
@@ -273,19 +335,17 @@ function mixRecord(mix: readonly CatalogAgent[]): HostRecord["mix"] {
 }
 
 /**
- * A new sandbox's fixed MCP set: its repository's servers as they are now, those sbx knows (`sbx
- * create` refuses an unknown name); one it does not is tried after creation (`catchUp`), which
- * shows why. A registry sbx cannot list does not cost the creation either: the catch-up tries them all.
+ * A sandbox's fixed MCP set at `sbx create`: the servers its record wants that sbx knows (`sbx create`
+ * refuses an unknown name); one it does not is tried after creation (`catchUp`), which shows why. A
+ * registry sbx cannot list does not cost the creation either: the catch-up tries them all.
  */
-async function fixedMcpSet(deps: HostDeps, name: string, repository: string): Promise<string[]> {
-  const wanted = await deps.mcpServers(repository);
+async function fixedMcpSet(deps: HostDeps, name: string, wanted: readonly string[]): Promise<string[]> {
+  if (wanted.length === 0) return [];
   const known = new Set(
-    wanted.length > 0
-      ? await registeredHostMcp(deps.run).catch((error: unknown) => {
-          console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
-          return [] as string[];
-        })
-      : [],
+    await registeredHostMcp(deps.run).catch((error: unknown) => {
+      console.warn(`[paseo-sbx] ${name}: listing the sandbox hosts' MCP servers: ${message(error)}`);
+      return [] as string[];
+    }),
   );
   return [...new Set(wanted)].filter((server) => known.has(server));
 }
@@ -293,7 +353,7 @@ async function fixedMcpSet(deps: HostDeps, name: string, repository: string): Pr
 /** What `buildSandbox` needs: the record is written, its staging clone (clone mode) is ready. */
 interface SandboxBuild {
   name: string;
-  /** Its repository's key: its network rules and MCP servers. */
+  /** Its repository's key: its network rules. */
   repository: string;
   mode: WorkspaceMode;
   /** The workspace folder sbx gets: the staging clone in clone mode, the source folder in direct mode. */
@@ -311,8 +371,6 @@ interface SandboxBuild {
   secrets: readonly { service: string; value: string }[];
   memoryMiB: number | null;
   cpus: number | null;
-  /** Its fixed MCP set (`fixedMcpSet`). */
-  servers: readonly string[];
   /** With explicit Kubernetes access. */
   kube: { access: PreparedKubeAccess } | null;
   /** The front's port a Recreate keeps, else null (a new one, if the host gets a front). */
@@ -354,22 +412,35 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
     for (const { endpoint } of viaSbx) await setCustomSecret(deps.run, name, endpoint!.url.hostname, endpoint!.placeholder!, endpoint!.token!);
   }
 
+  // Its own skills folder, mounted read-only where its agents read skills: the VM is made without
+  // sbx's store (`--skills off`). The folder must exist for the mount; the copies follow as soon as
+  // the library is free (a running `sbx skills add` may hold it for minutes), live in the VM.
+  const skills = skillsDir(deps.paths, name);
+  mkdirSync(skills, { recursive: true, mode: 0o700 });
+  void refreshHostSkills(deps, readRecord(deps.paths, name)!);
+
   step("Creating the VM");
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
   approveCredentials(deps.paths, approvalsOf(mix, modes));
-  undo.push(() => removeSandbox(deps.run, name));
-  const create = ["create", ...(build.mode === "clone" ? ["--clone"] : []), "--name", name, "--static-mcp", staticMcp(build.servers), "--no-progress"];
+  // Its gateway goes with the VM.
+  undo.push(async () => {
+    await removeSandbox(deps.run, name);
+    updateRecord(deps.paths, name, { mcpLoaded: [] });
+  });
+  const fixed = await fixedMcpSet(deps, name, readRecord(deps.paths, name)?.mcp ?? []);
+  const create = ["create", ...(build.mode === "clone" ? ["--clone"] : []), "--name", name, "--static-mcp", staticMcp(fixed), "--skills", "off", "--no-progress"];
   if (build.memoryMiB) create.push("--memory", `${build.memoryMiB}m`);
   if (build.cpus) create.push("--cpus", String(build.cpus));
   for (const agent of mix) create.push("--kit", agent.ref);
   if (build.kube) create.push("--kit", ensureKubectlKit(deps.paths.root));
-  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime));
+  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime, skills));
   await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
+  updateRecord(deps.paths, name, { mcpLoaded: fixed });
 
   step("Checking the VM's mounts");
   const problems = mountProblems(
     inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime),
+    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime, skills),
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
@@ -463,17 +534,12 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
 }
 
 /**
- * Rules or MCP servers changed while a host was being made: from the active record on, a change
- * reaches it like any host (`reconcileNetwork`); one made before is caught up here. A failure stays
- * with the host's screens and is retried with the next change; the host is done.
+ * Rules changed while a host was being made: from the active record on, a change reaches it like any
+ * host (`reconcileNetwork`); one made before is caught up here. Its MCP servers that were not in its
+ * fixed set (sbx did not know them then) are loaded now. A failure stays with the host's screens and
+ * is retried; the host is done.
  */
-async function catchUp(
-  deps: HostDeps,
-  name: string,
-  repository: string,
-  rules: readonly string[],
-  servers: readonly string[],
-): Promise<void> {
+async function catchUp(deps: HostDeps, name: string, repository: string, rules: readonly string[]): Promise<void> {
   try {
     const latest = await deps.networkRules(repository);
     if (latest.join("\n") !== rules.join("\n")) {
@@ -484,10 +550,10 @@ async function catchUp(
     console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
   }
   try {
-    const latest = await deps.mcpServers(repository);
-    if (latest.join("\n") !== servers.join("\n")) await applyHostMcp(deps.run, deps.paths, name, latest);
+    const record = readRecord(deps.paths, name);
+    if (record && !mcpSettled(record)) await applyHostMcp(deps.run, deps.paths, name);
   } catch (error) {
-    console.warn(`[paseo-sbx] ${name}: applying its repository's MCP servers: ${message(error)}`);
+    console.warn(`[paseo-sbx] ${name}: applying its MCP servers: ${message(error)}`);
   }
 }
 
@@ -495,8 +561,8 @@ async function catchUp(
  * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
  * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
  * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
- * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only and its repository's MCP
- * servers as its fixed set, the host front's key and network rule, B started with a fresh home and
+ * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, its own skills folder and its
+ * MCP servers (given, or the repository's pre-selection) as its fixed set, the host front's key and network rule, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the workspace folder. The record
  * shows the current step. A failed or cancelled step undoes the earlier ones and drops the record;
  * if part of the undo fails, the record stays as failed so Remove can finish it. The source folder
@@ -509,7 +575,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan } = prepared ?? (await prepareHost(input, deps));
+  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, skills } = prepared ?? (await prepareHost(input, deps));
   const base = mode === "clone" ? (input.branch ?? source.branch) : null;
   if (mode === "clone" && !base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
@@ -531,7 +597,6 @@ export async function createHost(
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = mode === "clone" ? join(hostDir, basename(source.root)) : null;
     const port = await unreservedPort(deps);
-    const servers = await fixedMcpSet(deps, name, repository);
     const kube = access ? { access } : null;
     let record = writeRecord(deps.paths, {
       name,
@@ -558,7 +623,9 @@ export async function createHost(
       access: [],
       kube: false,
       kubeAccess: access?.access ?? null,
-      mcp: servers,
+      mcp,
+      mcpLoaded: [],
+      skills,
       ports: [],
       state: "provisioning",
       step: mode === "clone" ? "Cloning the repository" : "Preparing the sandbox",
@@ -573,6 +640,7 @@ export async function createHost(
     };
     const undo: Array<() => Promise<void>> = [];
     try {
+      undo.push(async () => removeSkillsDir(deps.paths, name));
       if (staging !== null && base !== null) {
         // Cancel kills git; the folder is removed only once git has let go of it.
         const clone = cloneStaging(source, base, staging, signal);
@@ -599,7 +667,6 @@ export async function createHost(
         secrets: input.secrets ?? [],
         memoryMiB: input.memoryMiB ?? null,
         cpus: input.cpus || null,
-        servers,
         kube,
         frontPort: null,
         paseoRuntime,
@@ -609,7 +676,7 @@ export async function createHost(
       });
       if (signal.aborted) throw new Cancelled();
       record = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null });
-      await catchUp(deps, name, repository, built.rules, servers);
+      await catchUp(deps, name, repository, built.rules);
       return { record: readRecord(deps.paths, name) ?? record, uncommitted: mode === "clone" ? source.uncommitted : 0 };
     } catch (caught) {
       if (signal.aborted) {
@@ -681,11 +748,27 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
     removeFrontKey(deps.paths, name);
     removeEndpointTokens(deps.paths, name);
+    removeSkillsDir(deps.paths, name);
   } catch (error) {
     updateRecord(deps.paths, name, { state: "failed", error: `removing it: ${message(error)}` });
     throw error;
   }
   removeRecord(deps.paths, name);
+}
+
+/**
+ * A recreated host's skills: the ones given (each in the library), else its recorded ones. A host
+ * made before per-sandbox skills (`skills: null`) sees the whole library now, so it gets every skill
+ * the library has; a library that cannot be read refuses the Recreate rather than give it none.
+ */
+async function recreatedSkills(run: SbxRunner, record: HostRecord, given: readonly string[] | null): Promise<string[]> {
+  if (given) return checkSkills(run, given);
+  if (record.skills !== null) return record.skills;
+  try {
+    return (await readLibrary(run)).skills;
+  } catch (error) {
+    throw new Error(`the skills library cannot be read, and this host sees all of it now: nothing was changed (${message(error)})`);
+  }
 }
 
 export interface RecreateHostInput {
@@ -698,6 +781,10 @@ export interface RecreateHostInput {
   access?: Record<string, AccessInput>;
   /** Its extra folders from now on; omitted keeps the recorded ones. Checked again either way. */
   mounts?: MountInput[];
+  /** Its MCP servers from now on (registered names); omitted keeps the recorded ones. */
+  mcp?: string[];
+  /** Its skills from now on; omitted keeps the recorded ones (a host from before per-sandbox skills gets every library skill). */
+  skills?: string[];
 }
 
 /**
@@ -764,6 +851,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
   const repository = await repositoryOf(deps.paths, record);
+  // New servers or skills given are checked as at creation; a host from before per-sandbox skills
+  // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
+  const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
+  const givenSkills = input.skills || record.skills === null ? await recreatedSkills(deps.run, record, input.skills ?? null) : null;
 
   // As a creation from here: its steps show, Cancel applies, and Remove is refused until it ends.
   const controller = new AbortController();
@@ -773,6 +864,11 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     // 1. Its commits, while nothing is lost yet.
     const listed = await listedSandbox(deps.run, name);
     updateRecord(deps.paths, name, { state: "provisioning", step: CAPTURING_COMMITS, recreating: true });
+    // As they are now: a change made in its MCP or Skills tab while Recreate got ready counts, and none
+    // is taken from here on (they refuse a host being made).
+    const kept = readRecord(deps.paths, name) ?? record;
+    const mcp = givenMcp ?? kept.mcp;
+    const skills = givenSkills ?? kept.skills ?? [];
     deps.daemons.stop(name);
     if (listed && record.mode === "clone" && record.staging) {
       // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
@@ -811,7 +907,6 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       // endpoints' tokens kept here go with it: the plan above holds those it keeps.
       removeFrontKey(deps.paths, name);
       removeEndpointTokens(deps.paths, name);
-      const servers = await fixedMcpSet(deps, name, repository);
       current = updateRecord(deps.paths, name, {
         registrationId: null,
         serverId: null,
@@ -828,7 +923,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         workload: WORKLOAD.ref,
         mix: mixRecord(mix),
         agents: [],
-        mcp: servers,
+        // Its gateway went with the old VM.
+        mcp,
+        mcpLoaded: [],
+        skills,
         mounts: folders.mounts,
       });
       const built = await buildSandbox(deps, hosts, {
@@ -846,7 +944,6 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         secrets,
         memoryMiB,
         cpus,
-        servers,
         kube: access ? { access } : null,
         frontPort: gateway || access || viaFront ? (record.front?.port ?? null) : null,
         paseoRuntime,
@@ -870,7 +967,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         error = `ports not published again: ${message(caught)}`;
       }
       current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error, recreating: false });
-      await catchUp(deps, name, repository, built.rules, servers);
+      await catchUp(deps, name, repository, built.rules);
       return readRecord(deps.paths, name) ?? current;
     } catch (caught) {
       if (signal.aborted) {
@@ -927,6 +1024,9 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   // the instance (`applyInstanceSettings`).
   await requireSbxVersion(deps.run);
   await instanceReady();
+  // Its skills as the library has them now (changes made while the plugin was down), live in the VM
+  // once the library is free: neither a failure nor a library change under way keeps it down.
+  void refreshHostSkills(deps, record);
   const wasRunning = deps.daemons.isRunning(name);
   const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;
@@ -1044,6 +1144,14 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
     }
   }
   return stopped;
+}
+
+/** Refreshes a host's own skills folder (its VM sees it live); a failure is logged and kept for its screen. Never rejects. */
+export async function refreshHostSkills(deps: Pick<HostDeps, "paths" | "run">, record: HostRecord): Promise<void> {
+  if (record.skills === null) return;
+  await syncSkills(deps, record.name).catch((error: unknown) => {
+    console.warn(`[paseo-sbx] ${record.name}: refreshing its skills: ${message(error)}`);
+  });
 }
 
 /** At plugin start, without `paseo`: B daemons of active sandbox hosts run again. */

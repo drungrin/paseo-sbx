@@ -37,6 +37,12 @@ export const GUEST_HOME = "/home/agent";
 export const GUEST_PASEO_HOME = `${GUEST_HOME}/.paseo`;
 /** Where sbx mounts the source of a clone-mode sandbox, read-only. */
 export const CLONE_SOURCE = "/run/sandbox/source";
+/**
+ * The agents' skills folders, where the plugin mounts a sandbox's chosen skills read-only
+ * (`server/hosts/skills.ts`): Claude Code reads `.claude/skills`; Codex, Pi and Antigravity read
+ * `.agents/skills`.
+ */
+export const GUEST_SKILL_DIRS = [`${GUEST_HOME}/.claude/skills`, `${GUEST_HOME}/.agents/skills`] as const;
 
 /** `path` is `parent` or inside it (both normalised absolute POSIX paths). */
 export function isInside(path: string, parent: string): boolean {
@@ -65,6 +71,8 @@ export function checkTarget(raw: string): { target: string } | { error: string }
   if (isInside(GUEST_HOME, target)) return { error: `cannot be ${GUEST_HOME} or a folder above it: the agents are installed there` };
   if (isInside(target, GUEST_PASEO_HOME)) return { error: `cannot be inside ${GUEST_PASEO_HOME}: Paseo's setup in the VM empties it` };
   if (overlaps(target, CLONE_SOURCE)) return { error: `cannot overlap ${CLONE_SOURCE}, where sbx mounts a clone's source` };
+  const skills = GUEST_SKILL_DIRS.find((dir) => overlaps(target, dir));
+  if (skills) return { error: `cannot overlap ${skills}, where the sandbox's skills are mounted` };
   return { target };
 }
 

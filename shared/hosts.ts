@@ -2,6 +2,8 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID } from "./catalog";
+import { MCP_NAME_PATTERN } from "./mcp";
+import { SKILL_NAME_PATTERN } from "./skills";
 import { hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
 
 /**
@@ -109,8 +111,25 @@ export const hostRecordSchema = z.object({
   kubeAccess: kubeAccessSchema.nullable().default(null),
   /** Host-only proof of the grant's definition, keyed by that front's token. Never sent by RPC. */
   kubeBinding: z.string().optional(),
-  /** MCP servers the plugin loaded into the sandbox's gateway (its fixed set, then each change). */
+  /**
+   * MCP servers this sandbox is to have, from the registry of the sandbox-host instance: chosen at
+   * creation (or the repository's pre-selection, `hostMcp`) and changed in its MCP tab. Each sandbox
+   * has its own: nothing else changes it.
+   */
   mcp: z.array(z.string()).default([]),
+  /**
+   * MCP servers its gateway has now, as the plugin loaded them (its fixed set, then each load and
+   * unload): the plugin brings it to `mcp` and retries after a failure. Records from before it copy
+   * `mcp` (`upgradeRecord`).
+   */
+  mcpLoaded: z.array(z.string()).default([]),
+  /**
+   * Skills from the library (sbx's skills store of the sandbox-host instance) copied into this
+   * sandbox's own skills folder, mounted read-only where its agents read skills
+   * (`server/hosts/skills.ts`). Null on hosts made before it: their VM mounts the whole store, until
+   * a Recreate gives them their own folder.
+   */
+  skills: z.array(z.string()).nullable().default(null),
   /**
    * Ports of the VM published on this host's loopback for web apps (B's own is `port`), as of the
    * last publish, unpublish or Stop. Kept while the host is stopped so that no other host takes
@@ -192,6 +211,13 @@ export const createHostRpc = defineRpc({
      * else its key; every other agent its key.
      */
     access: accessMapSchema.optional(),
+    /**
+     * MCP servers it is to have (registered names). Omitted: its repository's pre-selection
+     * (`hostMcp` in the plugin settings), keeping only the registered ones. Resolved once, here.
+     */
+    mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
+    /** Skills of the library it gets (`hosts.skills-library`). Omitted: every skill the library has now. */
+    skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
   }),
   output: operationViewSchema,
 });
@@ -292,6 +318,14 @@ export const recreateHostRpc = defineRpc({
     access: accessMapSchema.optional(),
     /** Its extra folders from now on; omitted keeps the recorded ones (checked again). */
     mounts: z.array(mountInputSchema).optional(),
+    /** Its MCP servers from now on (registered names); omitted keeps the recorded ones. */
+    mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
+    /**
+     * Its skills from now on; omitted keeps the recorded ones. A host made before per-sandbox skills
+     * (`skills: null`) gets every skill the library has now, which is what it sees; Recreate is
+     * refused if the library cannot be read.
+     */
+    skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
   }),
   output: operationViewSchema,
 });
@@ -460,8 +494,9 @@ const mcpServerSchema = z.object({
 export type HostMcpServer = z.infer<typeof mcpServerSchema>;
 
 /**
- * The MCP servers registered in the sandbox-host instance, and what one host has loaded. Which ones
- * a repository's sandboxes load lives in the plugin settings (`hostMcp`, keyed like `hostNetwork`).
+ * The MCP servers registered in the sandbox-host instance, and one host's: those it is to have
+ * (`wanted`, its record's `mcp`) and those its gateway has (`loaded`). A repository's list in the
+ * plugin settings (`hostMcp`) is only the pre-selection of its next sandbox.
  */
 export const hostMcpRpc = defineRpc({
   name: "hosts.mcp",
@@ -473,8 +508,11 @@ export const hostMcpRpc = defineRpc({
     listed: z.boolean(),
     /** What sbx printed that the plugin could not read (its output format changed), if anything. */
     unrecognized: z.string().nullable(),
+    /** The servers this host is to have. */
+    wanted: z.array(z.string()),
+    /** The servers its gateway has; they differ from `wanted` while a change is retried (`applyError`). */
     loaded: z.array(z.string()),
-    /** Why the repository's servers could not be applied to this host last time, until they are. */
+    /** Why its servers could not be applied last time, until they are. */
     applyError: z.string().nullable(),
     /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
     instanceEnv: z.string(),
@@ -493,11 +531,97 @@ export const addHostMcpRpc = defineRpc({
   output: mcpServerSchema,
 });
 
-/** Removes a server from the sandbox-host instance, once no repository loads it. */
+/** Removes a server from the sandbox-host instance; refused while a host is to have it or still has it, naming them. */
 export const removeHostMcpRpc = defineRpc({
   name: "hosts.mcp-remove",
   input: z.object({ name: z.string() }),
   output: z.object({ removed: z.boolean() }),
+});
+
+/**
+ * Chooses a host's MCP servers (registered names): recorded, then loaded and unloaded in its gateway
+ * (`sbx mcp load/unload`, live, a stopped sandbox too). A step sbx refuses stays in `applyError` and
+ * is retried at plugin start.
+ */
+export const setHostMcpRpc = defineRpc({
+  name: "hosts.mcp-set",
+  input: z.object({ name: z.string(), servers: z.array(z.string().regex(MCP_NAME_PATTERN)) }),
+  output: z.object({ wanted: z.array(z.string()), loaded: z.array(z.string()), applyError: z.string().nullable() }),
+});
+
+const hostRefSchema = z.object({ name: z.string(), title: z.string() });
+
+/**
+ * The skills library: sbx's skills store of the sandbox-host instance (`sbx skills`), each skill with
+ * the hosts that chose it. `error` says why it could not be read (sbx's output changed, say); the
+ * list then says nothing.
+ */
+export const skillsLibraryRpc = defineRpc({
+  name: "hosts.skills-library",
+  input: z.object({}),
+  output: z.object({
+    store: z.string().nullable(),
+    skills: z.array(z.object({ name: z.string(), hosts: z.array(hostRefSchema) })),
+    error: z.string().nullable(),
+    /** Environment that points `sbx` at the sandbox-host instance, for the commands the screen shows. */
+    instanceEnv: z.string(),
+  }),
+});
+
+/**
+ * Adds skills from a git repository (GitHub `owner/repository` or a remote git URL; sbx refuses
+ * local paths) to the library: all it has, or the ones named. `replace` replaces skills of the same
+ * name. The copies of the hosts that have them are refreshed.
+ */
+export const addSkillsRpc = defineRpc({
+  name: "hosts.skills-add",
+  input: z.object({
+    repository: z.string().min(1),
+    skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    replace: z.boolean().optional(),
+  }),
+  output: operationViewSchema,
+});
+
+/** Imports this host's own skills (`~/.agents/skills`, `~/.claude/skills`, …) into the library; the hosts' copies are refreshed. */
+export const importSkillsRpc = defineRpc({
+  name: "hosts.skills-import",
+  input: z.object({ replace: z.boolean().optional() }),
+  output: operationViewSchema,
+});
+
+/** Updates skills added from repositories (all when none is named); the hosts' copies are refreshed. */
+export const updateSkillsRpc = defineRpc({
+  name: "hosts.skills-update",
+  input: z.object({ skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional() }),
+  output: operationViewSchema,
+});
+
+/** Removes a skill from the library; refused while a host has it chosen, naming them. */
+export const removeSkillRpc = defineRpc({
+  name: "hosts.skills-remove",
+  input: z.object({ skill: z.string().regex(SKILL_NAME_PATTERN) }),
+  output: z.object({ removed: z.boolean() }),
+});
+
+/**
+ * A host's skills: those chosen (null for a host made before per-sandbox skills, which sees the whole
+ * library until Recreated) and why the last refresh of its copies failed, if it did.
+ */
+export const hostSkillsRpc = defineRpc({
+  name: "hosts.host-skills",
+  input: z.object({ name: z.string() }),
+  output: z.object({ skills: z.array(z.string()).nullable(), syncError: z.string().nullable() }),
+});
+
+/**
+ * Chooses a host's skills from the library: recorded, then copied into or removed from its own folder,
+ * which a running VM sees at once. Refused for a host made before per-sandbox skills: Recreate it.
+ */
+export const setHostSkillsRpc = defineRpc({
+  name: "hosts.skills-set",
+  input: z.object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) }),
+  output: z.object({ skills: z.array(z.string()), syncError: z.string().nullable() }),
 });
 
 /** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */

@@ -71,6 +71,14 @@ describe("paths in the sandbox (checkTarget)", () => {
     expect(checkTarget("/run")).toEqual({ error: expect.stringMatching(/\/run\/sandbox\/source/) });
   });
 
+  it("refuses targets on, inside or above the sandbox's skills folders", () => {
+    expect(checkTarget("/home/agent/.claude/skills")).toEqual({ error: expect.stringMatching(/\/home\/agent\/\.claude\/skills, where the sandbox's skills/) });
+    expect(checkTarget("/home/agent/.agents/skills/mine")).toEqual({ error: expect.stringMatching(/\/home\/agent\/\.agents\/skills/) });
+    expect(checkTarget("/home/agent/.claude")).toEqual({ error: expect.stringMatching(/\/home\/agent\/\.claude\/skills/) });
+    expect(checkTarget("/home/agent/.claude/agents")).toEqual({ target: "/home/agent/.claude/agents" });
+    expect(checkTarget("/home/agent/.agents/skills-old")).toEqual({ target: "/home/agent/.agents/skills-old" });
+  });
+
   it("tells inside from a sibling with the same prefix", () => {
     expect(isInside("/a/b", "/a")).toBe(true);
     expect(isInside("/ab", "/a")).toBe(false);
@@ -286,16 +294,27 @@ describe("extra folders (planMounts)", () => {
     expect(() => plan([{ path: join(root, "lone"), target: "/work/lone" }], { gitDir })).not.toThrow();
   });
 
-  it("gives sbx the workspace, the extras, the git folder and the runtime, and checks the same", () => {
+  it("gives sbx the workspace, the extras, the git folder, the runtime and the skills folder, and checks the same", () => {
     const planned = { mounts: [{ path: "/l", target: null, readOnly: true }, { path: "/d", target: "/work/d", readOnly: false }, { path: "/e", target: "/work/e", readOnly: true }], gitDir: "/g/.git" };
-    expect(workspaceArgs("/p", planned, "/rt")).toEqual(["/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/rt:ro"]);
-    expect(requestedMounts("direct", "/p", planned, "/rt")).toEqual([
+    expect(workspaceArgs("/p", planned, "/rt", "/sk")).toEqual([
+      "/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/rt:ro", "/sk:/home/agent/.claude/skills:ro", "/sk:/home/agent/.agents/skills:ro",
+    ]);
+    const skills = [
+      { path: "/sk", target: "/home/agent/.claude/skills", readOnly: true },
+      { path: "/sk", target: "/home/agent/.agents/skills", readOnly: true },
+    ];
+    expect(requestedMounts("direct", "/p", planned, "/rt", "/sk")).toEqual([
       { path: "/p", target: null, readOnly: false },
       ...planned.mounts,
       { path: "/g/.git", target: null, readOnly: false },
       { path: "/rt", target: null, readOnly: true },
+      ...skills,
     ]);
-    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null }, "/rt")).toEqual([{ path: "/rt", target: null, readOnly: true }]);
+    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null }, "/rt", "/sk")).toEqual([{ path: "/rt", target: null, readOnly: true }, ...skills]);
+  });
+
+  it("refuses an extra that targets the skills folders", () => {
+    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.claude/skills" }])).toThrow(/where the sandbox's skills are mounted/);
   });
 });
 
@@ -326,6 +345,37 @@ describe("mount verification with paths in the sandbox", () => {
         requested,
       ),
     ).toEqual(["/lone is mounted at /lone", "/libs is mounted writable"]);
+  });
+
+  it("matches a folder asked at two targets by path and target, each with its mode", () => {
+    const requested = [
+      { path: "/rt", readOnly: true },
+      { path: "/sk", target: "/home/agent/.claude/skills", readOnly: true },
+      { path: "/sk", target: "/home/agent/.agents/skills", readOnly: true },
+    ];
+    const rt = { host_path: "/rt", container_target: "/rt", read_only: true };
+    const claude = { host_path: "/sk", container_target: "/home/agent/.claude/skills", read_only: true };
+    const agents = { host_path: "/sk", container_target: "/home/agent/.agents/skills", read_only: true };
+    expect(mountProblems([rt, claude, agents], requested)).toEqual([]);
+    // One of the two missing.
+    expect(mountProblems([rt, claude], requested)).toEqual(["/sk is not mounted at /home/agent/.agents/skills"]);
+    // Neither.
+    expect(mountProblems([rt], requested)).toEqual(["/sk is not mounted"]);
+    // One writable: its mode, at its target, and writable where it was not asked to be.
+    expect(mountProblems([rt, claude, { ...agents, read_only: false }], requested)).toEqual([
+      "/sk is mounted writable at /home/agent/.agents/skills",
+      "/sk is mounted writable",
+    ]);
+    // A third, unasked target (sbx mangling one), and the asked one missing.
+    expect(mountProblems([rt, claude, { ...agents, container_target: "/home/agent/.agents/skills.0" }], requested)).toEqual([
+      "/sk is mounted at /home/agent/.agents/skills.0",
+    ]);
+    // sbx's own store at a skills path (`--skills off` ignored) is caught, read-only or not.
+    expect(mountProblems([rt, claude, agents, { host_path: "/store", container_target: "/home/agent/.claude/skills", read_only: true }], requested)).toEqual([
+      "/store is mounted at /home/agent/.claude/skills, where /sk was asked",
+    ]);
+    // Elsewhere and read-only, it passes (as the clone's source does).
+    expect(mountProblems([rt, claude, agents, { host_path: "/store", container_target: "/run/sandbox/source", read_only: true }], requested)).toEqual([]);
   });
 });
 

@@ -31,7 +31,8 @@ function recordFile(paths: HostPaths, name: string): string {
 /**
  * A record as written by an earlier version. Before the host front, `kube` was the front itself
  * (port, placeholder, rule): its port and rule are the front's now, and its key file is read where it
- * was (`kubernetes.ts`). Before per-agent access, `access` is worked out from the rest.
+ * was (`kubernetes.ts`). Before per-agent access, `access` is worked out from the rest. Before the
+ * wanted MCP set had its own field, `mcp` was what the gateway had: it is both now (`mcpLoaded`).
  */
 export function upgradeRecord(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
@@ -47,6 +48,8 @@ export function upgradeRecord(raw: unknown): unknown {
   if (record.access === undefined && record.state !== "provisioning") {
     record = { ...record, access: derivedAccess(record as Parameters<typeof derivedAccess>[0]) };
   }
+  // Before the wanted set had its own field, `mcp` was what the gateway had.
+  if (record.mcpLoaded === undefined && Array.isArray(record.mcp)) record = { ...record, mcpLoaded: record.mcp };
   return record;
 }
 

@@ -36,9 +36,10 @@ export const sandboxSettingsSchema = z.object({
    */
   hostNetwork: z.record(z.string(), z.array(z.string().regex(NETWORK_RULE))).default({}),
   /**
-   * Sandbox hosts: the MCP servers each repository's sandboxes load, keyed like `hostNetwork`, by
-   * name in the sandbox-host instance's registry (`hosts.mcp-add`). A new sandbox gets them as its
-   * fixed set; a change reaches existing ones through sbx's gateway (`sbx mcp load/unload`).
+   * Sandbox hosts: each repository's MCP pre-selection, keyed like `hostNetwork`, by name in the
+   * sandbox-host instance's registry (`hosts.mcp-add`): the last whole choice made for one of its
+   * sandboxes. A new sandbox created without servers given reads it once, keeping the registered
+   * ones; sandboxes already made keep their own (`record.mcp`).
    */
   hostMcp: z.record(z.string(), z.array(z.string().regex(MCP_NAME_PATTERN))).default({}),
   /**

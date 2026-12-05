@@ -5,13 +5,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
+import { GUEST_SKILL_DIRS } from "../shared/workspace";
+import { addSkills, syncSkills } from "../server/hosts/skills";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
 import { cancelDockerSignIn, dockerSignInView, loginEnv, sbxLoginSpawner, startDockerSignIn, SIGN_IN_TIMEOUT_MS } from "../server/hosts/docker-signin";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "../server/hosts/secrets";
-import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, staticMcp } from "../server/hosts/mcp";
+import { addHostMcp, applyHostMcp, instanceEnv, listHostMcp, mcpApplyError, reconcileMcp, removeHostMcp, setHostMcp, staticMcp } from "../server/hosts/mcp";
 import {
   applyInstanceSettings,
   DockerSignInNeeded,
@@ -45,7 +47,7 @@ import {
   type HostDeps,
   type HostsApi,
 } from "../server/hosts/provision";
-import { hostName, isHostName, listRecords, readRecord, writeRecord } from "../server/hosts/records";
+import { hostName, isHostName, listRecords, readRecord, updateRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { HostFronts } from "../server/hosts/kubernetes";
 import type { KubernetesSettings } from "../shared/settings";
@@ -114,6 +116,8 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     gatewayBaseUrl: null,
     gatewayRule: null,
     mcp: [],
+    mcpLoaded: [],
+    skills: null,
     ports: [],
     state: "active",
     step: null,
@@ -681,53 +685,79 @@ describe("MCP", () => {
     expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
   });
 
-  it("unloads what the repository dropped, loads what it added, and records each step", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["old", "keep"] }));
-    const changed = await applyHostMcp(run, paths, "paseo-host-a-000000aa", ["keep", "new"]);
+  const A = "paseo-host-a-000000aa";
+
+  it("brings the gateway to what the sandbox wants, recording each step in mcpLoaded", async () => {
+    writeRecord(paths, record({ name: A, mcp: ["keep", "new"], mcpLoaded: ["old", "keep"] }));
+    const changed = await applyHostMcp(run, paths, A);
     expect(changed).toEqual({ loaded: ["new"], unloaded: ["old"] });
     expect(calls).toEqual([
-      ["mcp", "unload", "old", "--sandbox", "paseo-host-a-000000aa"],
-      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "unload", "old", "--sandbox", A],
+      ["mcp", "load", "new", "--sandbox", A],
     ]);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["keep", "new"]);
+    expect(readRecord(paths, A)).toMatchObject({ mcp: ["keep", "new"], mcpLoaded: ["keep", "new"] });
   });
 
-  it("keeps what was done when a load fails, shows why, and the next change retries it", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["old"] }));
-    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b" }));
+  it("keeps what was done when a load fails, shows why, and retries only unsettled hosts at plugin start", async () => {
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["new"], mcpLoaded: ["old"] }));
+    writeRecord(paths, record({ name: "paseo-host-b-000000bb", source: "/src/b", mcp: ["b"], mcpLoaded: ["b"] }));
     results["mcp load new"] = { code: 1, stdout: "", stderr: 'error: MCP server "new" is not registered' };
-    const servers = (source: string) => (source === "dir:/src/a" ? ["new"] : ["b"]);
-    await reconcileMcp({ paths, run }, servers, new Set(["dir:/src/a"]));
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
-    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/not registered/);
+    await reconcileMcp({ paths, run });
+    expect(readRecord(paths, A)).toMatchObject({ mcp: ["new"], mcpLoaded: [] });
+    expect(mcpApplyError(A)).toMatch(/not registered/);
+    // The settled host is left alone.
+    expect(calls.every((args) => args[4] === A)).toBe(true);
     delete results["mcp load new"];
     calls.length = 0;
-    await reconcileMcp({ paths, run }, servers, new Set(["dir:/src/b"]));
-    expect(calls).toEqual([
-      ["mcp", "load", "new", "--sandbox", "paseo-host-a-000000aa"],
-      ["mcp", "load", "b", "--sandbox", "paseo-host-b-000000bb"],
-    ]);
-    expect(mcpApplyError("paseo-host-a-000000aa")).toBeNull();
+    await reconcileMcp({ paths, run });
+    expect(calls).toEqual([["mcp", "load", "new", "--sandbox", A]]);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["new"]);
+    expect(mcpApplyError(A)).toBeNull();
+    calls.length = 0;
+    await reconcileMcp({ paths, run });
+    expect(calls).toEqual([]);
   });
 
   it("takes an unload of a server the sandbox no longer has as done, and skips hosts without a sandbox", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["gone"], state: "stopped" }));
-    writeRecord(paths, record({ name: "paseo-host-c-000000cc", mcp: ["gone"], state: "failed" }));
+    writeRecord(paths, record({ name: A, mcp: [], mcpLoaded: ["gone"], state: "stopped" }));
+    writeRecord(paths, record({ name: "paseo-host-c-000000cc", mcp: [], mcpLoaded: ["gone"], state: "failed" }));
     results["mcp unload gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not loaded' };
-    await reconcileMcp({ paths, run }, () => []);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
-    expect(calls.map((args) => args[4])).toEqual(["paseo-host-a-000000aa"]);
+    await reconcileMcp({ paths, run });
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual([]);
+    expect(calls.map((args) => args[4])).toEqual([A]);
   });
 
-  it("removes a server only once no repository turns it on, unloading leftovers first", async () => {
+  it("chooses a sandbox's servers: registered ones only, recorded, then applied live", async () => {
+    results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }, { name: "deepwiki", status: "ready" }]));
+    writeRecord(paths, record({ name: A, mcp: ["deepwiki"], mcpLoaded: ["deepwiki"] }));
+    await expect(setHostMcp({ paths, run }, A, ["deepwiki", "nope"])).rejects.toThrow(/not registered: nope/);
+    expect(readRecord(paths, A)?.mcp).toEqual(["deepwiki"]);
+    expect(await setHostMcp({ paths, run }, A, ["exa", "exa"])).toEqual({ wanted: ["exa"], loaded: ["exa"], applyError: null });
+    expect(calls.filter((args) => args[1] !== "ls")).toEqual([
+      ["mcp", "unload", "deepwiki", "--sandbox", A],
+      ["mcp", "load", "exa", "--sandbox", A],
+    ]);
+    // A refusal is kept and returned: the choice stays recorded for the retry.
+    results["mcp load deepwiki"] = { code: 1, stdout: "", stderr: "error: gateway down" };
+    expect(await setHostMcp({ paths, run }, A, ["exa", "deepwiki"])).toEqual({ wanted: ["exa", "deepwiki"], loaded: ["exa"], applyError: expect.stringMatching(/gateway down/) });
+    // Nothing for a host being made.
+    writeRecord(paths, record({ name: "paseo-host-p-0000aaff", state: "provisioning" }));
+    await expect(setHostMcp({ paths, run }, "paseo-host-p-0000aaff", [])).rejects.toThrow(/provisioning/);
+  });
+
+  it("refuses to remove a server a sandbox is to have, naming it, and needs no repository's list", async () => {
     results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
-    await expect(removeHostMcp({ paths, run }, "exa", { "dir:/src/a": ["exa"] })).rejects.toThrow(/still turned on for \/src\/a/);
-    expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
-    await removeHostMcp({ paths, run }, "exa", { "dir:/src/a": [] });
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"] }));
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/turned on for a\/main \(paseo-host-a-000000aa\)/);
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"], state: "failed" }));
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/which is failed: remove or recreate it/);
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["exa"], mcpLoaded: ["exa"] }));
+    expect(calls.some((args) => args[1] === "rm" || args[1] === "unload")).toBe(false);
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: [], mcpLoaded: ["exa"] }));
+    await removeHostMcp({ paths, run }, "exa");
     expect(calls.slice(-3)).toEqual([
-      ["mcp", "unload", "exa", "--sandbox", "paseo-host-a-000000aa"],
+      ["mcp", "unload", "exa", "--sandbox", A],
       ["secret", "ls", "--json"],
       ["mcp", "rm", "exa", "--force"],
     ]);
@@ -736,21 +766,21 @@ describe("MCP", () => {
   it("keeps a server registered when its secrets cannot be listed or removed, so Remove again finishes", async () => {
     results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
     results["secret ls --json"] = { code: 1, stdout: "", stderr: "error: store locked" };
-    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/store locked/);
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [{ scope: "global", name: "mcp:exa:api-key" }] }));
     results["secret rm mcp:exa:api-key"] = { code: 1, stdout: "", stderr: "error: store locked" };
-    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/store locked/);
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/store locked/);
     expect(calls.some((args) => args[0] === "mcp" && args[1] === "rm")).toBe(false);
   });
 
-  it("removes a server whose leftover unload went through even when another server of the repository is refused", async () => {
+  it("removes a server whose leftover unload went through even when another server of that sandbox is refused", async () => {
     results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
     results["secret ls --json"] = ok(JSON.stringify({ secrets: [] }));
     results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
-    await removeHostMcp({ paths, run }, "exa", { "dir:/src/a": ["gone"] });
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: ["gone"], mcpLoaded: ["exa"] }));
+    await removeHostMcp({ paths, run }, "exa");
     expect(calls).toContainEqual(["mcp", "rm", "exa", "--force"]);
-    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
+    expect(mcpApplyError(A)).toMatch(/gone/);
   });
 
   it("removes a server's API key and the other secrets sbx keeps for it, and no one else's", async () => {
@@ -763,7 +793,7 @@ describe("MCP", () => {
         { scope: "global", type: "service", name: "github" },
       ],
     }));
-    await removeHostMcp({ paths, run }, "exa", {});
+    await removeHostMcp({ paths, run }, "exa");
     expect(calls.filter((args) => args[1] === "rm")).toEqual([
       ["secret", "rm", "mcp:exa:api-key", "-f"],
       ["secret", "rm", "mcp:exa:api-key:endpoint", "-f"],
@@ -772,27 +802,28 @@ describe("MCP", () => {
   });
 
   it("loads the others when sbx refuses one, and reports the refusal", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa" }));
+    writeRecord(paths, record({ name: A, mcp: ["exa", "gone", "zed"] }));
     results["mcp load gone"] = { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' };
-    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa", "gone", "zed"])).rejects.toThrow(/gone/);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "zed"]);
-    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/gone/);
+    await expect(applyHostMcp(run, paths, A)).rejects.toThrow(/gone/);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["exa", "zed"]);
+    expect(mcpApplyError(A)).toMatch(/gone/);
   });
 
   it("keeps a server sbx no longer registers when its unload is refused: it may still be in the gateway", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    writeRecord(paths, record({ name: A, mcp: [], mcpLoaded: ["exa"] }));
     results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
-    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/not registered/);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+    await expect(applyHostMcp(run, paths, A)).rejects.toThrow(/not registered/);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["exa"]);
   });
 
-  it("does not remove a server from sbx while a sandbox could not unload it", async () => {
+  it("does not remove a server from sbx while a sandbox could not unload it, naming it", async () => {
     results["mcp ls"] = ok(JSON.stringify([{ name: "exa", status: "ready" }]));
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", source: "/src/a", mcp: ["exa"] }));
+    writeRecord(paths, record({ name: A, source: "/src/a", mcp: [], mcpLoaded: ["exa"] }));
     results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
-    await expect(removeHostMcp({ paths, run }, "exa", {})).rejects.toThrow(/docker socket/);
+    await expect(removeHostMcp({ paths, run }, "exa")).rejects.toThrow(/still loaded in a\/main \(paseo-host-a-000000aa\)/);
     expect(calls.some((args) => args[1] === "rm")).toBe(false);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["exa"]);
+    expect(mcpApplyError(A)).toMatch(/docker socket/);
   });
 
   it("refuses a multi-line API key before calling sbx", async () => {
@@ -801,24 +832,24 @@ describe("MCP", () => {
     expect(calls.some((args) => args[1] === "add" || args[0] === "secret")).toBe(false);
   });
 
-  it("loads what the repository turned on even when an unload is refused", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+  it("loads what the sandbox wants even when an unload is refused", async () => {
+    writeRecord(paths, record({ name: A, mcp: ["deepwiki"], mcpLoaded: ["exa"] }));
     results["mcp unload exa"] = { code: 1, stdout: "", stderr: 'error: MCP server "exa" is not registered' };
-    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", ["deepwiki"])).rejects.toThrow(/not registered/);
-    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", "paseo-host-a-000000aa"]);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa", "deepwiki"]);
+    await expect(applyHostMcp(run, paths, A)).rejects.toThrow(/not registered/);
+    expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", A]);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["exa", "deepwiki"]);
   });
 
   it("takes only sbx's own answer for a server the sandbox lacks as an unload done", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["exa"] }));
+    writeRecord(paths, record({ name: A, mcp: [], mcpLoaded: ["exa"] }));
     results["mcp unload exa"] = { code: 1, stdout: "", stderr: "error: docker socket not found" };
-    await expect(applyHostMcp(run, paths, "paseo-host-a-000000aa", [])).rejects.toThrow(/docker socket not found/);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual(["exa"]);
-    expect(mcpApplyError("paseo-host-a-000000aa")).toMatch(/docker socket/);
+    await expect(applyHostMcp(run, paths, A)).rejects.toThrow(/docker socket not found/);
+    expect(readRecord(paths, A)?.mcpLoaded).toEqual(["exa"]);
+    expect(mcpApplyError(A)).toMatch(/docker socket/);
   });
 
   it("applies one change at a time to a sandbox, each from the record the last one left", async () => {
-    writeRecord(paths, record({ name: "paseo-host-a-000000aa", mcp: ["deepwiki"] }));
+    writeRecord(paths, record({ name: A, mcp: ["exa"], mcpLoaded: ["deepwiki"] }));
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     run = async (args) => {
@@ -826,13 +857,25 @@ describe("MCP", () => {
       if (args[1] === "load" && args[2] === "exa") await held;
       return ok();
     };
-    const first = applyHostMcp(run, paths, "paseo-host-a-000000aa", ["exa"]);
-    const second = applyHostMcp(run, paths, "paseo-host-a-000000aa", []);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const first = applyHostMcp(run, paths, A);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    updateRecord(paths, A, { mcp: [] });
+    const second = applyHostMcp(run, paths, A);
+    await new Promise((resolve) => setTimeout(resolve, 10));
     release();
     await Promise.all([first, second]);
     expect(calls.map((args) => `${args[1]} ${args[2]}`)).toEqual(["unload deepwiki", "load exa", "unload exa"]);
-    expect(readRecord(paths, "paseo-host-a-000000aa")?.mcp).toEqual([]);
+    expect(readRecord(paths, A)).toMatchObject({ mcp: [], mcpLoaded: [] });
+  });
+
+  it("migrates a record from before mcpLoaded: what it had loaded is its mcp", () => {
+    writeRecord(paths, record({ name: A, mcp: ["exa"] }));
+    const file = join(paths.recordsDir, `${A}.json`);
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    delete raw.mcpLoaded;
+    delete raw.skills;
+    writeFileSync(file, JSON.stringify(raw));
+    expect(readRecord(paths, A)).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"], skills: null });
   });
 
   it("still lists every server when sbx cannot describe one", async () => {
@@ -1388,6 +1431,10 @@ describe("provisioning", () => {
   const repoKey = () => `git:${realpathSync(join(repo, ".git"))}`;
   let calls: string[][];
   let inspectMounts: object[];
+  /** Whether `sbx inspect` shows the sandbox's skills folder at both skills paths, as asked. */
+  let skillsMounted: boolean;
+  /** The skills library `sbx skills ls --json` prints: its store and skills. */
+  let library: { store: string; skills: string[] };
   let hostsApi: HostsApi & { added: unknown[]; removed: string[]; status: string; registered: boolean; workspaceCreates: unknown[] };
   let rmResult: SbxResult;
   let createHangs: boolean;
@@ -1410,6 +1457,9 @@ describe("provisioning", () => {
     writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
     calls = [];
     inspectMounts = [];
+    skillsMounted = true;
+    library = { store: join(root, "store"), skills: [] };
+    mkdirSync(library.store, { recursive: true });
     rmResult = ok();
     createHangs = false;
     // sbx 0.54 sets each declared credential's mode, `none` without one.
@@ -1434,7 +1484,12 @@ describe("provisioning", () => {
       }
       if (args[0] === "settings") return ok("false");
       if (args[0] === "mcp" && args[1] === "ls") return ok(JSON.stringify(["deepwiki", "exa"].map((name) => ({ name, status: "ready" }))));
-      if (args[0] === "inspect") return ok(JSON.stringify({ host_mounts: inspectMounts }));
+      if (args[0] === "inspect") {
+        const skills = join(paths.root, "skills", args[1]);
+        const own = skillsMounted ? GUEST_SKILL_DIRS.map((dir) => ({ host_path: skills, container_target: dir, read_only: true })) : [];
+        return ok(JSON.stringify({ host_mounts: [...inspectMounts, ...own] }));
+      }
+      if (args[0] === "skills" && args[1] === "ls") return ok(JSON.stringify(library));
       if (args[0] === "secret") return ok("Generated placeholder:  sbx-cs-PH1");
       if (args[0] === "exec" && args.at(-1)?.startsWith("cat ")) return ok("abcdefghijklmnopqrstuv\n");
       if (args[0] === "rm") return rmResult;
@@ -1503,6 +1558,27 @@ describe("provisioning", () => {
     return calls.find((args) => args[0] === "create")![3];
   }
 
+  /** `sbx create`'s arguments up to the sandbox's skills folder, which ends them, read-only at both skills paths. */
+  function beforeSkills(create: string[]): string[] {
+    const skills = join(paths.root, "skills", create[create.indexOf("--name") + 1]);
+    expect(create.slice(-2)).toEqual(GUEST_SKILL_DIRS.map((dir) => `${skills}:${dir}:ro`));
+    expect(create[create.indexOf("--skills") + 1]).toBe("off");
+    return create.slice(0, -2);
+  }
+
+  /** Puts a skill in the library's store, with one file. */
+  function librarySkill(skill: string, body = `# ${skill}\n`): void {
+    mkdirSync(join(library.store, skill), { recursive: true });
+    writeFileSync(join(library.store, skill, "SKILL.md"), body);
+    if (!library.skills.includes(skill)) library.skills.push(skill);
+  }
+
+  /** What a host's own skills folder holds. */
+  function copied(name: string): string[] {
+    const dir = join(paths.root, "skills", name);
+    return existsSync(dir) ? readdirSync(dir).sort() : [];
+  }
+
   it("refuses to create or recreate with an sbx older than the plugin's minimum, before anything is made", async () => {
     const base = deps.run;
     deps.run = async (args, options) => (args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : base(args, options));
@@ -1526,7 +1602,7 @@ describe("provisioning", () => {
     expect(create).toEqual(
       expect.arrayContaining(["--clone", "--static-mcp", "none", "-p", "127.0.0.1:41234:6767", "--memory", "2048m"]),
     );
-    expect(create.slice(-3)).toEqual([WORKLOAD.ref, join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
+    expect(beforeSkills(create).slice(-3)).toEqual([WORKLOAD.ref, join(paths.stagingDir, name, "app"), `${paths.paseoRuntime}:ro`]);
     // Claude when no agent was chosen, with the gateway as its credential: no Anthropic binding.
     expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref]);
     expect(existsSync(bindingsFile(paths))).toBe(false);
@@ -1949,6 +2025,39 @@ describe("provisioning", () => {
     expect(listRecords(paths)).toEqual([]);
   });
 
+  it("refreshes a host's skills at Start and plugin start without waiting for the library, and Remove takes its folder", async () => {
+    librarySkill("one", "v1");
+    const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
+    mkdirSync(staging, { recursive: true });
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", state: "stopped", skills: ["one"] }));
+    const copy = () => readFileSync(join(paths.root, "skills", "paseo-host-app-0123abcd", "one", "SKILL.md"), "utf8");
+    await startHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    // Queued behind the refresh Start set off.
+    await syncSkills(deps, "paseo-host-app-0123abcd");
+    expect(copy()).toBe("v1");
+    librarySkill("one", "v2");
+    await bringUpHosts(deps);
+    await syncSkills(deps, "paseo-host-app-0123abcd");
+    expect(copy()).toBe("v2");
+    // A library change under way (a slow `sbx skills add`) does not hold Start.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const run = deps.run;
+    deps.run = async (args, options) => (args[0] === "skills" && args[1] === "add" ? (await held, ok()) : run(args, options));
+    const adding = addSkills(deps, { repository: "owner/repo" });
+    await stopHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).resolves.toMatchObject({ state: "active" });
+    release();
+    await adding;
+    deps.run = run;
+    // A skill the library lost does not keep the host down: its last copy stays.
+    library = { store: library.store, skills: ["gone"] };
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).resolves.toMatchObject({ state: "active" });
+    await syncSkills(deps, "paseo-host-app-0123abcd").catch(() => undefined);
+    await removeHost(deps, hostsApi, "paseo-host-app-0123abcd");
+    expect(existsSync(join(paths.root, "skills", "paseo-host-app-0123abcd"))).toBe(false);
+  });
+
   it("keeps a host it could not remove as failed, for another Remove", async () => {
     const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
     mkdirSync(staging, { recursive: true });
@@ -2060,7 +2169,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings" && args[0] !== "version")).toEqual([]);
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings" && args[0] !== "version" && args[0] !== "skills")).toEqual([]);
     } finally {
       process.env.PATH = path;
     }
@@ -2281,6 +2390,7 @@ exec "${realGit}" "$@"
     writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/other" }));
     deps.run = async (args) => {
       calls.push(args);
+      if (args[0] === "skills") return ok(JSON.stringify(library));
       return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
     };
     const key = repoKey();
@@ -2457,6 +2567,63 @@ exec "${realGit}" "$@"
       expect(gitRun(before.staging!, "show-ref")).toBe(refs);
     });
 
+    it("keeps its own MCP servers and skills, never the repository's list, unless new ones are given", async () => {
+      librarySkill("one");
+      librarySkill("two");
+      deps.mcpServers = async () => ["deepwiki"];
+      const before = await hostWithWork();
+      const created = { record: updateRecord(paths, before.name, { skills: ["one"] }) };
+      deps.mcpServers = async () => ["exa"];
+      calls = [];
+      await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
+      let create = calls.find((args) => args[0] === "create")!;
+      expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki");
+      expect(readRecord(paths, created.record.name)).toMatchObject({ mcp: ["deepwiki"], mcpLoaded: ["deepwiki"], skills: ["one"] });
+      expect(copied(created.record.name)).toEqual(["one"]);
+      calls = [];
+      await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mcp: ["exa"], skills: ["two"] });
+      create = calls.find((args) => args[0] === "create")!;
+      expect(create[create.indexOf("--static-mcp") + 1]).toBe("exa");
+      expect(readRecord(paths, created.record.name)).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"], skills: ["two"] });
+      expect(copied(created.record.name)).toEqual(["two"]);
+      await expect(recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"], mcp: ["nope"] })).rejects.toThrow(/not registered: nope/);
+    });
+
+    it("keeps a choice made in the MCP or Skills tab while Recreate got ready", async () => {
+      librarySkill("one");
+      librarySkill("two");
+      const before = await hostWithWork();
+      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"] });
+      const install = deps.paseoInstall;
+      // While Recreate syncs the Paseo copy, a change lands from the host's tabs.
+      deps.paseoInstall = () => {
+        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"] });
+        return install();
+      };
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(readRecord(paths, before.name)).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"], skills: ["two"] });
+    });
+
+    it("gives a host from before per-sandbox skills every library skill, and refuses when the library cannot be read", async () => {
+      librarySkill("one");
+      librarySkill("two");
+      const before = await hostWithWork();
+      const old = updateRecord(paths, before.name, { skills: null });
+      rmSync(join(paths.root, "skills", before.name), { recursive: true, force: true });
+      daemons.stop.mockClear();
+      const run = deps.run;
+      deps.run = async (args, options) =>
+        args[0] === "skills" ? (calls.push(args), ok("skills: experimental output\n")) : run(args, options);
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/skills library cannot be read.*nothing was changed/);
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy"].includes(args[0]))).toEqual([]);
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(readRecord(paths, before.name)).toEqual(old);
+      deps.run = run;
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(readRecord(paths, before.name)?.skills).toEqual(["one", "two"]);
+      expect(copied(before.name)).toEqual(["one", "two"]);
+    });
+
     it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
       const before = await hostWithWork();
       credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\n";
@@ -2469,7 +2636,7 @@ exec "${realGit}" "$@"
       const create = calls.find((args) => args[0] === "create")!;
       expect(create).toEqual(expect.arrayContaining(["--name", before.name, "-p", `127.0.0.1:${before.port}:6767`, "--memory", "4096m", "--cpus", "2"]));
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("codex")!.ref]);
-      expect(create.slice(-3)).toEqual([WORKLOAD.ref, before.staging!, `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(create).slice(-3)).toEqual([WORKLOAD.ref, before.staging!, `${paths.paseoRuntime}:ro`]);
       expect(calls.flat()).not.toContain("sk-test-2");
       expect(hostsApi.removed).toEqual(["hst_1"]);
       expect(hostsApi.added).toHaveLength(1);
@@ -2823,7 +2990,7 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, prepared.name)).toBeNull();
     expect(cancelCreation(prepared.name)).toBe(true);
     await expect(creation).rejects.toThrow(/Cancelled/);
-    expect(calls.filter((args) => args[0] !== "settings" && args[0] !== "version")).toEqual([]);
+    expect(calls.filter((args) => args[0] !== "settings" && args[0] !== "version" && args[0] !== "skills")).toEqual([]);
     secure();
     await starting;
     expect(started).toBe(true);
@@ -2861,24 +3028,32 @@ exec "${realGit}" "$@"
     const name = nameOf();
     const create = calls.find((args) => args[0] === "create")!;
     expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki,exa");
-    expect(readRecord(paths, name)?.mcp).toEqual(["deepwiki", "exa"]);
+    expect(readRecord(paths, name)).toMatchObject({ mcp: ["deepwiki", "exa"], mcpLoaded: ["deepwiki", "exa"] });
     expect(calls.some((args) => args[0] === "mcp" && args[1] !== "ls")).toBe(false);
   });
 
-  it("leaves a server sbx no longer knows out of the fixed set, and shows why after creation", async () => {
+  it("keeps only the registered servers of the repository's pre-selection", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     deps.mcpServers = async () => ["deepwiki", "gone"];
-    const run = deps.run;
-    deps.run = async (args, options) =>
-      args[1] === "load" && args[2] === "gone"
-        ? (calls.push(args), { code: 1, stdout: "", stderr: 'error: MCP server "gone" is not registered' })
-        : run(args, options);
     await createHost(deps, hostsApi, { source: repo });
     const name = nameOf();
     const create = calls.find((args) => args[0] === "create")!;
     expect(create[create.indexOf("--static-mcp") + 1]).toBe("deepwiki");
-    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
-    expect(mcpApplyError(name)).toMatch(/gone/);
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"], mcpLoaded: ["deepwiki"] });
+    expect(calls.some((args) => args[1] === "load")).toBe(false);
+    expect(mcpApplyError(name)).toBeNull();
+  });
+
+  it("takes the servers given over the pre-selection, and refuses one not registered before anything is made", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    deps.mcpServers = async () => ["deepwiki"];
+    await expect(createHost(deps, hostsApi, { source: repo, mcp: ["exa", "nope"] })).rejects.toThrow(/not registered: nope/);
+    expect(calls.some((args) => args[0] === "create")).toBe(false);
+    expect(listRecords(paths)).toEqual([]);
+    await createHost(deps, hostsApi, { source: repo, mcp: ["exa"] });
+    const create = calls.find((args) => args[0] === "create")!;
+    expect(create[create.indexOf("--static-mcp") + 1]).toBe("exa");
+    expect(readRecord(paths, nameOf())).toMatchObject({ mcp: ["exa"], mcpLoaded: ["exa"] });
   });
 
   it("creates the sandbox with no fixed set when sbx cannot list its servers, and tries them after", async () => {
@@ -2892,18 +3067,50 @@ exec "${realGit}" "$@"
     const create = calls.find((args) => args[0] === "create")!;
     expect(create[create.indexOf("--static-mcp") + 1]).toBe("none");
     expect(calls).toContainEqual(["mcp", "load", "deepwiki", "--sandbox", name]);
-    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"] });
+    expect(readRecord(paths, name)).toMatchObject({ state: "active", mcp: ["deepwiki"], mcpLoaded: ["deepwiki"] });
   });
 
-  it("catches up with MCP servers changed while the host was being created", async () => {
+  it("gives a new sandbox the skills given, or every skill of the library, copied into its own folder", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    librarySkill("one");
+    librarySkill("two");
+    await expect(createHost(deps, hostsApi, { source: repo, skills: ["one", "nope"] })).rejects.toThrow(/not in the skills library: nope/);
+    expect(calls.some((args) => args[0] === "create")).toBe(false);
+    const chosen = await createHost(deps, hostsApi, { source: repo, skills: ["two"] });
+    expect(chosen.record.skills).toEqual(["two"]);
+    expect(copied(chosen.record.name)).toEqual(["two"]);
+    expect(readFileSync(join(paths.root, "skills", chosen.record.name, "two", "SKILL.md"), "utf8")).toBe("# two\n");
+    const all = await createHost(deps, hostsApi, { source: repo });
+    expect(all.record.skills).toEqual(["one", "two"]);
+    expect(copied(all.record.name)).toEqual(["one", "two"]);
+  });
+
+  it("refuses a creation without skills given when the library cannot be read, before anything is made", async () => {
+    const run = deps.run;
+    deps.run = async (args, options) => (args[0] === "skills" ? (calls.push(args), ok("not json")) : run(args, options));
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/skills library cannot be read.*none of its skills/);
+    expect(calls.some((args) => args[0] === "create")).toBe(false);
+    expect(listRecords(paths)).toEqual([]);
+  });
+
+  it("removes a failed creation's skills folder with the rest", async () => {
+    librarySkill("one");
+    // sbx shows nothing at the skills paths: the mount check fails the creation.
+    skillsMounted = false;
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/skills\/paseo-host-app-[0-9a-f]+ is not mounted/);
+    expect(existsSync(join(paths.root, "skills", nameOf()))).toBe(false);
+    expect(readRecord(paths, nameOf())).toBeNull();
+  });
+
+  it("resolves the repository's pre-selection once: a change to it while the host is made does not reach the host", async () => {
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
     const reads: string[][] = [["deepwiki"], ["exa"]];
     deps.mcpServers = async () => reads.shift() ?? ["exa"];
     const created = await createHost(deps, hostsApi, { source: repo });
-    const name = nameOf();
-    expect(calls).toContainEqual(["mcp", "unload", "deepwiki", "--sandbox", name]);
-    expect(calls).toContainEqual(["mcp", "load", "exa", "--sandbox", name]);
-    expect(created.record.mcp).toEqual(["exa"]);
+    expect(reads).toEqual([["exa"]]);
+    expect(calls.some((args) => args[1] === "load" || args[1] === "unload")).toBe(false);
+    expect(created.record).toMatchObject({ mcp: ["deepwiki"], mcpLoaded: ["deepwiki"] });
   });
 
   it("catches up with rules changed while the host was being created", async () => {
@@ -2971,7 +3178,6 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
-      async () => ({}),
     );
     await startHostRuntime(deps);
     expect(daemons.start).not.toHaveBeenCalled();
@@ -3054,7 +3260,6 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
-      async () => ({}),
     );
     await startHostRuntime(deps);
     void handlers.get("hosts.docker-sign-in")!({}, {});
@@ -3074,7 +3279,6 @@ exec "${realGit}" "$@"
       deps,
       new HostObserver(deps, async () => 30),
       () => login as never,
-      async () => ({}),
     );
     void handlers.get("hosts.docker-sign-in")!({}, {});
     // What the plugin's unload does.
@@ -3096,7 +3300,6 @@ exec "${realGit}" "$@"
       () => {
         throw new Error("not in this test");
       },
-      async () => ({}),
     );
     const listed = (await handlers.get("hosts.agent-credentials")!({}, {})) as { agents: Array<{ id: string; modes: unknown[]; defaultMode: string | null }> };
     expect(listed).toMatchObject({
@@ -3155,7 +3358,6 @@ exec "${realGit}" "$@"
       () => {
         throw new Error("not in this test");
       },
-      async () => ({}),
     );
     const publish = handlers.get("hosts.port-publish")!;
     const refused = (await publish({ name: "paseo-host-a-0000000a", sandboxPort: 3000, hostPort: 41002 }, {})) as { status: string; error: string };
@@ -3183,7 +3385,6 @@ exec "${realGit}" "$@"
       () => {
         throw new Error("not in this test");
       },
-      async () => ({}),
     );
     expect(handled).toEqual([
       "operation.get",
@@ -3213,6 +3414,14 @@ exec "${realGit}" "$@"
       "hosts.mcp",
       "hosts.mcp-add",
       "hosts.mcp-remove",
+      "hosts.mcp-set",
+      "hosts.skills-library",
+      "hosts.skills-add",
+      "hosts.skills-import",
+      "hosts.skills-update",
+      "hosts.skills-remove",
+      "hosts.host-skills",
+      "hosts.skills-set",
       "hosts.secrets",
       "hosts.secret-set",
       "hosts.secret-remove",
@@ -3245,7 +3454,7 @@ exec "${realGit}" "$@"
       });
       const name = created.record.name;
       expect(createArgs()).not.toContain("--clone");
-      expect(createArgs().slice(-5)).toEqual([WORKLOAD.ref, multi, `${libs}:ro`, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-5)).toEqual([WORKLOAD.ref, multi, `${libs}:ro`, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
       expect(created.uncommitted).toBe(0);
       expect(created.record).toMatchObject({
         mode: "direct",
@@ -3284,7 +3493,7 @@ exec "${realGit}" "$@"
       gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
       inspectMounts = [own(worktree), own(join(lone, ".git")), runtimeMount()];
       const created = await createHost(deps, hostsApi, { source: worktree, mode: "direct" });
-      expect(createArgs().slice(-3)).toEqual([worktree, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-3)).toEqual([worktree, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
       expect(created.record).toMatchObject({ branch: "wt", gitDir: join(lone, ".git"), staging: null });
       expect(hostsApi.added).toMatchObject([{ label: "sbx · lone-wt/wt" }]);
     });
@@ -3293,7 +3502,7 @@ exec "${realGit}" "$@"
       inspectMounts = [own(libs), runtimeMount()];
       const created = await createHost(deps, hostsApi, { source: repo, mounts: [{ path: libs }] });
       expect(createArgs()).toContain("--clone");
-      expect(createArgs().slice(-3)).toEqual([created.record.staging, libs, `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-3)).toEqual([created.record.staging, libs, `${paths.paseoRuntime}:ro`]);
       expect(created.record).toMatchObject({ mode: "clone", branch: "main", mounts: [{ path: libs, target: null, readOnly: false }] });
     });
 
@@ -3329,7 +3538,7 @@ exec "${realGit}" "$@"
       // A stopped clone-mode VM is started to read its commits; a direct one has none to read.
       expect(calls.some((args) => args[0] === "exec" && args.at(-1) === "true")).toBe(false);
       expect(createArgs()).not.toContain("--clone");
-      expect(createArgs().slice(-3)).toEqual([multi, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-3)).toEqual([multi, `${lone}:/work/lone`, `${paths.paseoRuntime}:ro`]);
       expect(after).toMatchObject({ mode: "direct", state: "active", mounts: [{ path: lone, target: "/work/lone", readOnly: false }] });
 
       // Omitted mounts are the recorded ones, checked again: one that is gone stops it before B or the VM.
@@ -3379,7 +3588,7 @@ exec "${realGit}" "$@"
       calls = [];
       const after = await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
       expect(after.gitDir).toBeNull();
-      expect(createArgs().slice(-2)).toEqual([multi, `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-2)).toEqual([multi, `${paths.paseoRuntime}:ro`]);
       expect(calls.flat()).not.toContain(join(lone, ".git"));
     });
 
@@ -3395,7 +3604,7 @@ exec "${realGit}" "$@"
       // Intact, the recorded path is the one mounted.
       calls = [];
       await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
-      expect(createArgs().slice(-4)).toEqual([worktree, `${lone}:/main`, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
+      expect(beforeSkills(createArgs()).slice(-4)).toEqual([worktree, `${lone}:/main`, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
 
       // The VM, through /main, swaps the git folder for a symlink to another repository's, or the plugin's state.
       const other = makeRepo(join(root, "other"));
@@ -3444,7 +3653,6 @@ exec "${realGit}" "$@"
         () => {
           throw new Error("not in this test");
         },
-        async () => ({}),
       );
       const branches = handlers.get("hosts.branches")!;
       await expect(branches({ source: multi }, {})).rejects.toThrow(/not a git repository/);

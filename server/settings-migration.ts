@@ -101,7 +101,7 @@ function toVersion8(values: Record<string, unknown>): Record<string, unknown> {
 export async function migrateSettings(values: unknown, fromVersion: number): Promise<unknown> {
   if (fromVersion >= 8 || values === null || typeof values !== "object") return values;
   const version4 = fromVersion >= 4 ? (values as Record<string, unknown>) : toVersion4(values);
-  // MCP servers are kept sorted (`useRepositoryMcp`); network rules keep their order.
+  // hostMcp (a repository's pre-selection) is kept sorted, as `useSetHostMcp` saves it; network rules keep their order.
   const version5 = fromVersion >= 5 ? version4 : await toVersion5(version4, new Set(["hostMcp"]));
   const version6 = fromVersion >= 6 ? version5 : toVersion6(version5);
   return toVersion8(version6);

@@ -1174,6 +1174,8 @@ describe("a host's front", () => {
       ...fields,
       kubeAccess,
       mcp: [],
+      mcpLoaded: [],
+      skills: null,
       ports: [],
       state: "active",
       step: null,

@@ -1,5 +1,6 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 import {
   addHostMcpRpc,
   agentCredentialsRpc,
@@ -24,6 +25,7 @@ import {
   publishHostPortRpc,
   recreateHostRpc,
   removeHostMcpRpc,
+  setHostMcpRpc,
   removeHostRpc,
   removeHostSecretRpc,
   setHostSecretRpc,
@@ -323,26 +325,37 @@ export function useRemoveHostMcp() {
 }
 
 /**
- * The MCP servers of a sandbox host's repository (plugin settings, `hostMcp`, by repository key),
- * and a save that replaces them; the server applies them to every sandbox host of that repository.
+ * Turns one MCP server on or off for a sandbox host (`hosts.mcp-set`): the server records the choice
+ * and loads or unloads it in its gateway. Then the sandbox's whole choice becomes its repository's
+ * pre-selection (`hostMcp`), for its next sandbox; both run to the end even if the screen closes.
  */
-export function useRepositoryMcp(repository: string | null) {
-  const settings = useSettings(sandboxSettings);
+export function useSetHostMcp(name: string, wanted: readonly string[] | undefined, repository: string | null) {
+  const set = useRpc(setHostMcpRpc);
   const client = useQueryClient();
-  const servers = settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
-  const save = useMutation({
-    // Applied to the settings of the latest render, not the ones of the click: a change saved
-    // meanwhile (another server turned off while one is being registered) stays.
-    mutationFn: async (change: (current: string[]) => string[]) => {
-      if (settings.status !== "ready" || !repository) throw new Error("settings or the repository are not known yet: try again");
-      const next = change(settings.values.hostMcp[repository] ?? []);
-      const hostMcp = { ...settings.values.hostMcp, [repository]: [...new Set(next)].sort() };
-      if (hostMcp[repository].length === 0) delete hostMcp[repository];
-      await saveSettings(settings, { ...settings.values, hostMcp });
+  const settings = useSettings(sandboxSettings);
+  // The settings of the latest render, read once the sandbox's change is done.
+  const latest = useRef(settings);
+  latest.current = settings;
+  return useMutation({
+    mutationFn: async ({ server, on }: { server: string; on: boolean }) => {
+      if (!wanted) throw new Error("its MCP servers are not known yet: try again");
+      const result = await set({ name, servers: on ? [...new Set([...wanted, server])] : wanted.filter((entry) => entry !== server) });
+      let preselectionError: string | null = null;
+      if (repository) {
+        try {
+          const current = latest.current;
+          if (current.status !== "ready") throw new Error("the settings are not loaded");
+          const hostMcp = { ...current.values.hostMcp, [repository]: [...result.wanted].sort() };
+          if (hostMcp[repository].length === 0) delete hostMcp[repository];
+          await saveSettings(current, { ...current.values, hostMcp });
+        } catch (error) {
+          preselectionError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      return { ...result, preselectionError };
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp"] }),
+    onSettled: () => client.invalidateQueries({ queryKey: ["host-mcp", name] }),
   });
-  return { ready: settings.status === "ready", servers, save };
 }
 
 /** The service secrets that apply to a sandbox host, while its Secrets section is open. */
