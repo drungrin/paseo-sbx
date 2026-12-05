@@ -371,8 +371,9 @@ describe("extra worktrees' git folders", () => {
     expect((await plan([{ path: wt }], { mode: "clone" })).extraGitDirs).toEqual([{ path: join(main, ".git"), readOnly: false }]);
   });
 
-  it("refuses what would hide or split it", async () => {
-    await expect(plan([{ path: wt }, { path: main, readOnly: true }])).rejects.toThrow(`${wt} is a worktree whose repository's git folder ${join(main, ".git")}, mounted with it, overlaps ${main}, where ${main} is mounted read-only`);
+  it("refuses what would hide or split it, and leaves it read-only inside a read-only extra", async () => {
+    // Inside a read-only extra while a writable worktree needs it: left as that extra mounts it, as before.
+    expect((await plan([{ path: wt }, { path: main, readOnly: true }])).extraGitDirs).toEqual([]);
     await expect(plan([{ path: wt }, { path: dir("libs"), target: join(main, ".git", "x") }])).rejects.toThrow(/mounted with it, overlaps .*\.git\/x, where .*libs is mounted/);
   });
 

@@ -72,7 +72,7 @@ export const accessEntrySchema = z.object({
   /**
    * False: what B was given, written from this release on (`accessEntries`). True: worked out for a
    * record from before per-agent access (`derivedAccess`). Missing: written by an earlier release,
-   * which may have kept a worked-out entry as it was.
+   * which may have kept a worked-out entry as it was, or by this one before B is up (`buildSandbox`).
    */
   derived: z.boolean().optional(),
 });

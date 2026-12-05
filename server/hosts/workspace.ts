@@ -273,7 +273,14 @@ function plannedGitDirs(
     if (!dir || dirs.some((other) => other.path === dir)) continue;
     const readOnly = planned.every((other) => worktrees!.get(other.path) !== dir || other.readOnly);
     if (dir === gitDir || (mode === "direct" && isInside(dir, primary))) continue;
-    if (planned.some((other) => other.target === null && isInside(dir, other.path) && (!other.readOnly || readOnly))) continue;
+    const holder = planned.find((other) => other.target === null && isInside(dir, other.path));
+    if (holder && (!holder.readOnly || readOnly)) continue;
+    // Inside an extra mounted read-only while a writable worktree needs it: left out, as before this
+    // was mounted (git in that worktree cannot write), rather than refusing extras that were accepted.
+    if (holder) {
+      console.warn(`[paseo-sbx] ${mount.path}: its repository's git folder ${dir} stays read-only, inside the read-only extra ${holder.path}`);
+      continue;
+    }
     if (mode === "clone" && isInside(dir, primary)) continue;
     const why = (problem: string) => new Error(`${mount.path} is a worktree whose repository's git folder ${dir}, mounted with it, ${problem}`);
     try {
