@@ -53,6 +53,7 @@ import {
 import { cancelDockerSignIn, dockerSignInView, startDockerSignIn, type LoginSpawner } from "./docker-signin";
 import { applyInstanceSettings, dockerSignedIn, requireDockerSignIn, setInstanceReady } from "./instance";
 import { listHostSecrets, removeHostSecret, setHostSecret } from "./secrets";
+import { readSbxVersion } from "./sbx-version";
 import { syncPaseoRuntime } from "./paseo-install";
 import {
   cancelCreation,
@@ -93,10 +94,11 @@ export function registerHostHandlers(
   server.handle(getOperationRpc, ({ id }) => getOperation(id));
   server.handle(dockerStatusRpc, async () => {
     const signIn = dockerSignInView();
+    const sbx = await readSbxVersion(deps.run);
     try {
-      return { signedIn: await dockerSignedIn(deps.run), problem: null, signIn };
+      return { signedIn: await dockerSignedIn(deps.run), problem: null, signIn, sbx };
     } catch (error) {
-      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn };
+      return { signedIn: null, problem: error instanceof Error ? error.message : String(error), signIn, sbx };
     }
   });
   // Signed in, the instance is secured again and the hosts it held back start. A sign-in confirmed

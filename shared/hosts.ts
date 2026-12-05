@@ -308,6 +308,8 @@ export const dockerStatusRpc = defineRpc({
     signedIn: z.boolean().nullable(),
     problem: z.string().nullable(),
     signIn: dockerSignInViewSchema.nullable(),
+    /** The sbx on this host's PATH, against the versions this release was validated with (`shared/sbx-version.ts`). */
+    sbx: z.object({ version: z.string().nullable(), state: z.enum(["validated", "unvalidated", "unsupported", "unknown"]) }),
   }),
 });
 

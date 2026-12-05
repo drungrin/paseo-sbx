@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
+import { requireSbxVersion } from "./sbx-version";
 
 export interface PolicyRule {
   id: string;
@@ -187,13 +188,15 @@ export function setInstanceReady(work: Promise<unknown>, again: (() => Promise<u
 }
 
 /**
- * Brings the sandbox-host instance to deny-by-default before anything is created in it: once plugin
+ * Brings the sandbox-host instance to deny-by-default before anything is created in it (and refuses
+ * an sbx older than the plugin's minimum): once plugin
  * start has kept the user's SSH agent and browser out of the VMs (`applyInstanceSettings`), a new instance has no global
  * network policy, so it is initialized deny-all; an instance that has a global allow (or no global
  * deny) is refused, since every sandbox would inherit it.
  */
 export async function ensureInstance(run: SbxRunner): Promise<void> {
   await instanceReady();
+  await requireSbxVersion(run);
   let result = await run(["policy", "ls", "--json"], { timeoutMs: 120_000 });
   if (result.code !== 0 && NOT_INITIALIZED.test(result.stderr + result.stdout)) {
     await sbxOk(run, ["policy", "init", "deny-all"], "sbx policy init deny-all", { timeoutMs: 120_000 });

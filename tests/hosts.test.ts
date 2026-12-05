@@ -215,6 +215,16 @@ describe("instance policy", () => {
       ],
     });
 
+  it("refuses an sbx older than the minimum before touching the instance's policy", async () => {
+    const calls: string[][] = [];
+    const run: SbxRunner = async (args) => {
+      calls.push(args);
+      return args[0] === "version" ? ok("sbx version v0.54.1 4bec4a5 (build 1)\n") : ok(rules());
+    };
+    await expect(ensureInstance(run)).rejects.toThrow(/needs sbx 0\.55\.0 or later; this host has 0\.54\.1/);
+    expect(calls).toEqual([["version"]]);
+  });
+
   it("initializes a new instance deny-all", async () => {
     const calls: string[][] = [];
     let initialized = false;
@@ -228,7 +238,7 @@ describe("instance policy", () => {
       return initialized ? ok(rules()) : { code: 1, stdout: "", stderr: "error: global network policy has not been initialized" };
     };
     await ensureInstance(run);
-    expect(calls.map((args) => args.join(" "))).toEqual(["policy ls --json", "policy init deny-all", "policy ls --json"]);
+    expect(calls.map((args) => args.join(" "))).toEqual(["version", "policy ls --json", "policy init deny-all", "policy ls --json"]);
   });
 
   /** An sbx whose settings remember what was set, with a few failures on demand. */
@@ -1847,7 +1857,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings")).toEqual([]);
+      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings" && args[0] !== "version")).toEqual([]);
     } finally {
       process.env.PATH = path;
     }
@@ -1945,6 +1955,14 @@ exec "${realGit}" "$@"
     await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow(/did not answer/);
     expect(daemons.stop).toHaveBeenCalledWith("paseo-host-app-0123abcd");
     expect(readRecord(paths, "paseo-host-app-0123abcd")).toMatchObject({ state: "stopped", error: expect.stringContaining("did not answer") });
+  });
+
+  it("refuses to start a host with an sbx older than the plugin's minimum", async () => {
+    writeRecord(paths, record({ state: "stopped", registrationId: "hst_1", serverId: "srv_b" }));
+    const prior = deps.run;
+    deps.run = async (args, options) => (args[0] === "version" ? { code: 0, stdout: "sbx version v0.54.1 4bec4a5 (build 1)\n", stderr: "" } : prior(args, options));
+    await expect(startHost(deps, hostsApi, "paseo-host-app-0123abcd")).rejects.toThrow("This plugin needs sbx 0.55.0 or later; this host has 0.54.1. Update sbx.");
+    expect(daemons.start).not.toHaveBeenCalled();
   });
 
   it("stops a host: its VM, B and registration, keeping its workspace", async () => {

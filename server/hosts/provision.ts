@@ -12,6 +12,7 @@ import { installGateway, pluginRulesOf, type Gateway } from "./gateway";
 import { ensureKubectlKit } from "./kube-kit";
 import { installKube, removeKubeToken, type KubeFronts, type PreparedKubeAccess } from "./kubernetes";
 import { ensureInstance, instanceReady } from "./instance";
+import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
@@ -742,8 +743,10 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   if (!startable || !record.registrationId || !record.serverId) {
     throw new Error(`sandbox host ${name} is ${record.state}${record.registrationId ? "" : " and not registered"}: remove it and create it again`);
   }
-  // No VM starts before plugin start has secured the instance (`applyInstanceSettings`).
+  // No VM starts before plugin start has secured the instance (`applyInstanceSettings`), nor with an
+  // sbx older than the plugin's minimum.
   await instanceReady();
+  await requireSbxVersion(deps.run);
   const wasRunning = deps.daemons.isRunning(name);
   const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;

@@ -17,6 +17,7 @@ import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { catalogAgent, DEFAULT_MIX, knownMix, mixCredentialConflict } from "../shared/catalog";
 import type { HostRecord } from "../shared/hosts";
+import { sbxVersionMessage } from "../shared/sbx-version";
 import { sandboxSettings } from "../shared/settings";
 import { badKey, claudeBlocked, typedSecrets } from "./agent-credentials";
 import { AgentPicker } from "./agent-picker";
@@ -88,8 +89,10 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const cpuCount = parseCount(cpus, 1);
   const sameAsBase = newBranch.trim() !== "" && newBranch.trim() === base;
   const pendingPath = otherPath.trim() !== "" && otherPath.trim() !== source;
+  const sbx = docker.data?.sbx ?? null;
   const ready =
     docker.data?.signedIn !== false &&
+    sbx?.state !== "unsupported" &&
     source !== null &&
     !pendingPath &&
     Boolean(branches.data) &&
@@ -181,6 +184,13 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       compact={layout.compact}
       theme={theme}
     >
+      {sbx && sbx.state !== "validated" ? (
+        <Alert
+          tone={sbx.state === "unsupported" ? "destructive" : "warning"}
+          title={sbx.state === "unsupported" ? "sbx is too old for this plugin" : "sbx version not validated"}
+          description={sbxVersionMessage(sbx.version) ?? ""}
+        />
+      ) : null}
       <DockerSignInSection />
 
       <Section title="1 · Repository & branch">

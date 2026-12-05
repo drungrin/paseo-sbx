@@ -2,9 +2,10 @@ import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useId, useState } from "react";
 import { Text, View } from "react-native";
+import { PASEO_VALIDATED, SBX_VALIDATED, sbxVersionMessage } from "../shared/sbx-version";
 import { sandboxSettings } from "../shared/settings";
 import { errorMessage } from "./format";
-import { useKubeContexts } from "./host-queries";
+import { useDockerStatus, useKubeContexts } from "./host-queries";
 import { KUBE_CROSSES, KUBE_REQUIREMENTS, kubernetesSave } from "./kube-texts";
 
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
@@ -61,6 +62,7 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
 
   return (
     <View style={{ gap: 24 }}>
+      <SbxVersion theme={theme} />
       <SettingsSection title="Sandbox hosts">
         <SettingsCard>
           <SettingsInput
@@ -108,5 +110,19 @@ function SettingsForm({ settings, theme }: { settings: ReadySettings; theme: Plu
       </SettingsCard>
       {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
     </View>
+  );
+}
+
+/** The sbx on this host against the versions this release was validated with. */
+function SbxVersion({ theme }: { theme: PluginSurfaceProps["theme"] }) {
+  const status = useDockerStatus();
+  const sbx = status.data?.sbx;
+  const color = !sbx ? theme.colors.foregroundMuted : sbx.state === "validated" ? theme.colors.statusSuccess : sbx.state === "unsupported" ? theme.colors.statusDanger : theme.colors.statusWarning;
+  const line = !sbx ? (status.isError ? `Could not read sbx's version: ${errorMessage(status.error)}` : "Reading sbx's version…") : sbx.state === "validated" ? `sbx ${sbx.version} · validated` : sbxVersionMessage(sbx.version);
+  return (
+    <SettingsSection title="Docker Sandboxes (sbx)">
+      <Text style={{ color, fontSize: 13 }}>{line}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{`This release was validated with sbx ${SBX_VALIDATED} and Paseo ${PASEO_VALIDATED}.`}</Text>
+    </SettingsSection>
   );
 }
