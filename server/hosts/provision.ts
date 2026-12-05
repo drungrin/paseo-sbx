@@ -21,7 +21,7 @@ import { applyHostMcp, registeredHostMcp, staticMcp } from "./mcp";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { checkFolder, inspectFolder, missingFolders, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
+import { checkFolder, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, type PlannedMounts } from "./workspace";
 import { syncPaseoRuntime } from "./paseo-install";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
@@ -736,11 +736,15 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   if (record.mode === "direct") {
     // What the folder says about itself is the VM's to change (its `.git` too): its top and git
     // folder are the ones found at creation, checked again here as folders.
+    // Both were canonical when recorded: a path that resolves elsewhere now was swapped for a
+    // symlink (the VM can, through an extra holding the git folder), and is not mounted.
     if (!existsSync(record.source)) throw new Error(`the workspace folder ${record.source} is gone: put it back, or remove the host`);
-    checkFolder(record.source, deps.paths);
+    const source = checkFolder(record.source, deps.paths);
+    if (source !== record.source) throw new Error(`the workspace folder ${record.source} now leads to ${source}: put it back, or remove the host`);
     if (record.gitDir) {
       if (!existsSync(record.gitDir)) throw new Error(`the repository's git folder ${record.gitDir} is gone: put it back, or remove the host`);
-      checkFolder(record.gitDir, deps.paths);
+      const gitDir = checkFolder(record.gitDir, deps.paths);
+      if (gitDir !== record.gitDir) throw new Error(`the repository's git folder ${record.gitDir} now leads to ${gitDir}: put it back, or remove the host`);
     }
     folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths });
   } else {
@@ -925,8 +929,7 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   // A folder the VM mounts is gone: said now, rather than a VM without it or a B that never answers.
   const missing = missingFolders(record);
   if (missing.length > 0) {
-    const fix = record.mode === "direct" && missing.some((line) => line.startsWith(`${record.source} `)) ? "put it back, or remove the host" : "put it back, or Recreate the host without it";
-    throw new Error(`cannot start ${name}: ${missing.join("; ")}: ${fix}`);
+    throw new Error(`cannot start ${name}: ${missingMessage(missing)}`);
   }
   // No VM starts with an sbx older than the plugin's minimum, nor before plugin start has secured
   // the instance (`applyInstanceSettings`).

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -3349,17 +3349,25 @@ exec "${realGit}" "$@"
       await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`cannot start ${name}: ${gone} (an extra folder) is gone: put it back, or Recreate the host without it`);
       rmSync(multi, { recursive: true, force: true });
       await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${multi} (its workspace folder) is gone; ${gone} (an extra folder) is gone: put it back, or remove the host`);
+      // Recreate cannot leave out the git folder either.
+      mkdirSync(multi);
+      mkdirSync(gone);
+      writeRecord(paths, { ...readRecord(paths, name)!, gitDir: join(root, "moved", ".git") });
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(`${join(root, "moved", ".git")} (its repository's git folder) is gone: put it back, or remove the host`);
       expect(daemons.start).not.toHaveBeenCalled();
       expect(calls).toEqual([]);
     });
 
     it("never takes the git folder from the folder the VM writes, and checks the one found at creation", async () => {
-      // Creation: a worktree-like folder whose git folder is inside the plugin's state is refused.
-      const inside = makeRepo(join(paths.root, "evil"));
+      // Creation: a `.git` file pointing at another repository (as a VM that had the folder may
+      // write) is refused, and so is a real worktree whose git folder is inside the plugin's state.
       const pointing = join(root, "pointing");
       mkdirSync(pointing);
-      writeFileSync(join(pointing, ".git"), `gitdir: ${join(inside, ".git")}\n`);
-      await expect(createHost(deps, hostsApi, { source: pointing, mode: "direct" })).rejects.toThrow(/is inside the plugin's state/);
+      writeFileSync(join(pointing, ".git"), `gitdir: ${join(lone, ".git")}\n`);
+      await expect(createHost(deps, hostsApi, { source: pointing, mode: "direct" })).rejects.toThrow(/does not name .* back as its working tree/);
+      const inside = makeRepo(join(paths.root, "evil"));
+      gitRun(inside, "worktree", "add", "-q", join(root, "evil-wt"), "-b", "wt");
+      await expect(createHost(deps, hostsApi, { source: join(root, "evil-wt"), mode: "direct" })).rejects.toThrow(/is inside the plugin's state/);
       expect(calls.some((args) => args[0] === "create")).toBe(false);
 
       // Recreate: the VM turns the folder into a "worktree" of another repository; nothing of it is mounted.
@@ -3375,13 +3383,44 @@ exec "${realGit}" "$@"
       expect(calls.flat()).not.toContain(join(lone, ".git"));
     });
 
+    it("refuses to Recreate a host whose recorded git folder now leads elsewhere, before anything changes", async () => {
+      const worktree = join(root, "lone-wt");
+      gitRun(lone, "worktree", "add", "-q", worktree, "-b", "wt");
+      inspectMounts = [own(worktree), { host_path: lone, container_target: "/main", read_only: false }, own(join(lone, ".git")), runtimeMount()];
+      const created = await createHost(deps, hostsApi, { source: worktree, mode: "direct", mounts: [{ path: lone, target: "/main" }] });
+      const name = created.record.name;
+      const base = deps.run;
+      deps.run = async (args, options) =>
+        args[0] === "ls" && args[1] === "--json" ? ok(JSON.stringify([{ name, status: "stopped", memory_mib: 4096, cpus: 2, ports: [] }])) : base(args, options);
+      // Intact, the recorded path is the one mounted.
+      calls = [];
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      expect(createArgs().slice(-4)).toEqual([worktree, `${lone}:/main`, join(lone, ".git"), `${paths.paseoRuntime}:ro`]);
+
+      // The VM, through /main, swaps the git folder for a symlink to another repository's, or the plugin's state.
+      const other = makeRepo(join(root, "other"));
+      renameSync(join(lone, ".git"), join(lone, ".git.old"));
+      for (const [target, error] of [
+        [join(other, ".git"), `the repository's git folder ${join(lone, ".git")} now leads to ${join(other, ".git")}`],
+        [paths.root, "the plugin's state"],
+      ]) {
+        rmSync(join(lone, ".git"), { force: true });
+        symlinkSync(target, join(lone, ".git"));
+        daemons.stop.mockClear();
+        calls = [];
+        await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(error);
+        expect(daemons.stop).not.toHaveBeenCalled();
+        expect(calls.some((args) => args[0] === "rm" || args[0] === "create")).toBe(false);
+      }
+    });
+
     it("brings up no host whose folder is gone at plugin start, and says why", async () => {
       const name = "paseo-host-multi-0000000d";
       const gone = join(root, "gone");
       writeRecord(paths, record({ name, mode: "direct", source: multi, staging: null, branch: null, mounts: [{ path: gone, target: null, readOnly: true }], state: "active", registrationId: "hst_1", serverId: "srv_b" }));
       await bringUpHosts(deps);
       expect(daemons.start).not.toHaveBeenCalled();
-      expect(readRecord(paths, name)?.error).toBe(`this host was not started, a folder its VM mounts is gone: ${gone} (an extra folder) is gone: put it back and Start it, or Recreate it without it`);
+      expect(readRecord(paths, name)?.error).toBe(`this host was not started, a folder its VM mounts is unavailable: ${gone} (an extra folder) is gone: put it back and Start it, or Recreate the host without it`);
       mkdirSync(gone);
       await bringUpHosts(deps);
       expect(daemons.start).toHaveBeenCalledOnce();

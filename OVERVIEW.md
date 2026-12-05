@@ -6,8 +6,8 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 **New sandbox workspace**, in the sidebar, takes a repository of this host (or the path of another repository or worktree), a branch, an optional new branch, the agents (any of Claude Code, Codex, Pi and Google Antigravity), memory and CPUs, and an optional Kubernetes context for that sandbox. It then:
 
-1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
-2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
+1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here (in direct mode there is no clone: the VM gets your folder itself, read-write, any folder, on whatever is checked out);
+2. creates a VM from that clone (or over your folder), with the extra folders you chose, with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
 3. gives it a host front (a server of that sandbox on this host's loopback) for your Host gateway, when the host has Claude and your host Claude settings name one, and for the chosen Kubernetes context, and opens the repository's network destinations;
 4. starts Paseo in the VM from a read-only copy of this daemon's install, registers it here as a connected host, `sbx · <repository>/<branch>`, and opens its workspace.
 
@@ -15,16 +15,16 @@ Leaving the screen loses nothing; **Cancel** undoes a creation.
 
 **Sandbox hosts**, also in the sidebar, lists every sandbox host with **Open**, **Stop**, **Start** (**Restore** for an archived one), **Details** and **Remove**. **Details** shows its resources and disk, and six sections: **Ports** (publish a web app running in the VM on this host's `127.0.0.1`), **Agents** (change the host's agents with **Recreate**, below), **Network** (the destinations it may reach, **Test access**, and what was blocked, with **Allow**), **Kubernetes** (this sandbox's selected context, below), **MCP** (the servers its repository loads) and **Secrets** (service secrets for that sandbox only).
 
-Once the app has loaded the sidebar since the plugin started, a host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone.
+Once the app has loaded the sidebar since the plugin started, a host whose workspaces are all archived is archived after two minutes, and **Restore** brings it back with its agents' history. A host with no agent left stops after the keep-alive (plugin settings, 30 minutes by default), and **Start** brings it back. **Remove** deletes the VM, with its clone, agents and history, and the staging clone; a direct-mode folder and the extra folders are never touched.
 
-**Recreate** makes a host's VM again with other agents, or this release's newer versions, keeping its name, port, branch and staging clone; it also moves a host created before the catalog to the agents you choose. The VM's commits come into the staging clone first (refs only, nothing checked out; if a branch moved apart, nothing changes). The VM's uncommitted work, B's agents and history, and the host's own secrets are lost: the screen lists those secrets, and a key typed on an agent's card goes to the new VM.
+**Recreate** makes a host's VM again with other agents, or this release's newer versions, keeping its name, port, branch, workspace mode and staging clone; it also moves a host created before the catalog to the agents you choose. In clone mode, the VM's commits come into the staging clone first (refs only, nothing checked out; if a branch moved apart, nothing changes). The VM's uncommitted work, B's agents and history, and the host's own secrets are lost: the screen lists those secrets, and a key typed on an agent's card goes to the new VM.
 
 Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>` to the staging clone (shown in **Details**). Run `git fetch sandbox-<sandbox>` there, then fetch from the staging clone in your repository.
 
 ## What crosses the VM's boundary
 
 - The port of the VM's Paseo, published on this host's `127.0.0.1` only, protected by a password generated in the VM (it stays there, in a file B reads) and kept on this host only in your daemon's registration.
-- The Paseo copy and the staging clone, both read-only. No other folder of this host is mounted.
+- The Paseo copy, read-only, and the workspace folder: in clone mode the staging clone, read-only; in direct mode your folder itself, read-write (and a non-main worktree's git folder in the main repository, read-write). Plus the extra folders you chose, read-write unless marked read-only. No other folder of this host is mounted; see [Workspace mode and extra folders](README.md#workspace-mode-and-extra-folders) for what direct mode and writable folders give the agents.
 - Network destinations: everything is denied except the agents' kits' own destinations, the sandbox's host front (with the Host gateway, an endpoint through it, or Kubernetes), its agents' HTTPS endpoints and the repository's rules.
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to HTTPS requests for the service's hosts (sbx 0.55 adds nothing to plain HTTP).
 - A front key, on a host with the Host gateway, an endpoint through the front, or Kubernetes: random, of that sandbox only, and useless outside its host front on this host's loopback, which no other sandbox may reach. The front takes it off and adds your gateway's token, the endpoint's token or this host's Kubernetes credential on this host, so none of them enters the VM. **Recreate** makes a new key, **Remove** deletes it.

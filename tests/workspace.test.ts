@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,6 +14,7 @@ import {
   externalGitDir,
   inspectFolder,
   missingFolders,
+  missingMessage,
   planMounts,
   requestedMounts,
   workspaceArgs,
@@ -155,6 +156,39 @@ describe("workspace folders (inspectFolder)", () => {
     }
   });
 
+  it("reads git's \"not a git repository\" in any language", async () => {
+    const plain = dir("plain");
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const fake = join(dir("fake-git"), "git");
+    writeFileSync(fake, `#!/bin/sh\nif [ "$LC_ALL" != C ]; then echo "fatal: não é um repositório git" >&2; exit 128; fi\nexec ${real} "$@"\n`);
+    chmodSync(fake, 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${dir("fake-git")}:${path}`;
+    try {
+      expect(await inspectFolder(plain)).toMatchObject({ root: plain, git: false });
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it("refuses a .git file pointing at a repository that does not name the folder back", async () => {
+    const other = repo(join(root, "other"));
+    const forged = dir("forged");
+    writeFileSync(join(forged, ".git"), `gitdir: ${join(other, ".git")}\n`);
+    await expect(inspectFolder(forged)).rejects.toThrow(`${forged}'s .git leads to ${join(other, ".git")}, which does not name ${forged} back`);
+    // Another worktree's git folder of a real repository names that worktree, not this folder.
+    git(other, "worktree", "add", "-q", join(root, "other-wt"), "-b", "wt");
+    writeFileSync(join(forged, ".git"), `gitdir: ${join(other, ".git", "worktrees", "other-wt")}\n`);
+    await expect(inspectFolder(forged)).rejects.toThrow(/does not name .* back as its working tree/);
+  });
+
+  it("takes a submodule, whose git folder names it back", async () => {
+    const lib = repo(join(root, "lib"));
+    const parent = repo(join(root, "parent"));
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib");
+    expect(await inspectFolder(join(parent, "lib"))).toMatchObject({ root: join(parent, "lib"), git: true, gitDir: join(parent, ".git", "modules", "lib") });
+  });
+
   it("finds a worktree's git folder outside it", async () => {
     const main = repo(join(root, "lone"));
     git(main, "worktree", "add", "-q", join(root, "lone-wt"), "-b", "wt");
@@ -201,6 +235,19 @@ describe("extra folders (planMounts)", () => {
     symlinkSync(join(root, "libs"), join(root, "libs-link"));
     expect(() => plan([{ path: join(root, "libs") }, { path: join(root, "libs-link") }])).toThrow(/listed twice/);
     expect(() => plan([{ path: join(root, "libs"), target: "/work/a" }, { path: join(root, "docs"), target: "/work/a/" }])).toThrow(/cannot both be mounted at \/work\/a/);
+  });
+
+  it("refuses an extra inside another, in either order, read-only or not, wherever either is mounted", () => {
+    const outer = join(root, "libs");
+    const inner = dir("libs", "shared");
+    for (const [first, second] of [
+      [{ path: outer, target: "/proj" }, { path: inner, readOnly: true }],
+      [{ path: inner, readOnly: true }, { path: outer, target: "/proj" }],
+      [{ path: outer, readOnly: true }, { path: inner }],
+      [{ path: inner }, { path: outer, readOnly: true, target: "/proj" }],
+    ]) {
+      expect(() => plan([first, second])).toThrow(/overlaps .*another extra folder: the VM would reach one through the other/);
+    }
   });
 
   it("refuses paths in the sandbox over the workspace, the plugin's state, B's home or the git folder", () => {
@@ -285,11 +332,18 @@ describe("records", () => {
   it("lists the folders a host mounts that are gone", () => {
     const here = dir("here");
     const record = { mode: "direct" as const, source: join(root, "gone"), mounts: [{ path: here, target: null, readOnly: false }, { path: join(root, "away"), target: "/w", readOnly: true }], gitDir: join(root, "git") };
-    expect(missingFolders(record)).toEqual([
-      `${join(root, "gone")} (its workspace folder) is gone`,
-      `${join(root, "away")} (an extra folder) is gone`,
-      `${join(root, "git")} (its repository's git folder) is gone`,
+    const missing = missingFolders(record);
+    expect(missing).toEqual([
+      { path: join(root, "gone"), problem: `${join(root, "gone")} (its workspace folder) is gone`, extra: false },
+      { path: join(root, "away"), problem: `${join(root, "away")} (an extra folder) is gone`, extra: true },
+      { path: join(root, "git"), problem: `${join(root, "git")} (its repository's git folder) is gone`, extra: false },
     ]);
-    expect(missingFolders({ ...record, mode: "clone", gitDir: null })).toEqual([`${join(root, "away")} (an extra folder) is gone`]);
+    const extras = missingFolders({ ...record, mode: "clone", gitDir: null });
+    expect(missingMessage(extras)).toBe(`${join(root, "away")} (an extra folder) is gone: put it back, or Recreate the host without it`);
+    // Recreate cannot leave out the workspace folder nor the git folder.
+    expect(missingMessage(missing.slice(2), "put it back and Start it")).toMatch(/: put it back and Start it, or remove the host$/);
+    // A path that is there but no longer a folder is not called gone.
+    writeFileSync(join(root, "away"), "");
+    expect(missingFolders({ ...record, mode: "clone", gitDir: null })[0]?.problem).toBe(`${join(root, "away")} (an extra folder) is not a folder`);
   });
 });

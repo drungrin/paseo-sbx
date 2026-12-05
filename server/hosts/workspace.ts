@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
 import { checkTarget, isInside, overlaps, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
@@ -10,11 +10,12 @@ import type { SourceInfo } from "./staging";
 /**
  * Runs git for a folder a VM may write (a direct-mode workspace), with its exit code and stderr:
  * only commands that run nothing the repository's config names (no `status`, whose clean filters
- * would run on this host what the VM configured), with fsmonitor off.
+ * would run on this host what the VM configured), with fsmonitor off, and in the C locale: its
+ * "not a git repository" is read from stderr, which gettext would translate.
  */
 function probe(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile("git", ["-c", "core.fsmonitor=false", ...args], { timeout: 60_000, encoding: "utf8" }, (error, stdout, stderr) => {
+    execFile("git", ["-c", "core.fsmonitor=false", ...args], { timeout: 60_000, encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as NodeJS.ErrnoException).code === "number" ? Number((error as NodeJS.ErrnoException).code) : -1) : 0;
       resolve({ code, stdout: stdout.trim(), stderr: `${stderr}`.trim() || (error && code === -1 ? error.message : "") });
     });
@@ -116,7 +117,36 @@ export async function inspectFolder(source: string): Promise<FolderInfo> {
   if (top.code !== 0 || !top.stdout) throw probeFailed(`find the top of ${source}`, top);
   const root = realpathSync(top.stdout);
   const head = await probe(["-C", root, "symbolic-ref", "--short", "-q", "HEAD"]);
-  return { root, branch: head.code === 0 && head.stdout ? head.stdout : null, uncommitted: 0, git: true, gitDir: await externalGitDir(root) };
+  const gitDir = await externalGitDir(root);
+  if (gitDir !== null) await checkLinked(root, gitDir);
+  return { root, branch: head.code === 0 && head.stdout ? head.stdout : null, uncommitted: 0, git: true, gitDir };
+}
+
+/**
+ * The folder's `.git` file names the git folder to mount writable, and a VM that had the folder may
+ * have pointed it at any repository. So the git folder must name this folder back, as git makes it
+ * do, in files the folder does not hold: a worktree's `<common>/worktrees/<n>/gitdir` is its
+ * `.git` file, a submodule's (or any other) git folder has `core.worktree` set to it.
+ */
+async function checkLinked(root: string, common: string): Promise<void> {
+  const own = await probe(["-C", root, "rev-parse", "--absolute-git-dir"]);
+  if (own.code !== 0 || !own.stdout) throw probeFailed(`find the git folder of ${root}`, own);
+  const gitDir = canonicalPath(own.stdout);
+  let back: string | null = null;
+  if (gitDir !== common) {
+    if (dirname(gitDir) === join(common, "worktrees")) {
+      try {
+        back = canonicalPath(resolve(gitDir, readFileSync(join(gitDir, "gitdir"), "utf8").trim()));
+      } catch {
+        back = null;
+      }
+    }
+    if (back === join(root, ".git")) return;
+  } else {
+    const worktree = await probe(["config", "--file", join(common, "config"), "--get", "core.worktree"]);
+    if (worktree.code === 0 && worktree.stdout && canonicalPath(resolve(common, worktree.stdout)) === root) return;
+  }
+  throw new Error(`${root}'s .git leads to ${gitDir}, which does not name ${root} back as its working tree: open the repository it belongs to, or repair it with git worktree repair`);
 }
 
 export interface PlannedMounts {
@@ -130,7 +160,8 @@ export interface PlannedMounts {
  * Checks the extra folders of a sandbox whose workspace folder is `primary` (canonical; in clone
  * mode the source the staging clone came from) and returns them as its record keeps them. Each is
  * a folder `checkFolder` accepts, apart from the workspace (neither it, inside it nor holding it:
- * in clone mode it would show the VM what the clone leaves out, such as `.env`), listed once. Its
+ * in clone mode it would show the VM what the clone leaves out, such as `.env`) and from the other
+ * extras (one inside another would be reached through it, whatever its read-only says). Its
  * path in the sandbox passes `checkTarget`, and is apart from the workspace's, the plugin's state
  * (where the Paseo runtime and the clones are mounted), the other extras' and the git folder.
  */
@@ -152,7 +183,10 @@ export function planMounts(input: {
       const why = mode === "clone" ? "it would show the VM what the clone leaves out, such as .env" : "the VM already has it";
       throw new Error(`${mount.path} ${where} ${primary}: ${why}`);
     }
-    if (planned.some((other) => other.path === real)) throw new Error(`${mount.path} is listed twice`);
+    // One extra inside another would be reached through it, read-only or not, and its path could be
+    // swapped there for a symlink.
+    const nested = planned.find((other) => overlaps(other.path, real));
+    if (nested) throw new Error(nested.path === real ? `${mount.path} is listed twice` : `${mount.path} overlaps ${nested.path}, another extra folder: the VM would reach one through the other`);
     let target: string | null = null;
     if (mount.target !== undefined) {
       const checked = checkTarget(mount.target);
@@ -215,20 +249,42 @@ export function requestedMounts(mode: WorkspaceMode, primary: string, planned: P
   ];
 }
 
-/** The folders a host's VM mounts from this host that are gone (or no longer folders), each with what it is. */
-export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir">): string[] {
-  const folders: [string, string][] = [
-    ...(record.mode === "direct" ? [[record.source, "its workspace folder"] as [string, string]] : []),
-    ...record.mounts.map((mount): [string, string] => [mount.path, "an extra folder"]),
-    ...(record.gitDir ? [[record.gitDir, "its repository's git folder"] as [string, string]] : []),
-  ];
-  return folders.filter(([path]) => !isFolder(path)).map(([path, what]) => `${path} (${what}) is gone`);
+export interface MissingFolder {
+  path: string;
+  /** The line that says what it is and what is wrong with it. */
+  problem: string;
+  /** An extra folder: Recreate can leave it out (not so the workspace folder or the git folder). */
+  extra: boolean;
 }
 
-function isFolder(path: string): boolean {
+/** The folders a host's VM mounts from this host that are gone, no longer folders or unreadable. */
+export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir">): MissingFolder[] {
+  const folders: { path: string; what: string; extra: boolean }[] = [
+    ...(record.mode === "direct" ? [{ path: record.source, what: "its workspace folder", extra: false }] : []),
+    ...record.mounts.map((mount) => ({ path: mount.path, what: "an extra folder", extra: true })),
+    ...(record.gitDir ? [{ path: record.gitDir, what: "its repository's git folder", extra: false }] : []),
+  ];
+  return folders.flatMap(({ path, what, extra }) => {
+    const wrong = folderProblem(path);
+    return wrong ? [{ path, problem: `${path} (${what}) ${wrong}`, extra }] : [];
+  });
+}
+
+/**
+ * What the missing folders' error says: each, then the way out. Recreate can leave out extras only,
+ * so with the workspace folder or the git folder among them the host is to be removed.
+ * `put back` is the first way (as "put it back and Start it").
+ */
+export function missingMessage(missing: readonly MissingFolder[], putBack = "put it back"): string {
+  const way = missing.every((folder) => folder.extra) ? "Recreate the host without it" : "remove the host";
+  return `${missing.map((folder) => folder.problem).join("; ")}: ${putBack}, or ${way}`;
+}
+
+function folderProblem(path: string): string | null {
   try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
+    return statSync(path).isDirectory() ? null : "is not a folder";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? "is gone" : `cannot be read (${code ?? error})`;
   }
 }
