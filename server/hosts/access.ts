@@ -108,7 +108,7 @@ export function planEndpoint(agent: CatalogAgent, input: Extract<AccessInput, { 
 
 /**
  * Each agent's access for Create or Recreate, checked against the catalog and this instance: the
- * Claude gateway only when the Claude settings have one (read only then, or for Claude's default), the
+ * Host gateway only when the Claude settings have one (read only then, or for Claude's default), the
  * ChatGPT sign-in only when the instance has it, a Codex key not while it does (sbx gives the
  * sign-in in place of any key). An agent left out gets its recorded endpoint on Recreate (an HTTPS
  * one needs its token again), else the default: Claude the gateway when there is one, else its key;
@@ -150,7 +150,7 @@ export async function resolveAccess(
     if (!agentModes(agent).includes(chosen.mode)) throw new Error(`${name} cannot use ${chosen.mode} access`);
     if (chosen.mode === "gateway") {
       gateway = context.readGateway();
-      if (!gateway) throw new Error("There is no Claude gateway in the Claude settings on this host: choose another access for Claude Code");
+      if (!gateway) throw new Error("There is no gateway in the Claude settings on this host: choose another access for Claude Code");
     }
     const signIn = signInOf(agent);
     if (chosen.mode === "signin" && !(signIn && (await signedIn(signIn.service)))) {
@@ -216,7 +216,7 @@ export function accessAvailability(
     const signed = signIn !== null && signIns !== null && signIns.includes(signIn.service);
     const modes = agentModes(agent).map((mode) => {
       let reason: string | null = null;
-      if (mode === "gateway") reason = gateway.error ? `the Claude settings cannot be read: ${gateway.error}` : gateway.present ? null : "there is no Claude gateway in the Claude settings on this host";
+      if (mode === "gateway") reason = gateway.error ? `the Claude settings cannot be read: ${gateway.error}` : gateway.present ? null : "there is no gateway in the Claude settings on this host";
       if (mode === "signin") reason = signIns === null ? "the instance's secrets could not be listed" : signed ? null : `the instance has no ${signIn?.label ?? "such"} sign-in`;
       if (mode === "key" && signed) reason = `the instance's ${signIn!.label} sign-in takes precedence over any key`;
       return { mode, available: reason === null, reason };

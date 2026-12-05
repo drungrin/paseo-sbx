@@ -255,7 +255,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       notes={[
         "The VM clones the selected branch's latest commit; untracked files (such as .env) and uncommitted changes stay out.",
         "Commits made inside the VM can be fetched back via `git fetch sandbox-<sandbox>` in the staging clone (see Sandbox hosts → Manage → Technical details).",
-        "Network access is denied by default except for the chosen agents' allowed hosts, their HTTPS endpoints, and the host front (Claude gateway, endpoints over HTTP, IP or loopback).",
+        "Network access is denied by default except for the chosen agents' allowed hosts, their HTTPS endpoints, and the host front (Host gateway, endpoints over HTTP, IP or loopback).",
         "Agent credentials are decided at creation time: an API key, an endpoint (URL + token) for this sandbox, or Claude's gateway and Codex's ChatGPT sign-in; an agent in API key mode without a key starts turned off. Agent logos are their owners' trademarks.",
       ]}
       compact={layout.compact}

@@ -1234,7 +1234,7 @@ describe("a host's front", () => {
     await expect(ask(record.front!.port, "/c/x")).rejects.toThrow();
   });
 
-  it("serves the Claude gateway next to Kubernetes, with the real token added on this host", async () => {
+  it("serves the Host gateway next to Kubernetes, with the real token added on this host", async () => {
     const seen: IncomingMessage[] = [];
     const gateway = http.createServer((req, res) => {
       seen.push(req);
@@ -1266,14 +1266,14 @@ describe("a host's front", () => {
     }
     // Why, on this host's log only, once until it changes.
     expect(logged.filter((line) => line.includes("cannot read the Claude settings"))).toEqual([
-      `${record.name}: host front: the Claude gateway's route cannot read the Claude settings: settings.json is not valid JSON`,
+      `${record.name}: host front: the Host gateway's route cannot read the Claude settings: settings.json is not valid JSON`,
     ]);
     gatewayBase = "";
     const gone = await ask(record.front!.port, "/r/claude/v1/models", { "impersonate-user": key });
-    expect([gone.status, JSON.parse(gone.body).error.message]).toEqual([503, "paseo-sbx: there is no Claude gateway in the Claude settings on this host now"]);
+    expect([gone.status, JSON.parse(gone.body).error.message]).toEqual([503, "paseo-sbx: there is no gateway in the Claude settings on this host now"]);
   });
 
-  it("serves only the Claude gateway for a host made without Kubernetes", async () => {
+  it("serves only the Host gateway for a host made without Kubernetes", async () => {
     const record = await host({ kubeAccess: null });
     expect(record.kube).toBe(false);
     calls = [];

@@ -10,7 +10,7 @@ export interface Gateway {
 }
 
 /**
- * The Claude gateway of your host Claude settings (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`),
+ * The Host gateway of your host Claude settings (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`),
  * or null when there is no settings file or no base URL. A settings file that cannot be read or
  * parsed, or a base URL that is not an http(s) URL, is an error: a sandbox created without its
  * gateway would only fail later, in the agent. Sandboxes reach it through their host front

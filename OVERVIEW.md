@@ -8,7 +8,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here;
 2. creates a VM from that clone with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own;
-3. gives it a host front (a server of that sandbox on this host's loopback) for your Claude gateway, when the host has Claude and your host Claude settings name one, and for the chosen Kubernetes context, and opens the repository's network destinations;
+3. gives it a host front (a server of that sandbox on this host's loopback) for your Host gateway, when the host has Claude and your host Claude settings name one, and for the chosen Kubernetes context, and opens the repository's network destinations;
 4. starts Paseo in the VM from a read-only copy of this daemon's install, registers it here as a connected host, `sbx · <repository>/<branch>`, and opens its workspace.
 
 Leaving the screen loses nothing; **Cancel** undoes a creation.
@@ -25,9 +25,9 @@ Commits made in a VM come back through git: sbx adds a remote `sandbox-<sandbox>
 
 - The port of the VM's Paseo, published on this host's `127.0.0.1` only, protected by a password generated in the VM (it stays there, in a file B reads) and kept on this host only in your daemon's registration.
 - The Paseo copy and the staging clone, both read-only. No other folder of this host is mounted.
-- Network destinations: everything is denied except the agents' kits' own destinations, the sandbox's host front (with the Claude gateway, an endpoint through it, or Kubernetes), its agents' HTTPS endpoints and the repository's rules.
+- Network destinations: everything is denied except the agents' kits' own destinations, the sandbox's host front (with the Host gateway, an endpoint through it, or Kubernetes), its agents' HTTPS endpoints and the repository's rules.
 - Secrets, as placeholders: sbx's proxy on this host adds the real value to HTTPS requests for the service's hosts (sbx 0.55 adds nothing to plain HTTP).
-- A front key, on a host with the Claude gateway, an endpoint through the front, or Kubernetes: random, of that sandbox only, and useless outside its host front on this host's loopback, which no other sandbox may reach. The front takes it off and adds your gateway's token, the endpoint's token or this host's Kubernetes credential on this host, so none of them enters the VM. **Recreate** makes a new key, **Remove** deletes it.
+- A front key, on a host with the Host gateway, an endpoint through the front, or Kubernetes: random, of that sandbox only, and useless outside its host front on this host's loopback, which no other sandbox may reach. The front takes it off and adds your gateway's token, the endpoint's token or this host's Kubernetes credential on this host, so none of them enters the VM. **Recreate** makes a new key, **Remove** deletes it.
 - MCP servers, through sbx's MCP gateway on this host, which keeps their tokens and keys. Each sandbox has a fixed set: its agents cannot add servers.
 - Ports you publish, on `127.0.0.1` only.
 - Kubernetes is off for each new sandbox until explicitly selected. The plugin settings have a master switch and kubeconfig path; **New sandbox workspace** picks at most one context. Use **Details → Kubernetes → Configure Recreate** to add, change, or remove it. The VM gets the selected identity's API permissions, but only its front key, not the credentials. Turning the master switch off revokes access. If the front detects a change to the selected context's definition or static credential, select it again in Recreate; credentials renewed by an unchanged exec configuration still work. Previous global or repository selections are not inherited. Older sandboxes keep running and need Recreate to opt in.
@@ -46,11 +46,11 @@ Versions before sandbox hosts (0.3.x) ran agents through **Claude (sandbox)** an
 
 ## Limits
 
-- Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each through an API key or an endpoint (URL + token) of that sandbox, chosen through the plugin's RPCs in this release (Claude Code can use a Claude gateway instead, and Codex a ChatGPT sign-in, shared by every sandbox host); no agent signs in inside its VM; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
+- Sandbox hosts run Claude Code, Codex, Pi and Google Antigravity, each through an API key or an endpoint (URL + token) of that sandbox, chosen in the agent's settings on New sandbox workspace (Claude Code can use a Host gateway instead, and Codex a ChatGPT sign-in, shared by every sandbox host); no agent signs in inside its VM; a host keeps the agents it was created with until it is recreated. No templates yet. Codex threads of old sandboxes are not imported.
 - Kubernetes: legacy `auth-provider` entries, including `oidc`, are not supported; use a non-interactive exec credential plugin instead. Exec plugins run with standard input closed (sign in on this host first); clients that ignore kubectl's `as:` cannot sign in, `port-forward` needs kubectl and the cluster at 1.31 or newer, and `kubectl get -w` and `logs -f` stall behind sbx's proxy.
 - Removed and stopped hosts stay in the app as offline hosts until you remove them there, and a host keeps its first label ([getpaseo/paseo#8862](https://github.com/getpaseo/paseo/issues/8862)).
 - Linux only. Not a security boundary against a hostile agent: see above.
 
 ## Data and downloads
 
-Agents send their prompts to their provider, to your Claude gateway or to the endpoint chosen for them, through sbx's proxy on this host (and the host front for the gateway and for plain-HTTP or loopback endpoints). The plugin sends nothing anywhere else. It downloads nothing itself; sbx downloads the kits of each new set of agents. Agent logos are their owners' trademarks. The instance's Docker sign-in, secrets, ChatGPT sign-in and MCP tokens stay in its files under `~/.local/state/paseo-sbx/hosts/sbx/config`, private to your user.
+Agents send their prompts to their provider, to your Host gateway or to the endpoint chosen for them, through sbx's proxy on this host (and the host front for the gateway and for plain-HTTP or loopback endpoints). The plugin sends nothing anywhere else. It downloads nothing itself; sbx downloads the kits of each new set of agents. Agent logos are their owners' trademarks. The instance's Docker sign-in, secrets, ChatGPT sign-in and MCP tokens stay in its files under `~/.local/state/paseo-sbx/hosts/sbx/config`, private to your user.

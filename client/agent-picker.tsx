@@ -41,7 +41,7 @@ function hostsOf(agent: CatalogAgent): string {
 const MODE_HINT: Record<AccessMode, string> = {
   key: "The agent's own service, with a key for this sandbox or your global one.",
   signin: "The instance's sign-in, kept by sbx.",
-  gateway: "Your host Claude gateway, through this sandbox's host front.",
+  gateway: "Your Host gateway, through this sandbox's host front.",
   endpoint: "An endpoint of your choice, for this sandbox only.",
 };
 
@@ -72,7 +72,7 @@ export function agentCredentialStatus(
       return {
         badge: "Settings error",
         tone: "destructive",
-        detail: `Your Claude settings cannot be read (${credentials.gatewayError}). Fix them to use the Claude gateway, or choose an API key or an endpoint.`,
+        detail: `Your Claude settings cannot be read (${credentials.gatewayError}). Fix them to use the Host gateway, or choose an API key or an endpoint.`,
       };
     }
     return { badge: "Choose access", tone: "warning", detail: `Choose how ${agent.displayName} reaches its model.` };
@@ -90,7 +90,7 @@ export function agentCredentialStatus(
     return { badge: draftSummary(agent, draft, recorded), tone: "success", detail };
   }
   if (mode === "gateway") {
-    return { badge: "Claude gateway", tone: "success", detail: "Signs in through your host Claude gateway." };
+    return { badge: "Host gateway", tone: "success", detail: "Signs in through your Host gateway." };
   }
   const signIn = signInOf(agent);
   if (mode === "signin" && signIn) {

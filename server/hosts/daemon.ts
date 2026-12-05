@@ -86,7 +86,7 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 
 /**
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
- * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Claude gateway
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Host gateway
  * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
  * token), with Kubernetes the kubeconfigs, and with Antigravity's endpoint its `modelProvider`.
  * Nothing from this daemon's environment, and no key in the command line.

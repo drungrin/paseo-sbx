@@ -6,7 +6,7 @@ export type RuleSource = "kit" | "gateway" | "front" | "endpoint" | "repository"
 
 /** The rules the plugin itself made for a host, which its repository's rules leave alone. */
 export interface PluginRules {
-  /** An old host's rule to the Claude gateway itself (before the host front). */
+  /** An old host's rule to the Host gateway itself (before the host front). */
   gateway: string | null;
   front: string | null;
   /** Its agents' HTTPS endpoints (`host:port`), added at creation with their custom secrets. */

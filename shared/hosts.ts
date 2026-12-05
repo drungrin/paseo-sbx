@@ -68,14 +68,14 @@ export const hostRecordSchema = z.object({
   memoryMiB: z.number().int().nullable().default(null),
   cpus: z.number().int().nullable().default(null),
   /**
-   * The host's front (`server/hosts/host-front.ts`), when its VM was made with the Claude gateway or
+   * The host's front (`server/hosts/host-front.ts`), when its VM was made with the Host gateway or
    * Kubernetes: the loopback port it listens on (held like `ports`) and the network rule letting
    * only this VM reach it. Its key stays in a file of its own on this host (and in the VM). Recreate
    * keeps the port and makes a new key.
    */
   front: z.object({ port: z.number().int(), rule: z.string() }).nullable().default(null),
   /**
-   * The front's injection routes (`/r/<name>`): the Claude gateway, from the Claude settings on this
+   * The front's injection routes (`/r/<name>`): the Host gateway, from the Claude settings on this
    * host, and each agent's endpoint reached through the front (named after the agent).
    */
   routes: z.array(z.object({ name: z.string(), kind: z.enum(["claude-gateway", "endpoint"]) })).default([]),
@@ -165,7 +165,7 @@ export const createHostRpc = defineRpc({
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1) })).optional(),
     /**
      * How each agent reaches its model, by catalog id (`shared/access.ts`). An agent left out (or
-     * no map at all) gets what it got before endpoints existed: Claude the Claude gateway when the
+     * no map at all) gets what it got before endpoints existed: Claude the Host gateway when the
      * Claude settings have one, else its key; Codex the ChatGPT sign-in when the instance has one,
      * else its key; every other agent its key.
      */

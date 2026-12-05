@@ -9,7 +9,7 @@ import { useCheckHostAccess, useHostNetwork, useRepositoryRules } from "./host-q
 
 const SOURCE_LABEL = {
   kit: "Agent kit",
-  gateway: "Claude gateway (old host)",
+  gateway: "Host gateway (old host)",
   front: "Host front",
   endpoint: "Agent endpoint",
   repository: "Repository",
