@@ -157,7 +157,7 @@ describe("skills library", () => {
     expect(readFileSync(join(skillsDir(paths, A), "one", "SKILL.md"), "utf8")).toBe("v1");
     skill("one", { "SKILL.md": "v2" });
     await updateSkills({ paths, run }, ["one"]);
-    expect(calls).toContainEqual(["skills", "update", "one"]);
+    expect(calls).toContainEqual(["skills", "update", "--no-input", "one"]);
     expect(readFileSync(join(skillsDir(paths, A), "one", "SKILL.md"), "utf8")).toBe("v2");
   });
 
@@ -168,7 +168,7 @@ describe("skills library", () => {
     expect(calls.some((args) => args[1] === "rm")).toBe(false);
     host(A, { skills: [] });
     await removeSkill({ paths, run }, "one");
-    expect(calls).toContainEqual(["skills", "rm", "--force", "one"]);
+    expect(calls).toContainEqual(["skills", "rm", "--no-input", "--force", "one"]);
     await expect(removeSkill({ paths, run }, "../x")).rejects.toThrow(/not a skill name/);
   });
 

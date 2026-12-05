@@ -331,7 +331,7 @@ export async function importSkills(deps: { paths: HostPaths; run: SbxRunner }, r
 /** Updates skills added from repositories (all when none is named), then refreshes the copies of the hosts that have them. */
 export async function updateSkills(deps: { paths: HostPaths; run: SbxRunner }, skills: readonly string[] = []): Promise<void> {
   for (const skill of skills) checkSkillName(skill);
-  await libraryTurn(() => sbxOk(deps.run, ["skills", "update", ...skills], "sbx skills update", { timeoutMs: 600_000 }));
+  await libraryTurn(() => sbxOk(deps.run, ["skills", "update", "--no-input", ...skills], "sbx skills update", { timeoutMs: 600_000 }));
   await refreshSkills(deps, skills.length > 0 ? skills : undefined);
 }
 
@@ -343,7 +343,7 @@ export async function removeSkill(deps: { paths: HostPaths; run: SbxRunner }, sk
     if (users.length > 0) {
       throw new Error(`${skill} is chosen for ${users.map((user) => `${user.title} (${user.name})`).join(", ")}: drop it there first`);
     }
-    await sbxOk(deps.run, ["skills", "rm", "--force", skill], `sbx skills rm ${skill}`);
+    await sbxOk(deps.run, ["skills", "rm", "--no-input", "--force", skill], `sbx skills rm ${skill}`);
   });
 }
 
