@@ -107,7 +107,8 @@ export interface NoticeWorkspace {
  * What New sandbox and Recreate say about an extra folder that is a worktree (or submodule) whose git
  * folder lives elsewhere, following the server's rule (`plannedGitDirs`): not its top folder, its git
  * folder is not mounted; one inside the workspace folder is there read-write in direct mode, and out
- * of the VM's reach in clone mode; any other is mounted at its own path. `folder` is the
+ * of the VM's reach in clone mode; any other is mounted at its own path, unless another extra folder
+ * holds it (the other extras are not looked at here: the text says so). `folder` is the
  * `hosts.branches` answer with `folders`; `workspace` is null while it is not known.
  */
 export function worktreeNotice(
@@ -139,6 +140,6 @@ export function worktreeNotice(
   }
   return {
     tone: "neutral",
-    text: `This folder is a worktree (or submodule) whose git data lives elsewhere: ${where} is mounted with it, at its own path, read-only only when every extra folder that needs it is.`,
+    text: `This folder is a worktree (or submodule) whose git data lives elsewhere: ${where} is mounted with it, at its own path, read-only only when every extra folder that needs it is; unless another extra folder already holds it, which then mounts it as that folder is mounted.`,
   };
 }

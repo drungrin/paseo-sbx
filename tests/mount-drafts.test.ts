@@ -116,6 +116,8 @@ describe("worktreeNotice", () => {
       const notice = worktreeNotice(folder("/other/wt", "git:/other/main/.git"), workspace);
       expect(notice.tone).toBe("neutral");
       expect(notice.text).toContain("/other/main/.git, is mounted with it, at its own path");
+      // Another extra holding it is not looked at here: the text says what happens then.
+      expect(notice.text).toContain("unless another extra folder already holds it");
     }
   });
 });

@@ -16,12 +16,13 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
   const own = useHostSkills(record.name);
   const set = useSetHostSkills(record.name);
 
-  const names = (library.data?.skills ?? []).map((skill) => skill.name);
+  // Unreadable library (an error from the server, or a failed read over an earlier list kept in the
+  // cache): the sandbox's own choice is still known, so it is listed as it is, without switches.
+  const unreadable = Boolean(library.error || library.data?.error);
+  const names = unreadable ? [] : (library.data?.skills ?? []).map((skill) => skill.name);
   const chosen = set.isPending && set.variables ? set.variables : (own.data?.skills ?? null);
   const legacy = own.data !== undefined && own.data.skills === null;
-  // Unreadable library: the sandbox's own choice is still known, so it is listed as it is, without switches.
-  const unreadable = Boolean(library.error || library.data?.error);
-  const gone = (chosen ?? []).filter((name) => library.data && !library.data.error && !names.includes(name));
+  const gone = unreadable ? [] : (chosen ?? []).filter((name) => library.data && !names.includes(name));
   const unlisted = unreadable && !legacy ? (chosen ?? []) : [];
   const syncError = set.data?.syncError ?? own.data?.syncError ?? null;
 
@@ -63,7 +64,7 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
             even while the VM runs.
           </HelperText>
           {library.isLoading || own.isLoading ? <Skeleton lines={3} height={16} /> : null}
-          {library.data && !library.data.error && names.length === 0 && gone.length === 0 ? (
+          {library.data && !unreadable && names.length === 0 && gone.length === 0 ? (
             <Empty
               title="The skills library is empty"
               description="Add skills from a repository, or import this host's own, in the Skills tab."

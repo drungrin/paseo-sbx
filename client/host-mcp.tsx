@@ -151,9 +151,9 @@ export function HostMcpSection({ record, onManage }: { record: ListedHost; onMan
 /**
  * The MCP servers tab of Sandbox hosts: the sandbox-host instance's registry, with each server's
  * status, the command that fixes it (sign-in), who uses it, Register and Remove. Each sandbox picks
- * its own servers in its MCP tab; New sandbox picks them for a new one.
+ * its own servers in its MCP tab; New sandbox picks them for a new one. `hosts` or `templates` null:
+ * not listed yet (loading, or the listing failed), so usage says it is not known.
  */
-/** `hosts` or `templates` null: not listed yet (loading, or the listing failed), so usage says it is not known. */
 export function McpServersSection({ hosts, templates }: { hosts: readonly ListedHost[] | null; templates: readonly TemplateView[] | null }) {
   // Polled here only: the status changes when a sign-in is finished in a terminal.
   const registry = useMcpRegistry(true);
