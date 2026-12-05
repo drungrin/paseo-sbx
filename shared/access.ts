@@ -69,6 +69,8 @@ export const accessEntrySchema = z.object({
   placeholder: z.string().nullable().default(null),
   /** The network rule the endpoint needs (`host:port`), sbx path only: the front's own rule covers the other. */
   rule: z.string().nullable().default(null),
+  /** Worked out on read for a record from before per-agent access (`derivedAccess`), not what B was given. */
+  derived: z.boolean().optional(),
 });
 export type AccessEntry = z.infer<typeof accessEntrySchema>;
 
@@ -121,7 +123,7 @@ export function derivedAccess(record: { mix?: readonly { id: string }[]; routes?
   const gateway = (record.routes ?? []).some((route) => route.kind === "claude-gateway") || Boolean(record.gatewayBaseUrl);
   // A host from before the catalog runs Claude only.
   const ids = record.workload ? (record.mix ?? []).map((entry) => entry.id) : ["claude"];
-  return ids.map((id) => accessEntrySchema.parse({ id, mode: id === "claude" && gateway ? "gateway" : "key" }));
+  return ids.map((id) => accessEntrySchema.parse({ id, mode: id === "claude" && gateway ? "gateway" : "key", derived: true }));
 }
 
 const MODE_LABEL: Record<AccessMode, string> = { key: "API key", signin: "ChatGPT sign-in", gateway: "Host gateway", endpoint: "Endpoint" };

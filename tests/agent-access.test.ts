@@ -14,7 +14,7 @@ import {
 } from "../client/agent-access";
 import { badKey, keyServices, typedSecrets, type AgentCredentials } from "../client/agent-credentials";
 import { hostAgentsLine } from "../client/format";
-import { accessEntrySchema, type AccessMode } from "../shared/access";
+import { accessEntrySchema, derivedAccess, type AccessEntry, type AccessMode } from "../shared/access";
 import { catalogAgent, WORKLOAD } from "../shared/catalog";
 
 const claude = catalogAgent("claude")!;
@@ -166,13 +166,24 @@ describe("Recreate's access", () => {
     expect(draftSummary(codex, other.codex, recorded[1])).toBe("Endpoint · 127.0.0.1:28741 · token kept on this host · model m-1");
   });
 
-  it("tells in Details that an old Codex record's API key may be the ChatGPT sign-in", () => {
-    const line = hostAgentsLine({
-      workload: WORKLOAD.ref,
-      mix: [{ id: "codex", ref: codex.ref, version: codex.version }],
-      agents: [{ id: "codex", enabled: true, reason: null }],
-      access: [accessEntrySchema.parse({ id: "codex", mode: "key" })],
-    });
-    expect(line).toBe(`Codex ${codex.version} · on · API key (or the ChatGPT sign-in, if recorded before endpoints)`);
+  it("tells in Details that an old Codex record's API key may be the ChatGPT sign-in, and only an old one's", () => {
+    const line = (access: AccessEntry) =>
+      hostAgentsLine({
+        workload: WORKLOAD.ref,
+        mix: [{ id: "codex", ref: codex.ref, version: codex.version }],
+        agents: [{ id: "codex", enabled: true, reason: null }],
+        access: [access],
+      });
+    const [old] = derivedAccess({ workload: WORKLOAD.ref, mix: [{ id: "codex" }] });
+    expect(line(old!)).toBe(`Codex ${codex.version} · on · API key (or the ChatGPT sign-in, if recorded before endpoints)`);
+    expect(line(accessEntrySchema.parse({ id: "codex", mode: "key" }))).toBe(`Codex ${codex.version} · on · API key`);
+  });
+
+  it("sends no Codex key when the instance's sign-ins are unknown: an old record's key may be the sign-in", () => {
+    const drafts = preloadDrafts(derivedAccess({ workload: WORKLOAD.ref, mix: [{ id: "codex" }, { id: "pi" }] }));
+    expect(accessPayload(["codex", "pi"], "failed", drafts)).toEqual({ pi: { mode: "key" } });
+    expect(accessPayload(["codex", "pi"], { ...(instance as Listed), signIns: null }, drafts)).toEqual({ pi: { mode: "key" } });
+    // Known and without the sign-in, the key goes as chosen.
+    expect(accessPayload(["codex"], instance, drafts)).toEqual({ codex: { mode: "key" } });
   });
 });

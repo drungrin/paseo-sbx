@@ -188,7 +188,7 @@ describe("old records", () => {
     expect(derivedAccess({ workload: null, gatewayBaseUrl: "http://172.17.0.1:8317/" }).map((entry) => [entry.id, entry.mode])).toEqual([["claude", "gateway"]]);
     expect(derivedAccess({ workload: "w", mix: [{ id: "pi" }] }).map((entry) => entry.mode)).toEqual(["key"]);
     const old = { name: "paseo-host-app-0123abcd", state: "active", workload: "w", mix: [{ id: "claude", ref: "r", version: "1" }], routes: [{ name: "claude", kind: "claude-gateway" }] };
-    expect((upgradeRecord(old) as { access: AccessEntry[] }).access.map((entry) => entry.mode)).toEqual(["gateway"]);
+    expect((upgradeRecord(old) as { access: AccessEntry[] }).access.map((entry) => [entry.mode, entry.derived])).toEqual([["gateway", true]]);
     // A record that has it keeps it as written.
     expect((upgradeRecord({ ...old, access: [] }) as { access: unknown[] }).access).toEqual([]);
   });

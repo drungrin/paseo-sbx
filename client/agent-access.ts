@@ -9,7 +9,7 @@ import {
   type EndpointAuth,
   type PiApiType,
 } from "../shared/access";
-import { catalogAgent, type CatalogAgent } from "../shared/catalog";
+import { catalogAgent, signInOf, type CatalogAgent } from "../shared/catalog";
 import { NETWORK_RULE } from "../shared/settings";
 import type { AgentCredentials } from "./agent-credentials";
 
@@ -199,6 +199,10 @@ export function accessPayload(mix: readonly string[], credentials: AgentCredenti
     // The instance's modes could not be checked: a mode the draft does not ask for (a recorded gateway
     // or sign-in it cannot offer) is left to the server's default rather than sent as a key.
     if (credentials === "failed" && drafts[id]?.mode !== mode) continue;
+    // Nor is a key sent for an agent with a sign-in when the instance's sign-ins are unknown: the server
+    // would refuse a key the sign-in overrides (an old Codex record reads as `key` even when sbx gave it
+    // the sign-in), and its default is that same key without the check.
+    if (mode === "key" && signInOf(agent) && (typeof credentials !== "object" || credentials.signIns == null)) continue;
     if (mode !== "endpoint") {
       access[id] = { mode };
       continue;
