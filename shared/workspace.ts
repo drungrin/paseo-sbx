@@ -67,3 +67,22 @@ export function checkTarget(raw: string): { target: string } | { error: string }
   if (overlaps(target, CLONE_SOURCE)) return { error: `cannot overlap ${CLONE_SOURCE}, where sbx mounts a clone's source` };
   return { target };
 }
+
+/** The last segment of a path (trailing slashes ignored). */
+function lastSegment(path: string): string {
+  return path.replace(/\/+$/, "").split("/").pop() || path;
+}
+
+/**
+ * A host's title, wherever it is shown (B's workspace, the host lists, dialogs): `<folder>/<branch>`,
+ * or the folder alone when there is no branch (direct mode outside git or on a detached HEAD).
+ */
+export function hostTitle(source: string, branch: string | null): string {
+  return branch ? `${lastSegment(source)}/${branch}` : lastSegment(source);
+}
+
+/** An extra folder in one line: host path, its path in the sandbox when another, and its mode. */
+export function mountLine(mount: { path: string; target?: string | null; readOnly?: boolean }): string {
+  const target = mount.target && mount.target !== mount.path ? ` → ${mount.target}` : "";
+  return `${mount.path}${target} · ${mount.readOnly ? "read-only" : "read-write"}`;
+}
