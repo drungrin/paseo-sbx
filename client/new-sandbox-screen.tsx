@@ -132,7 +132,6 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     });
   }, []);
 
-  const tokens = useKitTokens();
   const settings = useSettings(sandboxSettings);
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
@@ -857,20 +856,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           />
         ) : null}
 
-        <Card>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-            <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
-              <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>Save as template</Text>
-              <HelperText>
-                {template
-                  ? `Keep these choices as a template (a new one, or ${template.name} replaced). Secrets and tokens not typed come from ${template.name}.`
-                  : "Keep these choices, with the keys and tokens typed here, as a template for the next sandboxes."}
-              </HelperText>
-            </View>
-            <Button label="Save as template…" size="sm" variant="secondary" onPress={() => setSaveOpen(true)} />
-          </View>
-          {savedTemplate ? <Alert tone="success" title={`Saved as ${savedTemplate}`} description="Pick it at the top of this screen, or manage it in Sandbox hosts → Templates." /> : null}
-        </Card>
+        <SaveTemplateCard template={template} saved={savedTemplate} onSave={() => setSaveOpen(true)} />
         {saveOpen ? (
           <SaveAsTemplateDialog
             visible
@@ -926,6 +912,27 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         </>
       ) : null}
     </Frame>
+  );
+}
+
+/** The form's last card: Save as template, and the name it was last saved as. */
+function SaveTemplateCard({ template, saved, onSave }: { template: TemplateView | null; saved: string | null; onSave(): void }) {
+  const tokens = useKitTokens();
+  return (
+    <Card>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+          <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>Save as template</Text>
+          <HelperText>
+            {template
+              ? `Keep these choices as a template (a new one, or ${template.name} replaced). Secrets and tokens not typed come from ${template.name}.`
+              : "Keep these choices, with the keys and tokens typed here, as a template for the next sandboxes."}
+          </HelperText>
+        </View>
+        <Button label="Save as template…" size="sm" variant="secondary" onPress={onSave} />
+      </View>
+      {saved ? <Alert tone="success" title={`Saved as ${saved}`} description="Pick it at the top of this screen, or manage it in Sandbox hosts → Templates." /> : null}
+    </Card>
   );
 }
 
