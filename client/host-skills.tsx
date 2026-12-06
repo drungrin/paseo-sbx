@@ -1,15 +1,25 @@
-import { Alert, Badge, Button, Card, Empty, Section, Skeleton, Switch } from "@drungrin/paseo-ui-kit";
+import { Alert, Button, Card, Empty, Section, Skeleton } from "@drungrin/paseo-ui-kit";
 import { View } from "react-native";
 import type { ListedHost } from "../shared/hosts";
+import type { AgentProfile } from "../shared/profiles";
 import { errorMessage } from "./format";
-import { HelperText, ItemRow } from "./frame";
+import { HelperText } from "./frame";
 import { useHostSkills, useSetHostSkills, useSkillsLibrary } from "./host-queries";
 import { toggled } from "./library";
+import { ProfileMatrix } from "./profile-matrix";
+import { agentLabel, cellToggled, columnSet, NEXT_SESSION_NOTE } from "./profiles";
+
+/** The column of a shared VM: one folder, every agent. */
+const SHARED = "shared";
 
 /**
- * A sandbox host's skills: a switch per skill of the library, applied at once (its own skills folder,
- * which a running VM sees live). A host made before per-sandbox skills sees the whole library until
- * Recreated. The library itself is the Skills tab of Sandbox hosts.
+ * A sandbox host's skills: the library in rows, its agents in columns, a switch per cell, applied at
+ * once to the sandbox's folders (the agents see them from their next session).
+ * - A per-agent VM: one column per agent, each with its own skills.
+ * - A shared VM (made before per-agent profiles): one column, every agent the same skills, until a
+ *   Recreate gives each agent its own.
+ * - A host made before per-sandbox skills sees the whole library until Recreated.
+ * The library itself is the Skills tab of Sandbox hosts.
  */
 export function HostSkillsSection({ record, onManage, onRecreate }: { record: ListedHost; onManage?(): void; onRecreate?(): void }) {
   const library = useSkillsLibrary();
@@ -20,16 +30,48 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
   // cache): the sandbox's own choice is still known, so it is listed as it is, without switches.
   const unreadable = Boolean(library.error || library.data?.error);
   const names = unreadable ? [] : (library.data?.skills ?? []).map((skill) => skill.name);
-  const chosen = set.isPending && set.variables ? set.variables : (own.data?.skills ?? null);
   const legacy = own.data !== undefined && own.data.skills === null;
-  const gone = unreadable ? [] : (chosen ?? []).filter((name) => library.data && !names.includes(name));
-  const unlisted = unreadable && !legacy ? (chosen ?? []) : [];
+  const perAgent = own.data?.skillsMount === "per-agent" && Boolean(own.data.profiles);
+  const pending = set.isPending ? set.variables : undefined;
+
+  // What is shown: the recorded choice with the change being applied on top.
+  const shared = pending?.skills ?? own.data?.skills ?? null;
+  const profiles: AgentProfile[] = (own.data?.profiles ?? []).map((profile) => {
+    const changed = pending?.profiles?.find((entry) => entry.id === profile.id);
+    return changed ? { ...profile, skills: changed.skills } : profile;
+  });
+  const chosen = perAgent ? [...new Set(profiles.flatMap((profile) => profile.skills))] : (shared ?? []);
+  const gone = unreadable || !library.data ? [] : chosen.filter((name) => !names.includes(name));
   const syncError = set.data?.syncError ?? own.data?.syncError ?? null;
 
-  const turn = (name: string, on: boolean) => {
-    if (!chosen) return;
-    set.mutate(toggled(chosen, name, on, names));
+  const columns = perAgent
+    ? profiles.map((profile) => ({ id: profile.id, label: agentLabel(profile.id) }))
+    : [{ id: SHARED, label: legacy ? "Every agent (whole library)" : "Every agent" }];
+  const isOn = (column: string, name: string) =>
+    legacy ? true : column === SHARED ? (shared ?? []).includes(name) : (profiles.find((profile) => profile.id === column)?.skills ?? []).includes(name);
+  const applyProfiles = (next: AgentProfile[], agent: string) => {
+    const changed = next.find((profile) => profile.id === agent);
+    if (changed) set.mutate({ profiles: [{ id: agent, skills: changed.skills }] });
   };
+  const onCell = (column: string, name: string, on: boolean) => {
+    if (legacy || !own.data) return;
+    if (column === SHARED) set.mutate({ skills: toggled(shared ?? [], name, on, names) });
+    else applyProfiles(cellToggled(profiles, column, "skills", name, on, names), column);
+  };
+  const onColumn = (column: string, on: boolean) => {
+    if (legacy || !own.data) return;
+    if (column === SHARED) set.mutate({ skills: on ? [...names] : [] });
+    else applyProfiles(columnSet(profiles, column, "skills", names, on), column);
+  };
+  const busyCell = (() => {
+    if (!pending) return null;
+    if (pending.skills) {
+      const before = own.data?.skills ?? [];
+      const name = [...pending.skills.filter((entry) => !before.includes(entry)), ...before.filter((entry) => !pending.skills!.includes(entry))];
+      return name.length === 1 ? `${SHARED}:${name[0]}` : null;
+    }
+    return null;
+  })();
 
   return (
     <View style={{ gap: 16 }}>
@@ -37,7 +79,14 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
         <Alert
           tone="primary"
           title="Recreate to choose skills"
-          description="This sandbox was made before per-sandbox skills: its VM sees the whole library, live. Recreate it (Agents tab) to give it its own skills folder; it then starts with every skill the library has."
+          description="This sandbox was made before per-sandbox skills: its VM sees the whole library, live. Recreate it (Agents tab) to give each agent its own skills; each starts with every skill the library has."
+          action={onRecreate ? <Button label="Open Agents" size="sm" variant="secondary" onPress={onRecreate} /> : undefined}
+        />
+      ) : own.data && !perAgent ? (
+        <Alert
+          tone="primary"
+          title="One set of skills for every agent"
+          description="This sandbox's VM was made before per-agent profiles: its agents share one skills folder. A Recreate (Agents tab) gives each agent its own, starting from these."
           action={onRecreate ? <Button label="Open Agents" size="sm" variant="secondary" onPress={onRecreate} /> : undefined}
         />
       ) : null}
@@ -55,70 +104,43 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
       ) : null}
 
       <Section
-        title={`Skills${chosen ? (unreadable ? ` (${chosen.length} chosen)` : ` (${chosen.length} of ${names.length})`) : ""}`}
+        title={`Skills${own.data && !legacy ? (unreadable ? ` (${chosen.length} chosen)` : ` (${chosen.length} of ${names.length})`) : ""}`}
         action={onManage ? <Button label="Manage library" size="sm" variant="secondary" onPress={onManage} /> : undefined}
       >
         <Card>
           <HelperText>
-            Skills are copied from the library into this sandbox's own folder, read-only where its agents read skills. A switch applies at once,
-            even while the VM runs.
+            {perAgent
+              ? `Each agent gets copies of its own skills, read-only where it alone reads skills. ${NEXT_SESSION_NOTE}`
+              : `Skills are copied from the library into this sandbox's folder, read-only where its agents read skills. ${NEXT_SESSION_NOTE}`}
           </HelperText>
           {library.isLoading || own.isLoading ? <Skeleton lines={3} height={16} /> : null}
-          {library.data && !unreadable && names.length === 0 && gone.length === 0 ? (
+          {unreadable && own.data && !legacy ? (
+            <View style={{ gap: 4 }}>
+              <HelperText>The library could not be read, so the skills cannot be changed here until it can. Chosen now:</HelperText>
+              {perAgent
+                ? profiles.map((profile) => <HelperText key={profile.id}>{`${agentLabel(profile.id)}: ${profile.skills.join(", ") || "none"}`}</HelperText>)
+                : <HelperText>{(shared ?? []).join(", ") || "No skill is chosen for this sandbox."}</HelperText>}
+            </View>
+          ) : library.data && !unreadable && names.length === 0 && gone.length === 0 ? (
             <Empty
               title="The skills library is empty"
               description="Add skills from a repository, or import this host's own, in the Skills tab."
               action={onManage ? <Button label="Manage library" size="sm" variant="primary" onPress={onManage} /> : undefined}
             />
-          ) : (
-            <View role="list" accessibilityLabel="Skills of this sandbox" style={{ gap: 12 }}>
-              {names.map((name, index) => {
-                const on = legacy || (chosen ?? []).includes(name);
-                const applying = set.isPending && (set.variables ?? []).includes(name) !== (own.data?.skills ?? []).includes(name);
-                return (
-                  <ItemRow
-                    key={name}
-                    first={index === 0}
-                    title={name}
-                    monospace
-                    badge={applying ? <Badge label="Applying…" tone="primary" /> : on ? <Badge label="On" tone="success" /> : <Badge label="Off" tone="neutral" />}
-                    aside={
-                      <Switch
-                        value={on}
-                        disabled={legacy || !chosen || set.isPending}
-                        accessibilityLabel={`Use ${name} in this sandbox`}
-                        onValueChange={(next) => turn(name, next)}
-                      />
-                    }
-                  />
-                );
-              })}
-              {unlisted.map((name, index) => (
-                <ItemRow
-                  key={`chosen:${name}`}
-                  first={index === 0}
-                  title={name}
-                  monospace
-                  detail="Chosen for this sandbox. The library could not be read, so it cannot be changed here until it can."
-                  badge={<Badge label="On" tone="success" />}
-                />
-              ))}
-              {unreadable && !legacy && chosen && chosen.length === 0 ? (
-                <HelperText>No skill is chosen for this sandbox.</HelperText>
-              ) : null}
-              {gone.map((name, index) => (
-                <ItemRow
-                  key={`gone:${name}`}
-                  first={names.length === 0 && index === 0}
-                  title={name}
-                  monospace
-                  detail="Chosen for this sandbox, but no longer in the library."
-                  badge={<Badge label="Missing" tone="warning" />}
-                  aside={<Button label="Turn off" size="sm" variant="secondary" busy={set.isPending} onPress={() => turn(name, false)} />}
-                />
-              ))}
-            </View>
-          )}
+          ) : own.data && library.data && !unreadable ? (
+            <ProfileMatrix
+              label="Skills of this sandbox"
+              names={names}
+              columns={columns}
+              isOn={isOn}
+              onCell={onCell}
+              onColumn={legacy ? undefined : onColumn}
+              disabled={legacy || set.isPending}
+              busy={busyCell}
+              gone={gone}
+              goneDetail="Chosen for this sandbox, but no longer in the library: turn it off."
+            />
+          ) : null}
         </Card>
       </Section>
     </View>

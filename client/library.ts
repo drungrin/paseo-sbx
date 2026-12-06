@@ -1,5 +1,6 @@
 import { catalogAgent } from "../shared/catalog";
 import type { HostRecord, TemplateView } from "../shared/hosts";
+import { rulesUnion } from "../shared/profiles";
 import { SKILL_NAME_PATTERN } from "../shared/skills";
 import type { RecordedAccess } from "./agent-access";
 
@@ -27,16 +28,18 @@ export function agentNames(record: Pick<HostRecord, "workload" | "mix">): string
 
 /**
  * A host's row in the Sandboxes list, after its state: mode, agents, the template it came from, and
- * how many extra folders, skills and MCP servers it has ("all library skills" for a host from before
+ * how many extra folders, skills, rules (when any) and MCP servers it has ("all library skills" for a host from before
  * per-sandbox skills).
  */
-export function hostRowLine(record: Pick<HostRecord, "mode" | "workload" | "mix" | "template" | "mounts" | "skills" | "mcp">): string {
+export function hostRowLine(record: Pick<HostRecord, "mode" | "workload" | "mix" | "template" | "mounts" | "skills" | "mcp"> & { profiles?: HostRecord["profiles"] }): string {
+  const rules = rulesUnion(record.profiles ?? []).length;
   return [
     record.mode === "direct" ? "Direct" : "Clone",
     agentNames(record).join(", "),
     record.template ? `from ${record.template.name}` : null,
     record.mounts.length > 0 ? count(record.mounts.length, "extra folder") : null,
     record.skills === null ? "all library skills" : count(record.skills.length, "skill"),
+    rules > 0 ? count(rules, "rule") : null,
     count(record.mcp.length, "MCP server"),
   ]
     .filter(Boolean)
@@ -118,11 +121,15 @@ export function templateCredentialsLine(template: Pick<TemplateView, "credential
 }
 
 /** A template's row: its agents, skills, MCP servers and resources. */
-export function templateLine(template: Pick<TemplateView, "agents" | "skills" | "mcp" | "memoryMiB" | "cpus" | "mode" | "mounts" | "kubeAccess">): string {
+export function templateLine(
+  template: Pick<TemplateView, "agents" | "skills" | "mcp" | "memoryMiB" | "cpus" | "mode" | "mounts" | "kubeAccess"> & { profiles?: TemplateView["profiles"] },
+): string {
+  const rules = rulesUnion(template.profiles ?? []).length;
   return [
     template.mode === "direct" ? "Direct" : "Clone",
     template.agents.map((id) => catalogAgent(id)?.displayName ?? id).join(", "),
     count(template.skills.length, "skill"),
+    rules > 0 ? count(rules, "rule") : null,
     count(template.mcp.length, "MCP server"),
     template.mounts.length > 0 ? count(template.mounts.length, "extra folder") : null,
     template.memoryMiB !== null ? `${gibText(template.memoryMiB)} GiB` : null,

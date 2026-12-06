@@ -1,11 +1,30 @@
-import { Alert, Badge, Button, Card, Dialog, Disclosure, Empty, Field, Input, Section, Skeleton, Switch } from "@drungrin/paseo-ui-kit";
+import { Alert, Badge, Button, Card, Dialog, Disclosure, Empty, Field, Input, Section, Skeleton, Switch, useKitTokens } from "@drungrin/paseo-ui-kit";
+import { TextInput } from "@getpaseo/plugin/client/ui";
 import { ScrollView } from "@getpaseo/plugin/client/react-native";
 import { useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 import type { ListedHost, TemplateView } from "../shared/hosts";
+import { RULE_MAX_BYTES, RULE_NAME_PATTERN } from "../shared/rules";
 import { errorMessage } from "./format";
 import { Actions, HelperText, ItemRow, MonoText, ResponsiveRow } from "./frame";
-import { useAddSkills, useEditTemplate, useImportSkills, useMcpRegistry, useRemoveSkill, useRemoveTemplate, useSkillsLibrary, useTemplates, useUpdateSkills } from "./host-queries";
+import {
+  useAddSkills,
+  useEditTemplate,
+  useImportRules,
+  useImportSkills,
+  useMcpRegistry,
+  useRemoveRule,
+  useRemoveSkill,
+  useRemoveTemplate,
+  useRuleText,
+  useRulesLibrary,
+  useSaveRule,
+  useSkillsLibrary,
+  useTemplates,
+  useUpdateSkills,
+} from "./host-queries";
+import { AgentMcpList, ProfileMatrix, ProfileSummaries } from "./profile-matrix";
+import { agentLabel, cellToggled, columnSet, goneItems, mcpSet, sameProfiles, templateProfiles } from "./profiles";
 import { gibText, parseSkillList, repositoryProblem, resourceValue, sameName, templateCredentialsLine, templateLine, templateName, toggled, usersLine } from "./library";
 
 /**
@@ -309,6 +328,313 @@ function ImportSkillsDialog({ visible, onClose }: { visible: boolean; onClose():
 }
 
 /**
+ * The Rules tab of Sandbox hosts: the rules library (the plugin's own folder of agent instructions;
+ * sbx has none), who uses each rule, Add, Edit, Import (this host's ~/.claude/rules, folders kept)
+ * and Remove (refused while a sandbox or template has the rule, naming them). Each sandbox chooses
+ * each agent's rules in its Rules tab.
+ */
+export function RulesLibrarySection() {
+  const library = useRulesLibrary();
+  const remove = useRemoveRule();
+  const [editing, setEditing] = useState<string | "new" | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ title: string; description: string; tone: "success" | "warning" } | null>(null);
+  const rules = library.data?.rules ?? [];
+
+  return (
+    <View style={{ gap: 16 }}>
+      {library.error ? <Alert tone="destructive" title="Could not read the rules library" description={errorMessage(library.error)} /> : null}
+      {remove.error ? <Alert tone="destructive" title={`Could not remove ${String(remove.variables)}`} description={errorMessage(remove.error)} /> : null}
+      {notice ? <Alert tone={notice.tone} title={notice.title} description={notice.description} /> : null}
+
+      <Section
+        title={`Rules library${library.data ? ` (${rules.length})` : ""}`}
+        action={
+          <Actions>
+            <Button label="Add rule" size="sm" variant="primary" onPress={() => setEditing("new")} />
+            <Button label="Import from this host" size="sm" variant="secondary" onPress={() => setImporting(true)} />
+          </Actions>
+        }
+      >
+        <Card>
+          <HelperText>
+            One library of agent rules for every sandbox host: Markdown instructions, one file each. A sandbox gives each agent the rules chosen for it
+            (its Rules tab), where that agent alone reads instructions. A change here reaches the sandboxes that use the rule from their agents' next
+            session.
+          </HelperText>
+          {library.isLoading ? <Skeleton lines={3} height={16} /> : null}
+          {library.data && rules.length === 0 ? (
+            <Empty
+              title="No rules yet"
+              description="Add a rule, or import the ones in this host's ~/.claude/rules."
+              action={<Button label="Import from this host" size="sm" variant="primary" onPress={() => setImporting(true)} />}
+            />
+          ) : (
+            <View role="list" accessibilityLabel="Rules library" style={{ gap: 12 }}>
+              {rules.map((rule, index) => (
+                <ItemRow
+                  key={rule.name}
+                  first={index === 0}
+                  title={rule.name}
+                  monospace
+                  detail={`${usersLine(rule.hosts, rule.templates)} · ${rule.bytes < 1024 ? `${rule.bytes} B` : `${Math.ceil(rule.bytes / 1024)} KiB`}${
+                    rule.conditional ? " · conditional (paths:): only Claude Code reads that; the other agents get it for every file" : ""
+                  }`}
+                  badge={
+                    <>
+                      {rule.hosts.length + rule.templates.length > 0 ? <Badge label="In use" tone="primary" /> : null}
+                      {rule.conditional ? <Badge label="Conditional" tone="neutral" /> : null}
+                    </>
+                  }
+                  aside={
+                    <>
+                      <Button label="Edit" size="sm" variant="secondary" onPress={() => setEditing(rule.name)} />
+                      <Button
+                        label="Remove"
+                        size="sm"
+                        variant="quiet"
+                        busy={remove.isPending && remove.variables === rule.name}
+                        onPress={() => {
+                          remove.reset();
+                          setRemoving(rule.name);
+                        }}
+                      />
+                    </>
+                  }
+                />
+              ))}
+            </View>
+          )}
+          {library.data?.folder ? (
+            <Disclosure title="Technical details" summary="Rules folder">
+              <MonoText muted>{`Folder: ${library.data.folder}`}</MonoText>
+            </Disclosure>
+          ) : null}
+        </Card>
+      </Section>
+
+      {editing !== null ? (
+        <RuleEditorDialog
+          key={editing}
+          name={editing === "new" ? null : editing}
+          taken={rules.map((rule) => rule.name)}
+          onClose={() => setEditing(null)}
+          onSaved={(name, syncErrors) =>
+            setNotice(
+              syncErrors.length > 0
+                ? { tone: "warning", title: `${name} saved, but not every sandbox got it`, description: syncErrors.map((entry) => `${entry.host}: ${entry.error}`).join("\n") }
+                : { tone: "success", title: `${name} saved`, description: "The sandboxes that use it get it from their agents' next session." },
+            )
+          }
+        />
+      ) : null}
+      <ImportRulesDialog visible={importing} onClose={() => setImporting(false)} onDone={setNotice} />
+
+      <Dialog
+        visible={removing !== null}
+        title={removing ? `Remove ${removing}?` : "Remove rule?"}
+        onClose={() => setRemoving(null)}
+        actions={
+          <>
+            <Button label="Cancel" variant="secondary" onPress={() => setRemoving(null)} />
+            <Button
+              label="Remove from library"
+              variant="danger"
+              busy={remove.isPending}
+              onPress={() => {
+                if (!removing) return;
+                const rule = removing;
+                setRemoving(null);
+                setNotice(null);
+                remove.mutate(rule);
+              }}
+            />
+          </>
+        }
+      >
+        <HelperText>This deletes the rule from the library. It is refused while a sandbox or a template has it (take it out there first).</HelperText>
+      </Dialog>
+    </View>
+  );
+}
+
+/** Add a rule (a name and its Markdown), or change one's text. */
+function RuleEditorDialog({
+  name,
+  taken,
+  onClose,
+  onSaved,
+}: {
+  /** The rule edited; null: a new one. */
+  name: string | null;
+  taken: readonly string[];
+  onClose(): void;
+  onSaved(name: string, syncErrors: readonly { host: string; error: string }[]): void;
+}) {
+  const tokens = useKitTokens();
+  const save = useSaveRule();
+  const current = useRuleText(name);
+  const [newName, setNewName] = useState("");
+  const [text, setText] = useState<string | null>(null);
+  const shown = text ?? current.data?.text ?? "";
+  const trimmedName = newName.trim().replace(/\.md$/, "");
+  const nameError =
+    name !== null
+      ? null
+      : trimmedName === ""
+        ? null
+        : !RULE_NAME_PATTERN.test(trimmedName)
+          ? "Letters, digits, '.', '-' and '_', with '/' between folders (frontend/style)."
+          : taken.includes(trimmedName)
+            ? "A rule of that name is in the library: edit it instead."
+            : null;
+  const tooBig = new TextEncoder().encode(shown).length > RULE_MAX_BYTES;
+  const valid = (name !== null || (trimmedName !== "" && !nameError)) && shown.trim() !== "" && !tooBig && (name === null || current.data !== undefined);
+  const changed = name === null || (text !== null && text !== current.data?.text);
+
+  function submit() {
+    if (!valid || !changed || save.isPending) return;
+    const target = name ?? trimmedName;
+    save.mutate(
+      { name: target, text: shown, ...(name !== null ? { replace: true } : {}) },
+      {
+        onSuccess: (result) => {
+          onSaved(result.name, result.syncErrors);
+          onClose();
+        },
+      },
+    );
+  }
+
+  return (
+    <Dialog
+      visible
+      title={name ? `Edit ${name}` : "Add a rule"}
+      onClose={onClose}
+      actions={
+        <>
+          <Button label="Cancel" variant="secondary" onPress={onClose} />
+          <Button label="Save rule" busyLabel="Saving…" variant="primary" busy={save.isPending} disabled={!valid || !changed} onPress={submit} />
+        </>
+      }
+    >
+      <View style={{ gap: 12 }}>
+        {name === null ? (
+          <Field label="Name" hint="Its path in the library, without .md. Folders are kept (frontend/style)." error={nameError}>
+            <Input value={newName} onChangeText={setNewName} accessibilityLabel="Rule name" placeholder="team-workflow" monospace invalid={Boolean(nameError)} />
+          </Field>
+        ) : null}
+        {name !== null && current.isLoading ? <Skeleton lines={4} height={14} /> : null}
+        {current.error ? <Alert tone="destructive" title="Could not read the rule" description={errorMessage(current.error)} /> : null}
+        {name === null || current.data ? (
+          <Field
+            label="Text (Markdown)"
+            hint="A `paths:` frontmatter makes it conditional for Claude Code only; the other agents get the text without its frontmatter, for every file."
+            error={tooBig ? `A rule is at most ${RULE_MAX_BYTES / 1024} KiB.` : null}
+          >
+            <TextInput
+              value={shown}
+              onChangeText={setText}
+              multiline
+              accessibilityLabel="Rule text"
+              placeholder="## Team workflow"
+              placeholderTextColor={tokens.subtleForeground}
+              style={{
+                minHeight: 220,
+                maxHeight: 420,
+                borderWidth: 1,
+                borderColor: tooBig ? tokens.tones.destructive.solid : tokens.input,
+                borderRadius: 8,
+                padding: 10,
+                color: tokens.foreground,
+                fontSize: 13,
+                lineHeight: 19,
+                fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+                textAlignVertical: "top",
+              }}
+            />
+          </Field>
+        ) : null}
+        {save.error ? <Alert tone="destructive" title="Could not save the rule" description={errorMessage(save.error)} /> : null}
+      </View>
+    </Dialog>
+  );
+}
+
+function ImportRulesDialog({
+  visible,
+  onClose,
+  onDone,
+}: {
+  visible: boolean;
+  onClose(): void;
+  onDone(notice: { title: string; description: string; tone: "success" | "warning" }): void;
+}) {
+  const run = useImportRules();
+  const [replace, setReplace] = useState(false);
+
+  return (
+    <Dialog
+      visible={visible}
+      title="Import this host's rules"
+      onClose={onClose}
+      actions={
+        <>
+          <Button label="Cancel" variant="secondary" onPress={onClose} />
+          <Button
+            label={replace ? "Import and replace" : "Import"}
+            busyLabel="Importing…"
+            variant={replace ? "danger" : "primary"}
+            busy={run.isPending}
+            onPress={() =>
+              run.mutate(replace, {
+                onSuccess: (result) => {
+                  setReplace(false);
+                  onClose();
+                  const lines = [
+                    result.added.length > 0 ? `Added: ${result.added.join(", ")}.` : null,
+                    result.replaced.length > 0 ? `Replaced: ${result.replaced.join(", ")}.` : null,
+                    result.unchanged.length > 0 ? `Already the same: ${result.unchanged.join(", ")}.` : null,
+                    ...result.skipped.map((entry) => `Skipped ${entry.path}: ${entry.reason}.`),
+                    ...result.syncErrors.map((entry) => `${entry.host} did not get the new text: ${entry.error}.`),
+                  ].filter((line): line is string => line !== null);
+                  onDone({
+                    tone: result.skipped.length + result.syncErrors.length > 0 ? "warning" : "success",
+                    title: `Imported from ${result.folder}`,
+                    description: lines.join("\n") || "Nothing to import.",
+                  });
+                },
+              })
+            }
+          />
+        </>
+      }
+    >
+      <View style={{ gap: 12 }}>
+        <HelperText>
+          Copies the rules in this host's ~/.claude/rules (Claude Code's user rules, folders kept) into the library. Nothing changes in that folder.
+        </HelperText>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <View style={{ flex: 1 }}>
+            <HelperText>Replace rules of the same name that have another text in the library.</HelperText>
+          </View>
+          <Switch value={replace} onValueChange={setReplace} accessibilityLabel="Replace library rules of the same name" />
+        </View>
+        {replace ? (
+          <Alert
+            tone="warning"
+            title="Same-name rules will be replaced"
+            description="The library's text of each rule with the same name is overwritten by this host's, and the sandboxes that use it get it from their agents' next session."
+          />
+        ) : null}
+        {run.error ? <Alert tone="destructive" title="Could not import rules" description={errorMessage(run.error)} /> : null}
+      </View>
+    </Dialog>
+  );
+}
+
+/**
  * The Templates tab of Sandbox hosts: each template with what it stores and lacks, the skills and MCP
  * servers it has that are gone, Edit (name, skills, MCP servers, resources) and Delete. A sandbox is
  * created from one in New sandbox workspace; any working sandbox becomes one from its Details.
@@ -329,7 +655,7 @@ export function TemplatesSection({ hosts }: { hosts: readonly ListedHost[] }) {
       <Section title={`Templates${templates.data ? ` (${list.length})` : ""}`}>
         <Card>
           <HelperText>
-            A template is what a new sandbox starts from: agents with their access and credentials, skills, MCP servers and resources. Pick one at the top
+            A template is what a new sandbox starts from: agents with their access and credentials, each agent's skills, rules and MCP, the MCP servers and resources. Pick one at the top
             of New sandbox workspace; turn any working sandbox into one from its Details. A template is a copy: changing it changes no sandbox.
           </HelperText>
           {templates.isLoading ? <Skeleton lines={3} height={16} /> : null}
@@ -342,7 +668,7 @@ export function TemplatesSection({ hosts }: { hosts: readonly ListedHost[] }) {
             <View role="list" accessibilityLabel="Templates" style={{ gap: 12 }}>
               {list.map((template, index) => {
                 const credentials = templateCredentialsLine(template);
-                const gone = [...(template.missingSkills ?? []), ...(template.missingMcp ?? [])];
+                const gone = [...(template.missingSkills ?? []), ...(template.missingMcp ?? []), ...template.missingRules];
                 return (
                   <ItemRow
                     key={template.id}
@@ -368,6 +694,10 @@ export function TemplatesSection({ hosts }: { hosts: readonly ListedHost[] }) {
                         {template.missingMcp && template.missingMcp.length > 0 ? (
                           <HelperText tone="destructive">{`MCP servers no longer registered: ${template.missingMcp.join(", ")}`}</HelperText>
                         ) : null}
+                        {template.missingRules.length > 0 ? (
+                          <HelperText tone="destructive">{`Rules no longer in the rules library: ${template.missingRules.join(", ")}`}</HelperText>
+                        ) : null}
+                        <ProfileSummaries profiles={templateProfiles(template, template.agents)} note={false} />
                       </View>
                     }
                     aside={
@@ -422,13 +752,18 @@ export function TemplatesSection({ hosts }: { hosts: readonly ListedHost[] }) {
   );
 }
 
-/** Rename a template and change its skills, MCP servers, memory and CPUs. Agents and credentials change by saving it again. */
+/**
+ * Rename a template and change each agent's skills, rules and MCP, its MCP servers, memory and CPUs.
+ * Agents and credentials change by saving it again.
+ */
 function EditTemplateDialog({ template, templates, onClose }: { template: TemplateView; templates: readonly TemplateView[]; onClose(): void }) {
   const edit = useEditTemplate();
   const library = useSkillsLibrary();
+  const rulesLibrary = useRulesLibrary();
   const registry = useMcpRegistry();
+  const original = templateProfiles(template, template.agents);
   const [name, setName] = useState(template.name);
-  const [skills, setSkills] = useState<string[]>(template.skills);
+  const [profiles, setProfiles] = useState(original);
   const [mcp, setMcp] = useState<string[]>(template.mcp);
   const memoryText = gibText(template.memoryMiB);
   const cpusText = template.cpus === null ? "" : String(template.cpus);
@@ -440,11 +775,17 @@ function EditTemplateDialog({ template, templates, onClose }: { template: Templa
   const memoryMiB = resourceValue(memory, { min: 1, scale: 1024, inherited: { text: memoryText, value: template.memoryMiB } });
   const cpuCount = resourceValue(cpus, { min: 1, inherited: { text: cpusText, value: template.cpus } });
   const skillNames = library.data && !library.data.error ? library.data.skills.map((skill) => skill.name) : null;
+  const ruleNames = rulesLibrary.data ? rulesLibrary.data.rules.map((rule) => rule.name) : null;
   const serverNames = registry.data?.listed ? registry.data.servers.map((server) => server.name) : null;
   const same = (a: readonly string[], b: readonly string[]) => a.join() === b.join();
+  const profilesChanged = !sameProfiles(profiles, original);
   const changed =
-    trimmed !== template.name || !same(skills, template.skills) || !same(mcp, template.mcp) || memoryMiB !== template.memoryMiB || cpuCount !== template.cpus;
-  const valid = trimmed !== null && !taken && memoryMiB !== "invalid" && cpuCount !== "invalid";
+    trimmed !== template.name || profilesChanged || !same(mcp, template.mcp) || memoryMiB !== template.memoryMiB || cpuCount !== template.cpus;
+  // Profiles are checked against both libraries on the server: a change waits for them to be read.
+  const listsReady = !profilesChanged || (skillNames !== null && ruleNames !== null);
+  const valid = trimmed !== null && !taken && memoryMiB !== "invalid" && cpuCount !== "invalid" && listsReady;
+  const columns = profiles.map((profile) => ({ id: profile.id, label: agentLabel(profile.id) }));
+  const has = (field: "skills" | "rules") => (column: string, item: string) => (profiles.find((profile) => profile.id === column)?.[field] ?? []).includes(item);
 
   function submit() {
     if (!valid || !changed || edit.isPending) return;
@@ -452,7 +793,7 @@ function EditTemplateDialog({ template, templates, onClose }: { template: Templa
       {
         id: template.id,
         ...(trimmed !== template.name ? { name: trimmed! } : {}),
-        ...(!same(skills, template.skills) ? { skills } : {}),
+        ...(profilesChanged ? { profiles: profiles.map((profile) => ({ id: profile.id, skills: profile.skills, rules: profile.rules, mcp: profile.mcp })) } : {}),
         ...(!same(mcp, template.mcp) ? { mcp } : {}),
         ...(memoryMiB !== template.memoryMiB ? { memoryMiB } : {}),
         ...(cpuCount !== template.cpus ? { cpus: cpuCount } : {}),
@@ -477,18 +818,54 @@ function EditTemplateDialog({ template, templates, onClose }: { template: Templa
         <Field label="Name" error={trimmed === null ? "1 to 80 characters." : taken ? `There is a template named "${taken.name}".` : null}>
           <Input value={name} onChangeText={setName} accessibilityLabel="Template name" invalid={trimmed === null || Boolean(taken)} />
         </Field>
-        <Field label={`Skills (${skills.length})`}>
+        <Field label="Skills per agent">
           {skillNames ? (
-            skillNames.length + skills.length > 0 ? (
-              <PickList maxHeight={220} label="Template skills" names={skillNames} chosen={skills} onChange={setSkills} goneDetail="No longer in the library: remove it to create from this template." />
+            skillNames.length + goneItems(profiles, "skills", skillNames).length > 0 ? (
+              <ProfileMatrix
+                maxHeight={220}
+                label="Template skills"
+                names={skillNames}
+                columns={columns}
+                isOn={has("skills")}
+                onCell={(column, item, on) => setProfiles(cellToggled(profiles, column, "skills", item, on, skillNames))}
+                onColumn={(column, on) => setProfiles(columnSet(profiles, column, "skills", skillNames, on))}
+                gone={goneItems(profiles, "skills", skillNames)}
+                goneDetail="No longer in the library: turn it off to create from this template."
+              />
             ) : (
               <HelperText>The skills library is empty.</HelperText>
             )
           ) : library.isLoading ? (
             <Skeleton lines={2} height={14} />
           ) : (
-            <HelperText tone="warning">The skills library cannot be read now: the skills stay as they are.</HelperText>
+            <HelperText tone="warning">The skills library cannot be read now: the profiles cannot be changed until it can.</HelperText>
           )}
+        </Field>
+        <Field label="Rules per agent">
+          {ruleNames ? (
+            ruleNames.length + goneItems(profiles, "rules", ruleNames).length > 0 ? (
+              <ProfileMatrix
+                maxHeight={200}
+                label="Template rules"
+                names={ruleNames}
+                columns={columns}
+                isOn={has("rules")}
+                onCell={(column, item, on) => setProfiles(cellToggled(profiles, column, "rules", item, on, ruleNames))}
+                onColumn={(column, on) => setProfiles(columnSet(profiles, column, "rules", ruleNames, on))}
+                gone={goneItems(profiles, "rules", ruleNames)}
+                goneDetail="No longer in the rules library: turn it off to create from this template."
+              />
+            ) : (
+              <HelperText>The rules library is empty.</HelperText>
+            )
+          ) : rulesLibrary.isLoading ? (
+            <Skeleton lines={2} height={14} />
+          ) : (
+            <HelperText tone="warning">The rules library cannot be read now: the profiles cannot be changed until it can.</HelperText>
+          )}
+        </Field>
+        <Field label="MCP per agent" hint="An agent gets every MCP server of the sandbox, or none.">
+          <AgentMcpList profiles={profiles} onChange={(agent, on) => setProfiles(mcpSet(profiles, agent, on))} />
         </Field>
         <Field label={`MCP servers (${mcp.length})`}>
           {serverNames ? (

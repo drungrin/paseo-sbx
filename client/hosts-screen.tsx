@@ -42,9 +42,11 @@ import {
   useUnpublishHostPort,
 } from "./host-queries";
 import { HostSecretsSection } from "./host-secrets";
+import { HostRulesSection } from "./host-rules";
+import { rulesUnion } from "../shared/profiles";
 import { HostSkillsSection } from "./host-skills";
 import { hostRowLine } from "./library";
-import { SkillsLibrarySection, TemplatesSection } from "./library-screens";
+import { RulesLibrarySection, SkillsLibrarySection, TemplatesSection } from "./library-screens";
 import { TurnIntoTemplateDialog } from "./template-dialogs";
 import { MODE_TEXT } from "./workspace-folders";
 
@@ -168,10 +170,10 @@ export function InProgressSection({
   );
 }
 
-type DetailTab = "ports" | "agents" | "folders" | "network" | "kubernetes" | "skills" | "mcp" | "secrets";
+type DetailTab = "ports" | "agents" | "folders" | "network" | "kubernetes" | "skills" | "rules" | "mcp" | "secrets";
 
 /** Sandbox hosts' top-level tabs: the sandboxes, and what new ones start from and choose. */
-type ScreenTab = "sandboxes" | "templates" | "skills" | "mcp";
+type ScreenTab = "sandboxes" | "templates" | "skills" | "rules" | "mcp";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
@@ -423,6 +425,7 @@ function HostDetailView({
   const chip = data && data.exists !== null ? sandboxStatus(status) : STATE_META[record.state];
   const disk = data?.disk ?? null;
   const diskTotal = disk ? (disk.filesystemBytes ?? 0) + (disk.dockerBytes ?? 0) : null;
+  const rulesCount = rulesUnion(record.profiles ?? []).length;
   const publishedCount = record.state === "active" ? (data?.ports ?? []).filter((p) => !p.paseo).length : record.ports.length;
   const blockedCount = network.data?.blocked.length ?? 0;
 
@@ -619,6 +622,7 @@ function HostDetailView({
           { value: "network", label: "Network", badge: blockedCount > 0 ? `${blockedCount} blocked` : undefined },
           { value: "kubernetes", label: "Kubernetes", badge: record.kubeAccess ? "On" : undefined },
           { value: "skills", label: "Skills", badge: record.skills === null ? "All" : String(record.skills.length) },
+          { value: "rules", label: "Rules", badge: rulesCount > 0 ? String(rulesCount) : undefined },
           { value: "mcp", label: "MCP", badge: String(record.mcp.length) },
           { value: "secrets", label: "Secrets" },
         ]}
@@ -631,6 +635,9 @@ function HostDetailView({
       {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}
       {tab === "skills" ? (
         <HostSkillsSection key={record.name} record={record} onManage={() => onManage("skills")} onRecreate={() => setTab("agents")} />
+      ) : null}
+      {tab === "rules" ? (
+        <HostRulesSection key={record.name} record={record} onManage={() => onManage("rules")} onRecreate={() => setTab("agents")} />
       ) : null}
       {tab === "mcp" ? <HostMcpSection record={record} onManage={() => onManage("mcp")} /> : null}
       {tab === "secrets" ? <HostSecretsSection record={record} /> : null}
@@ -674,13 +681,13 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   return (
     <Frame
       title="Sandbox hosts"
-      description="Manage isolated Docker Sandboxes VMs (ports, agents, network rules, skills, MCP servers, secrets), the templates new ones start from, the skills library and the MCP servers."
+      description="Manage isolated Docker Sandboxes VMs (ports, agents, network rules, skills, rules, MCP servers, secrets), the templates new ones start from, the skills and rules libraries and the MCP servers."
       notes={[
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
         "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
         "Recreate (under a host's Agents tab) rebuilds the VM with updated agents, keeping its name, port, workspace mode and folders; in clone mode also its branch and the commits in the staging clone. A host's Folders tab changes its additional folders the same way (Apply recreates the VM, keeping everything else).",
-        "Templates, the skills library and the MCP servers belong to every sandbox host; each sandbox chooses its own skills and MCP servers, live, in its Details.",
+        "Templates, the skills and rules libraries and the MCP servers belong to every sandbox host; each sandbox chooses, live in its Details, its MCP servers and each agent's skills, rules and MCP on or off.",
       ]}
       compact={layout.compact}
       theme={theme}
@@ -695,6 +702,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
           { value: "sandboxes", label: "Sandboxes", badge: listed.length > 0 ? String(listed.length) : undefined },
           { value: "templates", label: "Templates", badge: templateCount ? String(templateCount) : undefined },
           { value: "skills", label: "Skills" },
+          { value: "rules", label: "Rules" },
           { value: "mcp", label: "MCP servers" },
         ]}
       />
@@ -703,6 +711,8 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         <TemplatesSection hosts={listed} />
       ) : section === "skills" ? (
         <SkillsLibrarySection />
+      ) : section === "rules" ? (
+        <RulesLibrarySection />
       ) : section === "mcp" ? (
         <McpServersSection hosts={records.data && !records.error ? hosts : null} templates={templates.data && !templates.error ? templates.data.templates : null} />
       ) : selectedRecord ? (

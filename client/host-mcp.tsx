@@ -21,12 +21,15 @@ import { MCP_HEADER_PATTERN, MCP_NAME_PATTERN, mcpNameFromUrl } from "../shared/
 import { errorMessage } from "./format";
 import { hostTitle } from "../shared/workspace";
 import { HelperText, ItemRow } from "./frame";
-import { useAddHostMcp, useHostMcp, useMcpRegistry, useRemoveHostMcp, useSetHostMcp } from "./host-queries";
+import { useAddHostMcp, useHostMcp, useHostProfiles, useMcpRegistry, useRemoveHostMcp, useSetAgentMcp, useSetHostMcp } from "./host-queries";
+import { AgentMcpList } from "./profile-matrix";
+import { NEXT_SESSION_NOTE } from "./profiles";
 import { mcpUsers, usersLine } from "./library";
 
 /**
  * A sandbox host's MCP servers: what it is to have against what its gateway has loaded, changed live
- * with a switch per registered server (its repository's next sandboxes start with the same choice).
+ * with a switch per registered server (its repository's next sandboxes start with the same choice);
+ * and, per agent, whether it gets them at all (`AgentMcpSection`).
  * The registry itself (register, sign-in commands, remove) is the MCP servers tab of Sandbox hosts.
  */
 export function HostMcpSection({ record, onManage }: { record: ListedHost; onManage?(): void }) {
@@ -144,7 +147,46 @@ export function HostMcpSection({ record, onManage }: { record: ListedHost; onMan
           )}
         </Card>
       </Section>
+
+      <AgentMcpSection record={record} />
     </View>
+  );
+}
+
+/**
+ * Whether each agent of a sandbox gets its MCP servers: sbx gives every agent one gateway with all of
+ * them, so it is all or none per agent (a per-server choice per agent cannot be kept: the gateway can
+ * call any server it serves). A running VM changes at once, a stopped one at its next start.
+ */
+function AgentMcpSection({ record }: { record: ListedHost }) {
+  const own = useHostProfiles(record.name);
+  const set = useSetAgentMcp(record.name);
+  const pending = set.isPending ? set.variables : undefined;
+  const profiles = (own.data?.profiles ?? []).map((profile) => {
+    const changed = pending?.find((entry) => entry.id === profile.id);
+    return changed ? { ...profile, mcp: changed.mcp } : profile;
+  });
+  const mcpError = set.data?.mcpError ?? own.data?.mcpError ?? null;
+  return (
+    <Section title="MCP per agent">
+      <Card>
+        <HelperText>{`An agent either gets every MCP server of this sandbox or none: they all come through one gateway. ${NEXT_SESSION_NOTE}`}</HelperText>
+        {own.isLoading ? <Skeleton lines={2} height={14} /> : null}
+        {own.error ? <Alert tone="destructive" title="Could not load this sandbox's agents" description={errorMessage(own.error)} /> : null}
+        {mcpError ? <Alert tone="destructive" title="An agent's MCP could not be changed in the VM" description={`${mcpError}. It is applied again at the next start.`} /> : null}
+        {set.error ? <Alert tone="destructive" title="Could not change an agent's MCP" description={errorMessage(set.error)} /> : null}
+        {own.data && own.data.profiles === null ? (
+          <HelperText tone="warning">{`${record.name} was made before per-sandbox skills, so it has no profiles: Recreate it (Agents tab) to choose MCP per agent.`}</HelperText>
+        ) : own.data ? (
+          <AgentMcpList
+            profiles={profiles}
+            disabled={set.isPending}
+            busy={pending?.[0]?.id ?? null}
+            onChange={(agent, on) => set.mutate([{ id: agent, mcp: on }])}
+          />
+        ) : null}
+      </Card>
+    </Section>
   );
 }
 
