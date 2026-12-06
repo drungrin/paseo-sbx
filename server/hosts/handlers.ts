@@ -38,6 +38,14 @@ import {
   setHostSecretRpc,
   setHostSkillsRpc,
   skillsLibraryRpc,
+  hostProfilesRpc,
+  importRulesRpc,
+  readRuleRpc,
+  removeRuleRpc,
+  rulesLibraryRpc,
+  saveRuleRpc,
+  setAgentMcpRpc,
+  setHostRulesRpc,
   startHostRpc,
   stopHostRpc,
   unpublishHostPortRpc,
@@ -52,6 +60,8 @@ import {
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
 import { profilesOf } from "../../shared/profiles";
+import { agentMcpError, setAgentMcp } from "./agent-mcp";
+import { importRules, readRule, removeRule, rulesLibraryView, rulesSyncError, saveRule, setHostRules } from "./rules";
 import { CATALOG } from "../../shared/catalog";
 import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
@@ -316,6 +326,28 @@ export function registerHostHandlers(
     existingRecord(deps, name);
     const record = await setHostSkills(deps, name, { skills, profiles });
     return { skills: record.skills ?? [], profiles: profilesOf(record, startingMix(record)), syncError: skillsSyncError(name) };
+  });
+  server.handle(rulesLibraryRpc, async () => rulesLibraryView(deps.paths));
+  server.handle(readRuleRpc, async ({ name }) => ({ name, text: readRule(deps.paths, name) }));
+  server.handle(saveRuleRpc, async ({ name, text, replace }) => ({ name, syncErrors: await saveRule(deps, name, text, replace) }));
+  server.handle(importRulesRpc, async ({ replace }) => importRules(deps, replace));
+  server.handle(removeRuleRpc, async ({ name }) => {
+    removeRule(deps.paths, name);
+    return { removed: true };
+  });
+  server.handle(hostProfilesRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    return { profiles: profilesOf(record, startingMix(record)), skillsMount: record.skillsMount, rulesError: rulesSyncError(name), mcpError: agentMcpError(name) };
+  });
+  server.handle(setHostRulesRpc, async ({ name, profiles }) => {
+    existingRecord(deps, name);
+    const record = await setHostRules(deps, name, profiles);
+    return { profiles: profilesOf(record, startingMix(record)) ?? [], rulesError: rulesSyncError(name) };
+  });
+  server.handle(setAgentMcpRpc, async ({ name, agents }) => {
+    existingRecord(deps, name);
+    const record = await setAgentMcp(deps, name, agents);
+    return { profiles: profilesOf(record, startingMix(record)) ?? [], mcpError: agentMcpError(name) };
   });
   server.handle(hostSecretsRpc, async ({ name }) => {
     existingRecord(deps, name);

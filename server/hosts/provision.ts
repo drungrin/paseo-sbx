@@ -8,7 +8,7 @@ import { hostTitle, type MountInput, type WorkspaceMode } from "../../shared/wor
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, startingMix, type HostRecord } from "../../shared/hosts";
 import { MCP_NAME_PATTERN } from "../../shared/mcp";
-import { profilesOf, resolveProfiles, skillsUnion, type AgentProfile } from "../../shared/profiles";
+import { profileOf, profilesOf, resolveProfiles, rulesUnion, skillsUnion, type AgentProfile, type ProfileInput } from "../../shared/profiles";
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
 import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, guestProviders, mixOf, piFiles, servicesOf, type GuestEndpoint } from "./agents";
 import { approveCredentials } from "./bindings";
@@ -21,6 +21,7 @@ import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, mcpSettled, registeredHostMcp, staticMcp } from "./mcp";
 import { agentSkillsDir, checkSkills, profilesDir, readLibrary, removeSkillsDir, syncSkills } from "./skills";
+import { checkRules, syncRules } from "./rules";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
@@ -81,8 +82,8 @@ export interface CreateHostInput {
   mcp?: string[];
   /** Its skills from the library, every agent's unless `profiles` says otherwise; omitted: every skill the library has now. */
   skills?: string[];
-  /** Some agents' skills (`shared/profiles.ts`); an agent left out gets `skills`. */
-  profiles?: { id: string; skills: string[] }[];
+  /** Some agents' profiles (`shared/profiles.ts`): a field left out gets `skills`, no rules, MCP on. */
+  profiles?: ProfileInput[];
   /** The template it is made from, already applied to the rest (`templates.ts`): only recorded. */
   template?: { id: string; name: string };
 }
@@ -199,6 +200,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
   const profiles = resolveProfiles(mix.map((agent) => agent.id), skills, input.profiles);
   // The given profiles' skills, checked against the library as the sandbox's are.
   if (input.profiles?.length) await checkSkills(deps.run, skillsUnion(input.profiles));
+  checkRules(deps.paths, rulesUnion(profiles));
   return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles };
 }
 
@@ -433,6 +435,10 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   for (const agent of mix) mkdirSync(agentSkillsDir(deps.paths, name, agent.id), { recursive: true, mode: 0o700 });
   mkdirSync(profiles, { recursive: true, mode: 0o700 });
   void refreshHostSkills(deps, readRecord(deps.paths, name)!);
+  // Its agents' rules, before B's launch links them: plugin files only, written at once.
+  await syncRules(deps, name).catch((error: unknown) => {
+    console.warn(`[paseo-sbx] ${name}: writing its agents' rules: ${message(error)}`);
+  });
 
   step("Creating the VM");
   // PROVISIONAL: choosing an agent approves its credential's domains (`bindings.ts`).
@@ -843,8 +849,8 @@ export interface RecreateHostInput {
   mcp?: string[];
   /** Every agent's skills from now on, unless `profiles` says otherwise; omitted, each keeps its own (a host from before per-sandbox skills gets every library skill). */
   skills?: string[];
-  /** Some agents' profiles from now on: their `skills`, or `like` another agent's as recorded (`recreatedProfiles`). */
-  profiles?: { id: string; skills?: string[]; like?: string }[];
+  /** Some agents' profiles from now on: their `skills`, `rules` and `mcp`, or `like` another agent's as recorded (`recreatedProfiles`). */
+  profiles?: { id: string; skills?: string[]; rules?: string[]; mcp?: boolean; like?: string }[];
 }
 
 /**
@@ -857,16 +863,18 @@ function checkRecreatedProfiles(given: RecreateHostInput["profiles"], agents: re
     if (!agents.includes(profile.id)) throw new Error(`a profile was given for ${profile.id}, which is not one of the agents asked for`);
     if (seen.has(profile.id)) throw new Error(`two profiles were given for ${profile.id}`);
     seen.add(profile.id);
-    if (profile.skills === undefined && profile.like === undefined) throw new Error(`${profile.id}'s profile needs skills, or another agent to be like`);
-    if (profile.skills !== undefined && profile.like !== undefined) throw new Error(`${profile.id}'s profile has skills and another agent to be like: give one of them`);
+    const own = profile.skills !== undefined || profile.rules !== undefined || profile.mcp !== undefined;
+    if (!own && profile.like === undefined) throw new Error(`${profile.id}'s profile needs skills, rules or MCP, or another agent to be like`);
+    if (own && profile.like !== undefined) throw new Error(`${profile.id}'s profile has its own choices and another agent to be like: give one of them`);
     if (profile.like !== undefined && !recorded.includes(profile.like)) throw new Error(`${profile.id} cannot be like ${profile.like}, which the sandbox does not have`);
   }
 }
 
 /**
- * Each agent's profile after a Recreate: the one given (its skills, else the recorded profile of the
- * agent it is `like`), else `skills` when given for every agent, else its own recorded one, else (an
- * agent added) every skill the sandbox has. A removed agent's profile goes with it.
+ * Each agent's profile after a Recreate, field by field: the one given (its skills, rules and MCP,
+ * else the recorded profile of the agent it is `like`), else (skills) `skills` when given for every
+ * agent, else its own recorded one, else (an agent added) every skill and rule the sandbox has, MCP
+ * on. A removed agent's profile goes with it.
  */
 export function recreatedProfiles(
   agents: readonly string[],
@@ -876,13 +884,12 @@ export function recreatedProfiles(
 ): AgentProfile[] {
   return agents.map((id) => {
     const given = input.profiles?.find((profile) => profile.id === id);
-    const own =
-      given?.skills ??
-      (given?.like !== undefined ? recorded.find((profile) => profile.id === given.like)?.skills : undefined) ??
-      input.skills ??
-      recorded.find((profile) => profile.id === id)?.skills ??
-      sandbox;
-    return { id, skills: [...new Set(own)] };
+    const like = given?.like !== undefined ? recorded.find((profile) => profile.id === given.like) : undefined;
+    const own = recorded.find((profile) => profile.id === id);
+    return profileOf(id, given?.skills ?? like?.skills ?? input.skills ?? own?.skills ?? sandbox, {
+      rules: given?.rules ?? like?.rules ?? own?.rules ?? rulesUnion(recorded),
+      mcp: given?.mcp ?? like?.mcp ?? own?.mcp ?? true,
+    });
   });
 }
 
@@ -960,8 +967,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
   const givenSkills = input.skills || record.skills === null ? await recreatedSkills(deps.run, record, input.skills ?? null) : null;
   checkRecreatedProfiles(input.profiles, mix.map((agent) => agent.id), startingMix(record));
-  const givenProfileSkills = skillsUnion((input.profiles ?? []).map((profile) => ({ skills: profile.skills ?? [] })));
+  const givenProfileSkills = skillsUnion(input.profiles ?? []);
   if (givenProfileSkills.length > 0) await checkSkills(deps.run, givenProfileSkills);
+  checkRules(deps.paths, rulesUnion(input.profiles ?? []));
   // Its own secrets: kept in the copy, or given; one sbx has that is neither is refused here.
   const secrets = recreatedSecrets(name, copy, (await listHostSecrets(deps.run, name)).sandbox, input.secrets ?? []);
   checkSecrets(secrets);
@@ -1287,10 +1295,16 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
 
 /** Refreshes a host's skills folders, each agent's or the shared one (its VM sees them live); a failure is logged and kept for its screen. Never rejects. */
 export async function refreshHostSkills(deps: Pick<HostDeps, "paths" | "run">, record: HostRecord): Promise<void> {
-  if (record.skills === null) return;
-  await syncSkills(deps, record.name).catch((error: unknown) => {
-    console.warn(`[paseo-sbx] ${record.name}: refreshing its skills: ${message(error)}`);
+  // Its rules too: they live beside its skills, in its profiles folder.
+  const rules = syncRules(deps, record.name).catch((error: unknown) => {
+    console.warn(`[paseo-sbx] ${record.name}: refreshing its rules: ${message(error)}`);
   });
+  if (record.skills !== null) {
+    await syncSkills(deps, record.name).catch((error: unknown) => {
+      console.warn(`[paseo-sbx] ${record.name}: refreshing its skills: ${message(error)}`);
+    });
+  }
+  await rules;
 }
 
 /** At plugin start, without `paseo`: B daemons of active sandbox hosts run again. */

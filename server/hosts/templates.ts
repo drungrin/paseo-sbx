@@ -8,7 +8,7 @@ import {
   type TemplateAccess,
   type TemplateView,
 } from "../../shared/hosts";
-import { profilesOf, resolveProfiles, skillsUnion, type AgentProfile } from "../../shared/profiles";
+import { profileOf, profilesOf, resolveProfiles, rulesUnion, skillsUnion, type AgentProfile, type ProfileInput } from "../../shared/profiles";
 import type { MountInput, WorkspaceMode } from "../../shared/workspace";
 import { agentModes, planEndpoint } from "./access";
 import { checkSecrets, mixOf } from "./agents";
@@ -17,6 +17,7 @@ import { registeredHostMcp } from "./mcp";
 import type { HostPaths } from "./paths";
 import { chooseMcp, isCreating, type CreateHostInput } from "./provision";
 import { readRecord } from "./records";
+import { checkRules, listRules, templateRules } from "./rules";
 import type { SbxRunner } from "./sbx";
 import { listHostSecrets } from "./secrets";
 import { checkSkills, readLibrary } from "./skills";
@@ -73,7 +74,15 @@ export function templateView(paths: HostPaths, template: Template, library: read
     ],
     missingSkills: library ? templateSkills(template).filter((skill) => !library.includes(skill)) : null,
     missingMcp: registry ? template.mcp.filter((server) => !registry.includes(server)) : null,
+    missingRules: missingRules(paths, templateRules(template)),
   };
+}
+
+/** The rules of a list the rules library no longer has. */
+function missingRules(paths: HostPaths, rules: readonly string[]): string[] {
+  if (rules.length === 0) return [];
+  const library = new Set(listRules(paths));
+  return rules.filter((rule) => !library.has(rule));
 }
 
 /** Every template, with what is gone from the library and the registry (each read once; null when sbx could not tell, with why). */
@@ -206,7 +215,7 @@ export async function saveTemplateFromHost(deps: TemplateDeps, input: SaveFromHo
     } catch (error) {
       throw new Error(`the skills library cannot be read, and ${record.name} sees all of it: ${message(error)}`);
     }
-    profiles = agents.map((id) => ({ id, skills: [...library] }));
+    profiles = agents.map((id) => profileOf(id, library));
   }
   const template = store(
     deps,
@@ -239,7 +248,7 @@ export interface SaveTemplateInput {
   access?: Record<string, AccessInput>;
   secrets?: { service: string; value?: string }[];
   skills?: string[];
-  profiles?: { id: string; skills: string[] }[];
+  profiles?: ProfileInput[];
   mcp?: string[];
   memoryMiB?: number | null;
   cpus?: number | null;
@@ -313,6 +322,7 @@ export async function saveTemplate(deps: TemplateDeps, input: SaveTemplateInput)
   // Every agent's profile, written out: what a creation from it gives each agent.
   const profiles = resolveProfiles(mix.map((agent) => agent.id), input.skills ?? [], input.profiles);
   await checkSkills(deps.run, skillsUnion(profiles));
+  checkRules(deps.paths, rulesUnion(profiles));
   const mcp = await chooseMcp(deps, "a template", input.mcp ?? [], async () => []);
   const template = store(
     deps,
@@ -341,7 +351,7 @@ export interface EditTemplateInput {
   id: string;
   name?: string;
   skills?: string[];
-  profiles?: { id: string; skills: string[] }[];
+  profiles?: ProfileInput[];
   mcp?: string[];
   memoryMiB?: number | null;
   cpus?: number | null;
@@ -349,13 +359,18 @@ export interface EditTemplateInput {
 
 /**
  * Each agent's profile in a template: its own, else (a template made before profiles) the template's
- * skills.
+ * skills, no rules, MCP on.
  */
 export function templateProfiles(template: Pick<Template, "agents" | "skills" | "profiles">): AgentProfile[] {
   return template.agents.map((id) => {
     const own = template.profiles.find((profile) => profile.id === id);
-    return { id, skills: [...(own ? own.skills : template.skills)] };
+    return own ? profileOf(id, own.skills, own) : profileOf(id, template.skills);
   });
+}
+
+/** A profile with the fields given in `input` over `base`. */
+function overProfile(base: AgentProfile, input: ProfileInput | undefined, skills?: readonly string[]): AgentProfile {
+  return profileOf(base.id, input?.skills ?? skills ?? base.skills, { rules: input?.rules ?? base.rules, mcp: input?.mcp ?? base.mcp });
 }
 
 /**
@@ -367,7 +382,8 @@ export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput)
   // sbx first; then the template is read again and written with nothing awaited in between, so a
   // save or remove meanwhile is not undone.
   if (input.profiles) resolveProfiles(before.agents, [], input.profiles);
-  const skills = input.skills !== undefined || input.profiles !== undefined ? await checkSkills(deps.run, [...(input.skills ?? []), ...(input.profiles ?? []).flatMap((profile) => profile.skills)]) : undefined;
+  const skills = input.skills !== undefined || input.profiles !== undefined ? await checkSkills(deps.run, [...(input.skills ?? []), ...(input.profiles ?? []).flatMap((profile) => profile.skills ?? [])]) : undefined;
+  checkRules(deps.paths, (input.profiles ?? []).flatMap((profile) => profile.rules ?? []));
   const mcp = input.mcp !== undefined ? await chooseMcp(deps, "a template", input.mcp, async () => []) : undefined;
   const template = oneTemplate(deps.paths, input.id);
   const next: Template = { ...template, updatedAt: (deps.now ?? Date.now)() };
@@ -379,10 +395,12 @@ export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput)
   if (skills !== undefined) {
     // Again on the template as read now: a save meanwhile may have changed its agents.
     if (input.profiles) resolveProfiles(template.agents, [], input.profiles);
-    const profiles = resolveProfiles(
-      template.agents,
-      [],
-      templateProfiles(template).map((profile) => input.profiles?.find((given) => given.id === profile.id) ?? (input.skills !== undefined ? { id: profile.id, skills: input.skills } : profile)),
+    const profiles = templateProfiles(template).map((profile) =>
+      overProfile(
+        profile,
+        input.profiles?.find((given) => given.id === profile.id),
+        input.skills,
+      ),
     );
     next.profiles = profiles;
     next.skills = skillsUnion(profiles);
@@ -448,18 +466,22 @@ export async function applyTemplate(deps: TemplateDeps, input: CreateRpcInput & 
   for (const service of inherited) if (!(service in secrets)) missing.push(`the ${service} secret`);
   if (missing.length > 0) throw new Error(`${named} lacks ${missing.join(", ")}: give ${missing.length > 1 ? "them" : "it"} to create from it`);
 
-  // Each agent's skills: given for it, else given for every agent, else the template's for it, else
-  // (an agent the template does not have) every skill the template has.
+  // Each agent's profile, field by field: given for it, else (skills) given for every agent, else the
+  // template's for it, else (an agent the template does not have) every skill and rule the template
+  // has, MCP on.
   if (input.profiles) resolveProfiles(agents, [], input.profiles);
   const own = templateProfiles(template);
   const fromTemplate = new Set<string>();
+  const rulesFromTemplate = new Set<string>();
   const profiles = agents.map((id) => {
-    const given = input.profiles?.find((profile) => profile.id === id)?.skills ?? input.skills;
-    if (given) return { id, skills: [...given] };
-    const skills = own.find((profile) => profile.id === id)?.skills ?? templateSkills(template);
-    for (const skill of skills) fromTemplate.add(skill);
-    return { id, skills };
+    const given = input.profiles?.find((profile) => profile.id === id);
+    const base = own.find((profile) => profile.id === id) ?? profileOf(id, templateSkills(template), { rules: templateRules(template) });
+    if (!given?.skills && !input.skills) for (const skill of base.skills) fromTemplate.add(skill);
+    if (!given?.rules) for (const rule of base.rules) rulesFromTemplate.add(rule);
+    return overProfile(base, given, input.skills);
   });
+  const goneRules = missingRules(deps.paths, [...rulesFromTemplate]);
+  if (goneRules.length > 0) throw new Error(`${named} has rules no longer in the rules library: ${goneRules.join(", ")}: edit it, or choose the rules`);
   if (fromTemplate.size > 0) {
     let library: string[];
     try {

@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import type { GuestProvider, piFiles } from "./agents";
 import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
-import { AGENT_SKILL_LINKS, GUEST_HOME, GUEST_PROFILES } from "../../shared/workspace";
+import { basename } from "node:path";
+import { AGENT_RULE_LINKS, AGENT_SKILL_LINKS, CODEX_AGENTS_FILE, CODEX_RULES_END, CODEX_RULES_START, GUEST_HOME, GUEST_PROFILES, RULES_FILE, RULES_FOLDER } from "../../shared/workspace";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, GUEST_FRONT_KEY } from "./kubernetes";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
@@ -90,31 +91,147 @@ const ANTIGRAVITY_GEMINI = [
  */
 export const GUEST_DISPLACED = `${GUEST_HOME}/.paseo-sbx-displaced`;
 
+const fail = (what: string) => `{ echo "${NOTICE_PREFIX}${what}" >&2; psbx_failed=1; }`;
+
 /**
- * A per-agent VM's skills (`skillsMount: "per-agent"`): B's launch makes each agent's skills folder
- * (`AGENT_SKILL_LINKS`) a symlink to its folder in the profiles mount, every time (a Recreate makes a
- * new VM; the links survive a stop). An empty folder there is replaced; one with files (skills
- * installed in the VM) is moved to `GUEST_DISPLACED`, so the agent gets only its profile's. A step
- * that fails is a notice for Details (`NOTICE_PREFIX`), and B starts anyway.
+ * A per-agent VM's skills and rules (`skillsMount: "per-agent"`): B's launch makes each agent's skills
+ * folder (`AGENT_SKILL_LINKS`) and rules (`AGENT_RULE_LINKS`) a symlink to its own in the profiles
+ * mount, every time (a Recreate makes a new VM; the links survive a stop), and writes Codex's rules
+ * into its `AGENTS.md` (`codexRulesLines`). An empty folder or file there is replaced; one with files
+ * (skills or rules made in the VM) is moved to `GUEST_DISPLACED`, so the agent gets only its
+ * profile's. A step that fails is a notice for Details (`NOTICE_PREFIX`), and B starts anyway.
  */
 export function profileLinks(record: Pick<HostRecord, "skillsMount" | "mix">): string[] {
   if (record.skillsMount !== "per-agent") return [];
-  const agents = record.mix.map((entry) => entry.id).filter((id) => AGENT_SKILL_LINKS[id]);
-  if (agents.length === 0) return [];
-  const fail = (what: string) => `echo "${NOTICE_PREFIX}${what}" >&2`;
-  const aside = `${GUEST_DISPLACED}/$a`;
-  // One function, defined in the line B's launch runs: an `if` keeps its own `;` (never `then;`).
+  const ids = record.mix.map((entry) => entry.id);
+  const skills = ids.filter((id) => AGENT_SKILL_LINKS[id]);
+  const rules = ids.filter((id) => AGENT_RULE_LINKS[id]);
+  if (skills.length === 0 && rules.length === 0 && !ids.includes("codex")) return [];
+  const aside = `${GUEST_DISPLACED}/$x`;
+  // Functions defined in the line B's launch runs: an `if` keeps its own `;` (never `then;`).
+  // psbx_link TARGET SOURCE AGENT WHAT ASIDE: a folder of skills or rules.
   const link =
-    'psbx_link() { t="$1"; s="$2"; a="$3"; ' +
+    'psbx_link() { t="$1"; s="$2"; a="$3"; w="$4"; x="$5"; ' +
     'if [ -L "$t" ]; then [ "$(readlink "$t")" = "$s" ] || ln -sfn "$s" "$t"; ' +
     'elif [ -d "$t" ]; then ' +
     `if rmdir "$t" 2>/dev/null; then ln -s "$s" "$t"; ` +
-    `elif [ ! -e "${aside}" ] && mkdir -p "${GUEST_DISPLACED}" && mv "$t" "${aside}"; then ln -s "$s" "$t" && ${fail(`$t had skills of its own: moved to ${aside}, so that $a gets only its profile's`)}; ` +
-    `else ${fail("$t has skills of its own that could not be moved: $a gets them, not its profile's")}; fi; ` +
-    `elif [ -e "$t" ]; then ${fail("$t is not a folder: left as it is, so $a gets none of its profile's skills")}; ` +
+    `elif [ ! -e "${aside}" ] && mkdir -p "${GUEST_DISPLACED}" && mv "$t" "${aside}"; then ln -s "$s" "$t" && ${fail(`$t had $w of its own: moved to ${aside}, so that $a gets only its profile's`)}; ` +
+    `else ${fail("$t has $w of its own that could not be moved: $a gets them, not its profile's")}; fi; ` +
+    `elif [ -e "$t" ]; then ${fail("$t is not a folder: left as it is, so $a gets none of its profile's $w")}; ` +
     'else mkdir -p "$(dirname "$t")" && ln -s "$s" "$t"; ' +
-    `fi || ${fail("could not link $t to $s: $a may not get its profile's skills")}; }`;
-  return [link, ...agents.map((id) => `psbx_link "${AGENT_SKILL_LINKS[id]}" "${GUEST_PROFILES}/${id}/skills" "${id}"`)];
+    `fi || ${fail("could not link $t to $s: $a may not get its profile's $w")}; }`;
+  // psbx_flink TARGET SOURCE AGENT ASIDE: one instructions file.
+  const flink =
+    'psbx_flink() { t="$1"; s="$2"; a="$3"; x="$4"; ' +
+    'if [ -L "$t" ]; then [ "$(readlink "$t")" = "$s" ] || ln -sfn "$s" "$t"; ' +
+    'elif [ -f "$t" ]; then ' +
+    `if [ ! -s "$t" ]; then rm -f "$t" && ln -s "$s" "$t"; ` +
+    `elif [ ! -e "${aside}" ] && mkdir -p "${GUEST_DISPLACED}" && mv "$t" "${aside}"; then ln -s "$s" "$t" && ${fail(`$t had rules of its own: moved to ${aside}, so that $a gets only its profile's`)}; ` +
+    `else ${fail("$t has rules of its own that could not be moved: $a gets them, not its profile's")}; fi; ` +
+    `elif [ -e "$t" ]; then ${fail("$t is not a file: left as it is, so $a gets none of its profile's rules")}; ` +
+    'else mkdir -p "$(dirname "$t")" && ln -s "$s" "$t"; ' +
+    `fi || ${fail("could not link $t to $s: $a may not get its profile's rules")}; }`;
+  const ruleLines = rules.map((id) => {
+    const target = AGENT_RULE_LINKS[id]!;
+    return target.kind === "folder"
+      ? `psbx_link "${target.path}" "${GUEST_PROFILES}/${id}/${RULES_FOLDER}" "${id}" rules "${id}-rules"`
+      : `psbx_flink "${target.path}" "${GUEST_PROFILES}/${id}/${RULES_FILE}" "${id}" "${id}-${basename(target.path)}"`;
+  });
+  return [
+    ...(skills.length > 0 || rules.some((id) => AGENT_RULE_LINKS[id]!.kind === "folder") ? [link] : []),
+    ...(rules.some((id) => AGENT_RULE_LINKS[id]!.kind === "file") ? [flink] : []),
+    ...skills.map((id) => `psbx_link "${AGENT_SKILL_LINKS[id]}" "${GUEST_PROFILES}/${id}/skills" "${id}" skills "${id}"`),
+    ...ruleLines,
+    ...(ids.includes("codex") ? codexRulesLines() : []),
+  ];
+}
+
+/**
+ * Codex's rules: Codex reads no rules folder, and an `AGENTS.override.md` would hide sbx's guidance
+ * (spike S8), so they go in a block of its `AGENTS.md`, between the plugin's markers, after sbx's
+ * guidance: the block is taken out and written again from `GUEST_PROFILES/codex/RULES.md` (none when
+ * that is empty or missing), the rest of the file as it was. sbx keeps an appended block across
+ * restarts. Run by B's launch, and by `sbx exec` when Codex's rules change in a running VM.
+ */
+export function codexRulesLines(): string[] {
+  const from = `${GUEST_PROFILES}/codex/${RULES_FILE}`;
+  const f = CODEX_AGENTS_FILE;
+  return [
+    'psbx_codex_rules() { ' +
+      `f="${f}"; s="${from}"; ` +
+      `{ mkdir -p "$(dirname "$f")" && touch "$f" && awk -v a='${CODEX_RULES_START}' -v b='${CODEX_RULES_END}' '$0==a{k=1} !k{print} $0==b{k=0}' "$f" > "$f.psbx" && ` +
+      `{ [ ! -s "$s" ] || { { [ -z "$(tail -c1 "$f.psbx")" ] || echo >> "$f.psbx"; } && { echo '${CODEX_RULES_START}'; cat "$s"; echo '${CODEX_RULES_END}'; } >> "$f.psbx"; }; } && ` +
+      'mv "$f.psbx" "$f" && ' +
+      `{ [ ! -s "$s" ] || grep -qxF '${CODEX_RULES_START}' "$f"; }; } || { rm -f "$f.psbx"; ${fail("could not write Codex's rules into $f: codex may not get its profile's rules")}; }; }`,
+    "psbx_codex_rules",
+  ];
+}
+
+/** Where sbx registers its MCP gateway for each agent (spike S8), and the file's format. */
+export const AGENT_MCP_FILES: Readonly<Record<string, { path: string; format: "json" | "toml" }>> = {
+  claude: { path: `${GUEST_HOME}/.claude.json`, format: "json" },
+  codex: { path: `${GUEST_HOME}/.codex/config.toml`, format: "toml" },
+  antigravity: { path: `${GUEST_HOME}/.gemini/config/mcp_config.json`, format: "json" },
+  pi: { path: `${GUEST_HOME}/.pi/agent/mcp.json`, format: "json" },
+};
+/** sbx's name for its gateway in the agents' MCP settings. */
+export const MCP_GATEWAY_ENTRY = "mcp-gateway";
+/** Where the VM keeps each agent's gateway entry taken out, to put it back when MCP is on again. */
+export const GUEST_MCP_KEPT = `${GUEST_HOME}/.paseo-sbx-mcp`;
+
+/**
+ * Each agent's MCP on or off (`profiles[].mcp`), in the VM: sbx gives every agent one gateway entry
+ * with all the sandbox's servers and puts it back at every VM start for Claude, Codex and Antigravity
+ * (not Pi), so B's launch takes it out again for an agent that is off, keeping it in
+ * `GUEST_MCP_KEPT`, and puts the kept one back for an agent that is on and lacks it. Each change is
+ * read back; a failure is a notice. Nothing for a host without profiles (every agent on, as sbx
+ * leaves it). Run also by `sbx exec` when an agent's MCP changes in a running VM.
+ */
+export function agentMcpLines(record: Pick<HostRecord, "mix" | "profiles">, only?: readonly string[]): string[] {
+  if (!record.profiles) return [];
+  const agents = record.mix.map((entry) => entry.id).filter((id) => AGENT_MCP_FILES[id] && (!only || only.includes(id)));
+  if (agents.length === 0) return [];
+  const e = MCP_GATEWAY_ENTRY;
+  const kept = `${GUEST_MCP_KEPT}/$a`;
+  // psbx_mcp_json FILE AGENT on|off
+  const json =
+    'psbx_mcp_json() { f="$1"; a="$2"; ' +
+    `if [ "$3" = off ]; then ` +
+    `if [ -s "$f" ] && jq -e '.mcpServers["${e}"] != null' "$f" >/dev/null 2>&1; then ` +
+    `{ mkdir -p "${GUEST_MCP_KEPT}" && jq '.mcpServers["${e}"]' "$f" > "${kept}.json" && jq 'del(.mcpServers["${e}"])' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f"; } || rm -f "$f.psbx"; fi; ` +
+    `{ [ ! -s "$f" ] || jq -e '.mcpServers["${e}"] == null' "$f" >/dev/null 2>&1; } || ${fail("could not take the MCP gateway out of $f: $a still gets the sandbox's MCP servers")}; ` +
+    `elif [ -s "${kept}.json" ] && ! { [ -s "$f" ] && jq -e '.mcpServers["${e}"] != null' "$f" >/dev/null 2>&1; }; then ` +
+    `{ { [ -s "$f" ] || { mkdir -p "$(dirname "$f")" && echo '{}' > "$f"; }; } && jq --slurpfile k "${kept}.json" '.mcpServers["${e}"] = $k[0]' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f" && rm -f "${kept}.json"; } || { rm -f "$f.psbx"; ${fail("could not put the MCP gateway back in $f: $a may not get the sandbox's MCP servers until the VM starts again")}; }; ` +
+    "fi; }";
+  // psbx_mcp_toml FILE AGENT on|off: the `[mcp_servers.mcp-gateway]` table and its subtables.
+  const table = `^\\[mcp_servers\\.${e}[].]`;
+  const toml =
+    'psbx_mcp_toml() { f="$1"; a="$2"; ' +
+    `if [ "$3" = off ]; then ` +
+    `if [ -s "$f" ] && grep -q '${table}' "$f"; then ` +
+    `{ mkdir -p "${GUEST_MCP_KEPT}" && awk '/^\\[/{k=($0 ~ /${table}/)} k' "$f" > "${kept}.toml" && awk '/^\\[/{k=($0 ~ /${table}/)} !k' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f"; } || rm -f "$f.psbx"; fi; ` +
+    `{ [ ! -s "$f" ] || ! grep -q '${table}' "$f"; } || ${fail("could not take the MCP gateway out of $f: $a still gets the sandbox's MCP servers")}; ` +
+    `elif [ -s "${kept}.toml" ] && ! { [ -s "$f" ] && grep -q '${table}' "$f"; }; then ` +
+    `{ mkdir -p "$(dirname "$f")" && touch "$f" && { [ -z "$(tail -c1 "$f")" ] || echo >> "$f"; } && cat "${kept}.toml" >> "$f" && rm -f "${kept}.toml"; } || ${fail("could not put the MCP gateway back in $f: $a may not get the sandbox's MCP servers until the VM starts again")}; ` +
+    "fi; }";
+  const formats = new Set(agents.map((id) => AGENT_MCP_FILES[id]!.format));
+  return [
+    ...(formats.has("json") ? [json] : []),
+    ...(formats.has("toml") ? [toml] : []),
+    ...agents.map((id) => {
+      const file = AGENT_MCP_FILES[id]!;
+      const on = record.profiles!.find((profile) => profile.id === id)?.mcp ?? true;
+      return `psbx_mcp_${file.format} "${file.path}" "${id}" ${on ? "on" : "off"}`;
+    }),
+  ];
+}
+
+/**
+ * A script for `sbx exec` from launch lines: run in order, it fails (code 1, its notices on stderr)
+ * when one of them failed, so the caller can say so.
+ */
+export function execScript(lines: readonly string[]): string {
+  return ["psbx_failed=", ...lines, '[ -z "$psbx_failed" ]'].join("; ");
 }
 
 export async function readGuestPassword(run: SbxRunner, sandbox: string): Promise<string> {
@@ -127,8 +244,9 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
  * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Host gateway
  * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
- * token), with Kubernetes the kubeconfigs, with Antigravity's endpoint its `modelProvider`, and on a
- * per-agent VM each agent's skills link (`profileLinks`). Nothing from this daemon's environment, and
+ * token), with Kubernetes the kubeconfigs, with Antigravity's endpoint its `modelProvider`, on a
+ * per-agent VM each agent's skills and rules (`profileLinks`), and each agent's MCP on or off
+ * (`agentMcpLines`). Nothing from this daemon's environment, and
  * no key in the command line.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
@@ -147,6 +265,7 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
     ...(gateway ? [`ANTHROPIC_AUTH_TOKEN="$(cat "${GUEST_FRONT_KEY}")"`, "export ANTHROPIC_AUTH_TOKEN"] : []),
     ...(record.access.some((entry) => entry.id === "antigravity" && entry.mode === "endpoint") ? [ANTIGRAVITY_GEMINI] : []),
     ...profileLinks(record),
+    ...agentMcpLines(record),
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",

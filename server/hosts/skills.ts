@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
 import { join } from "node:path";
 import { z } from "zod";
 import { startingMix, type HostRecord } from "../../shared/hosts";
-import { profilesOf, skillsUnion, type AgentProfile } from "../../shared/profiles";
+import { profileOf, profilesOf, skillsUnion, type AgentProfile, type ProfileInput } from "../../shared/profiles";
 import { SKILL_NAME_PATTERN } from "../../shared/skills";
 import { hostTitle } from "../../shared/workspace";
 import type { HostPaths } from "./paths";
@@ -314,7 +314,8 @@ export async function checkSkills(run: SbxRunner, skills: readonly string[]): Pr
 /** `skills` for every agent, `profiles` (each an agent's skills) for some. */
 export interface SkillsChoice {
   skills?: readonly string[];
-  profiles?: readonly { id: string; skills: readonly string[] }[];
+  /** Only their skills are read (`hosts.rules-set` and `hosts.agent-mcp-set` change the rest): an agent given without skills keeps its own. */
+  profiles?: readonly ProfileInput[];
 }
 
 /**
@@ -339,7 +340,7 @@ export async function setHostSkills(
   }
   // Checked and recorded between library changes: a skill removed meanwhile is not recorded.
   const updated = await libraryTurn(async () => {
-    await checkSkills(deps.run, [...(skills ?? []), ...(profiles ?? []).flatMap((profile) => profile.skills)]);
+    await checkSkills(deps.run, [...(skills ?? []), ...(profiles ?? []).flatMap((profile) => profile.skills ?? [])]);
     // Checked again with nothing awaited before the write: a Recreate that started meanwhile has read
     // the choice already, so a later one is refused rather than lost.
     const current = readRecord(deps.paths, name);
@@ -359,8 +360,10 @@ export async function setHostSkills(
     }
     const recorded = profilesOf(current, agents) ?? [];
     const chosen: AgentProfile[] = agents.map((id) => {
-      const own = profiles?.find((given) => given.id === id)?.skills ?? skills ?? recorded.find((profile) => profile.id === id)?.skills ?? [];
-      return { id, skills: [...new Set(own)] };
+      const mine = recorded.find((profile) => profile.id === id);
+      const own = profiles?.find((given) => given.id === id)?.skills ?? skills ?? mine?.skills ?? [];
+      // Its rules and MCP stay as they are.
+      return profileOf(id, own, mine ?? {});
     });
     return updateRecord(deps.paths, name, { profiles: chosen, skills: skillsUnion(chosen) });
   });

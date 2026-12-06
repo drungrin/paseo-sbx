@@ -53,6 +53,7 @@ function template(extra: Partial<TemplateView> = {}): TemplateView {
     updatedAt: 1,
     credentials: [],
     missingSkills: [],
+    missingRules: [],
     missingMcp: [],
     ...extra,
   };
