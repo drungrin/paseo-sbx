@@ -858,6 +858,7 @@ function checkRecreatedProfiles(given: RecreateHostInput["profiles"], agents: re
     if (seen.has(profile.id)) throw new Error(`two profiles were given for ${profile.id}`);
     seen.add(profile.id);
     if (profile.skills === undefined && profile.like === undefined) throw new Error(`${profile.id}'s profile needs skills, or another agent to be like`);
+    if (profile.skills !== undefined && profile.like !== undefined) throw new Error(`${profile.id}'s profile has skills and another agent to be like: give one of them`);
     if (profile.like !== undefined && !recorded.includes(profile.like)) throw new Error(`${profile.id} cannot be like ${profile.like}, which the sandbox does not have`);
   }
 }

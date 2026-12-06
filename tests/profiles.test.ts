@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -65,5 +65,17 @@ describe("B's launch linking each agent's skills", () => {
     expect(launch()).not.toMatch(/moved to/);
     expect(readlinkSync(home(AGENT_SKILL_LINKS.claude!))).toBe(home(`${GUEST_PROFILES}/claude/skills`));
     expect(existsSync(home(`${GUEST_DISPLACED}/claude`))).toBe(false);
+  });
+
+  it("points a link that goes elsewhere at the profile, and leaves skills alone when a folder already moved aside is in the way", () => {
+    mkdirSync(home(`${GUEST_HOME}/.claude`), { recursive: true });
+    symlinkSync(join(root, "elsewhere"), home(AGENT_SKILL_LINKS.claude!));
+    mkdirSync(join(home(`${GUEST_DISPLACED}/antigravity`), "older"), { recursive: true });
+    mkdirSync(join(home(AGENT_SKILL_LINKS.antigravity!), "own"), { recursive: true });
+    const notices = launch();
+    expect(readlinkSync(home(AGENT_SKILL_LINKS.claude!))).toBe(home(`${GUEST_PROFILES}/claude/skills`));
+    expect(notices).toMatch(/config\/skills has skills of its own that could not be moved: antigravity gets them, not its profile's/);
+    expect(readdirSync(home(AGENT_SKILL_LINKS.antigravity!))).toEqual(["own"]);
+    expect(readdirSync(home(`${GUEST_DISPLACED}/antigravity`))).toEqual(["older"]);
   });
 });

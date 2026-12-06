@@ -377,6 +377,8 @@ export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput)
     next.name = input.name.trim();
   }
   if (skills !== undefined) {
+    // Again on the template as read now: a save meanwhile may have changed its agents.
+    if (input.profiles) resolveProfiles(template.agents, [], input.profiles);
     const profiles = resolveProfiles(
       template.agents,
       [],

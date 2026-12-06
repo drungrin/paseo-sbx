@@ -2705,6 +2705,7 @@ exec "${realGit}" "$@"
         [[{ id: "pi", skills: [] }], /profile was given for pi, which is not one of the agents asked for/],
         [[{ id: "codex", like: "pi" }], /codex cannot be like pi, which the sandbox does not have/],
         [[{ id: "codex" }], /codex's profile needs skills, or another agent to be like/],
+        [[{ id: "codex", skills: [], like: "claude" }], /codex's profile has skills and another agent to be like: give one of them/],
         [[{ id: "codex", skills: ["nope"] }], /not in the skills library: nope/],
       ];
       for (const [profiles, why] of refused) {

@@ -84,8 +84,9 @@ const ANTIGRAVITY_GEMINI = [
 ].join("; ");
 
 /**
- * Where B's launch moves a folder of skills found where an agent's link goes (`profileLinks`): out of
- * every agent's reach. Not under `~/.paseo-sbx`, which sbx makes root's as the profiles mount's parent.
+ * Where B's launch moves a folder of skills found where an agent's link goes (`profileLinks`): outside
+ * every folder an agent reads skills from (any agent of the VM can still read it). Not under
+ * `~/.paseo-sbx`, which sbx makes root's as the profiles mount's parent.
  */
 export const GUEST_DISPLACED = `${GUEST_HOME}/.paseo-sbx-displaced`;
 
