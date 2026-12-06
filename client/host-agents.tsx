@@ -10,8 +10,8 @@ import { errorMessage, recreatable, startingMix } from "./format";
 import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
-import { mountDrafts, mountsInvalid, recreateMounts, type MountDraft } from "./mount-drafts";
-import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
+import { mountLine } from "../shared/workspace";
+import { MODE_TEXT } from "./workspace-folders";
 
 function ownAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes): string {
   const { onCards, others } = ownSecretsAdvice(own, mix, modes);
@@ -25,7 +25,7 @@ function ownAdvice(own: readonly string[], mix: readonly string[], modes: Chosen
  * A sandbox host's agents & recreate flow: pick agents, optional per-sandbox keys and Kubernetes
  * context, then confirm Recreate in a clear dialog showing what is preserved vs. discarded.
  */
-export function HostAgentsSection({ record, compact = false }: { record: HostRecord; compact?: boolean }) {
+export function HostAgentsSection({ record, onFolders }: { record: HostRecord; onFolders?(): void }) {
   const tokens = useKitTokens();
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
@@ -37,8 +37,6 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
   // Starts from the recorded access: each agent's mode, an endpoint's URL and options, never a token.
   const [drafts, setDrafts] = useState<AccessDrafts>(() => preloadDrafts(record.access));
   const [confirmOpen, setConfirmOpen] = useState(false);
-  // Starts from the recorded extra folders; sent only when changed (the server checks the recorded ones again).
-  const [extras, setExtras] = useState<MountDraft[]>(() => mountDrafts(record.mounts));
   const direct = record.mode === "direct";
 
   const modes = chosenModes(mix, known, drafts);
@@ -48,7 +46,6 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
     (mix.length === 0 ? "Select at least one agent." : null) ??
     accessProblem(mix, known, drafts, record.access) ??
     (badKey(mix, keys, modes) ? "An agent key is not a single line." : null) ??
-    (mountsInvalid(extras) ? "Check the additional folders." : null) ??
     (!recreatable(record) ? "This sandbox is no longer ready to recreate." : null) ??
     (!kubernetes.ready ? "Check the sandbox's Kubernetes selection or wait for its settings to finish loading." : null);
   const ready = blocker === null;
@@ -58,7 +55,6 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
     if (!ready || recreate.isPending) return;
     const typed = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts, record.access);
-    const mounts = recreateMounts(extras, record.mounts);
     setConfirmOpen(false);
     recreate.mutate(
       {
@@ -67,7 +63,6 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
         kubeAccess: kubernetes.grant,
         ...(typed.length > 0 ? { secrets: typed } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
-        ...(mounts ? { mounts } : {}),
       },
       {
         onSuccess: () => {
@@ -82,8 +77,8 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
     <Card>
       <HelperText>
         {direct
-          ? "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents and additional folders selected below at the current release versions, over the same folder, keeping this host's name and port."
-          : "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents and additional folders selected below at the current release versions while keeping this host's name, port, branch and staging clone."}
+          ? "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions, over the same folder, keeping this host's name, port and additional folders."
+          : "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions while keeping this host's name, port, branch, staging clone and additional folders."}
       </HelperText>
       <HelperText>{`Workspace mode: ${MODE_TEXT[record.mode].short} (fixed for this sandbox; create a new one to change it).`}</HelperText>
 
@@ -105,14 +100,18 @@ export function HostAgentsSection({ record, compact = false }: { record: HostRec
       />
 
       <Divider />
-      <ExtraFolders
-        drafts={extras}
-        onDrafts={setExtras}
-        compact={compact}
-        disabled={recreate.isPending}
-        workspace={{ mode: record.mode, root: record.source, repository: record.repository }}
-      />
-      {direct ? <HelperText tone="warning">{DIRECT_RISK}</HelperText> : null}
+      <View accessibilityLabel="Additional folders kept" style={{ gap: 4 }}>
+        <HelperText>
+          {record.mounts.length > 0
+            ? `Additional folders, mounted again as they are:\n${record.mounts.map((mount) => `+ ${mountLine(mount)}`).join("\n")}`
+            : "No additional folders."}
+        </HelperText>
+        {onFolders ? (
+          <View style={{ flexDirection: "row" }}>
+            <Button label="Change folders" size="sm" variant="secondary" onPress={onFolders} />
+          </View>
+        ) : null}
+      </View>
 
       {kubernetes.available ? (
         <Disclosure

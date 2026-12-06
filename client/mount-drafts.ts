@@ -1,6 +1,6 @@
 import { checkTarget, isInside, type MountInput, type WorkspaceMode } from "../shared/workspace";
 
-/** An extra folder as typed on New sandbox workspace or Recreate: the host path, its path in the sandbox (empty: the same), read-only. */
+/** An extra folder as typed on New sandbox workspace or the Folders tab: the host path, its path in the sandbox (empty: the same), read-only. */
 export interface MountDraft {
   path: string;
   target: string;
@@ -80,7 +80,7 @@ export function mountPayload(drafts: readonly MountDraft[]): MountInput[] {
 }
 
 /**
- * What Recreate sends as `mounts`: undefined when the rows are the recorded folders (the server keeps
+ * What the Folders tab's Apply (a Recreate) sends as `mounts`: undefined when the rows are the recorded folders (the server keeps
  * and checks those again), else the new list, `[]` when every folder was removed.
  */
 export function recreateMounts(drafts: readonly MountDraft[], recorded: readonly { path: string; target?: string | null; readOnly?: boolean }[]): MountInput[] | undefined {
@@ -104,7 +104,7 @@ export interface NoticeWorkspace {
 }
 
 /**
- * What New sandbox and Recreate say about an extra folder that is a worktree (or submodule) whose git
+ * What New sandbox and the Folders tab say about an extra folder that is a worktree (or submodule) whose git
  * folder lives elsewhere, following the server's rule (`plannedGitDirs`): not its top folder, its git
  * folder is not mounted; one inside the workspace folder is there read-write in direct mode, and out
  * of the VM's reach in clone mode; any other is mounted at its own path, unless another extra folder

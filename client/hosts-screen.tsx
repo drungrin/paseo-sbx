@@ -24,6 +24,7 @@ import { DockerSignInSection } from "./docker-signin";
 import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
 import { Actions, Divider, Frame, HelperText, ItemRow, MonoText, ResponsiveRow, StatusChip } from "./frame";
 import { HostAgentsSection } from "./host-agents";
+import { HostFoldersSection } from "./host-folders";
 import { HostKubernetesSection } from "./host-kubernetes";
 import { HostMcpSection, McpServersSection } from "./host-mcp";
 import { HostNetworkSection } from "./host-network";
@@ -167,7 +168,7 @@ export function InProgressSection({
   );
 }
 
-type DetailTab = "ports" | "agents" | "network" | "kubernetes" | "skills" | "mcp" | "secrets";
+type DetailTab = "ports" | "agents" | "folders" | "network" | "kubernetes" | "skills" | "mcp" | "secrets";
 
 /** Sandbox hosts' top-level tabs: the sandboxes, and what new ones start from and choose. */
 type ScreenTab = "sandboxes" | "templates" | "skills" | "mcp";
@@ -614,6 +615,7 @@ function HostDetailView({
         tabs={[
           { value: "ports", label: "Ports", badge: publishedCount > 0 ? String(publishedCount) : undefined },
           { value: "agents", label: "Agents", badge: newerVersions(record) ? "Update" : undefined },
+          { value: "folders", label: "Folders", badge: String(record.mounts.length) },
           { value: "network", label: "Network", badge: blockedCount > 0 ? `${blockedCount} blocked` : undefined },
           { value: "kubernetes", label: "Kubernetes", badge: record.kubeAccess ? "On" : undefined },
           { value: "skills", label: "Skills", badge: record.skills === null ? "All" : String(record.skills.length) },
@@ -623,7 +625,8 @@ function HostDetailView({
       />
 
       {tab === "ports" ? <PortsSection record={record} compact={compact} /> : null}
-      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} compact={compact} /> : null}
+      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} onFolders={() => setTab("folders")} /> : null}
+      {tab === "folders" ? <HostFoldersSection key={record.name} record={record} compact={compact} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} /> : null}
       {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}
       {tab === "skills" ? (
@@ -676,7 +679,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
         "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
-        "Recreate (under a host's Agents tab) rebuilds the VM with updated agents and additional folders, keeping its name, port and workspace mode; in clone mode also its branch and the commits in the staging clone.",
+        "Recreate (under a host's Agents tab) rebuilds the VM with updated agents, keeping its name, port, workspace mode and folders; in clone mode also its branch and the commits in the staging clone. A host's Folders tab changes its additional folders the same way (Apply recreates the VM, keeping everything else).",
         "Templates, the skills library and the MCP servers belong to every sandbox host; each sandbox chooses its own skills and MCP servers, live, in its Details.",
       ]}
       compact={layout.compact}

@@ -22,7 +22,7 @@ export const MODE_TEXT: Record<WorkspaceMode, { title: string; short: string; de
   },
 };
 
-/** Direct mode's risks, under its choice and on Recreate. */
+/** Direct mode's risks, under its choice in New sandbox and on the Folders tab. */
 export const DIRECT_RISK =
   "Agents can read everything in the folder (.env, keys), change or delete any file, and write .git/hooks or .git/config, which git on this host then runs. Writable extra folders carry the same risk.";
 
