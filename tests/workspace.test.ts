@@ -320,9 +320,9 @@ describe("extra folders (planMounts)", () => {
   });
 
   it("refuses an extra that targets the skills folders, the profiles mount or an agent's skills link", () => {
-    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.claude/skills" }])).toThrow(/where the sandbox's skills are mounted/);
-    for (const target of ["/home/agent/.paseo-sbx", "/home/agent/.paseo-sbx/profiles/x", "/home/agent/.codex", "/home/agent/.codex/skills", "/home/agent/.gemini/config/skills", "/home/agent/.pi/agent"]) {
-      expect(() => plan([{ path: join(root, "libs"), target }])).toThrow(/where the sandbox's skills are mounted or linked/);
+    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.claude/skills" }])).toThrow(/where the sandbox's skills or rules are mounted/);
+    for (const target of ["/home/agent/.paseo-sbx", "/home/agent/.paseo-sbx/profiles/x", "/home/agent/.codex", "/home/agent/.codex/skills", "/home/agent/.gemini/config/skills", "/home/agent/.pi/agent", "/home/agent/.claude/rules", "/home/agent/.claude/rules/x", "/home/agent/.gemini/GEMINI.md", "/home/agent/.gemini"]) {
+      expect(() => plan([{ path: join(root, "libs"), target }])).toThrow(/where the sandbox's skills or rules are mounted or linked/);
     }
     // Next to them is fine: Codex's own `.system` skills, Antigravity's settings.
     expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.codex/skills/mine" }])).not.toThrow();

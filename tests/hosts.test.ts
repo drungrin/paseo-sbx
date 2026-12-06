@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
 import { GUEST_PROFILES } from "../shared/workspace";
 import { addSkills, syncSkills } from "../server/hosts/skills";
+import { saveRule } from "../server/hosts/rules";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
@@ -1318,6 +1319,28 @@ describe("B", () => {
     children[1].emit("close", null);
     vi.advanceTimersByTime(60_000);
     expect(children).toHaveLength(2);
+  });
+
+  it("restarts B with an agent's MCP as changed while it ran, not as it was started", () => {
+    vi.useFakeTimers();
+    const launched: string[][] = [];
+    const children: EventEmitter[] = [];
+    const spawner: Spawner = (args) => {
+      launched.push(args);
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });
+      children.push(child);
+      return child as never;
+    };
+    const daemons = new HostDaemons(spawner, "/l", () => undefined);
+    const claude = (mcp: boolean) => record({ mix: [{ id: "claude", ref: "r", version: "1" }], skills: [], skillsMount: "per-agent", profiles: [{ id: "claude", skills: [], rules: [], mcp }] });
+    daemons.start(claude(true));
+    expect(launched[0]!.join(" ")).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" on');
+    daemons.update(claude(false));
+    expect(children).toHaveLength(1);
+    children[0]!.emit("close", 1);
+    vi.advanceTimersByTime(1000);
+    expect(launched[1]!.join(" ")).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" off');
+    daemons.stopAll();
   });
 
   function fakeSpawner(children: EventEmitter[]): Spawner {
@@ -2641,7 +2664,7 @@ exec "${realGit}" "$@"
       librarySkill("two");
       deps.mcpServers = async () => ["deepwiki"];
       const before = await hostWithWork();
-      const created = { record: updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] }) };
+      const created = { record: updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }] }) };
       deps.mcpServers = async () => ["exa"];
       calls = [];
       await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
@@ -2662,11 +2685,11 @@ exec "${realGit}" "$@"
       librarySkill("one");
       librarySkill("two");
       const before = await hostWithWork();
-      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] });
+      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }] });
       const install = deps.paseoInstall;
       // While Recreate syncs the Paseo copy, a change lands from the host's tabs.
       deps.paseoInstall = () => {
-        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"], profiles: [{ id: "claude", skills: ["two"] }] });
+        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"], profiles: [{ id: "claude", skills: ["two"], rules: [], mcp: true }] });
         return install();
       };
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
@@ -2697,16 +2720,18 @@ exec "${realGit}" "$@"
       librarySkill("one");
       librarySkill("two");
       const before = await hostWithWork();
-      updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] });
+      updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }] });
       credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_ANTHROPIC_MODE=none\n";
       const secrets = [{ service: "openai", value: "sk-test-2" }];
       // Refused before anything changes.
-      const refused: [{ id: string; skills?: string[]; like?: string }[], RegExp][] = [
-        [[{ id: "pi", skills: [] }], /profile was given for pi, which is not one of the agents asked for/],
+      const refused: [{ id: string; skills?: string[]; rules?: string[]; mcp?: boolean; like?: string }[], RegExp][] = [
+        [[{ id: "pi", skills: [], rules: [], mcp: true }], /profile was given for pi, which is not one of the agents asked for/],
         [[{ id: "codex", like: "pi" }], /codex cannot be like pi, which the sandbox does not have/],
-        [[{ id: "codex" }], /codex's profile needs skills, or another agent to be like/],
-        [[{ id: "codex", skills: [], like: "claude" }], /codex's profile has skills and another agent to be like: give one of them/],
-        [[{ id: "codex", skills: ["nope"] }], /not in the skills library: nope/],
+        [[{ id: "codex" }], /codex's profile needs skills, rules or MCP, or another agent to be like/],
+        [[{ id: "codex", skills: [], like: "claude" }], /codex's profile has its own choices and another agent to be like: give one of them/],
+        [[{ id: "codex", mcp: false, like: "claude" }], /codex's profile has its own choices and another agent to be like: give one of them/],
+        [[{ id: "codex", skills: ["nope"], rules: [], mcp: true }], /not in the skills library: nope/],
+        [[{ id: "codex", rules: ["nope"] }], /not in the rules library: nope/],
       ];
       for (const [profiles, why] of refused) {
         await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles })).rejects.toThrow(why);
@@ -2714,19 +2739,41 @@ exec "${realGit}" "$@"
       expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret", "mcp"].includes(args[0]))).toEqual([]);
       // An agent added and not given gets every skill the sandbox has.
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets });
-      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["one"] }], skillsMount: "per-agent" });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: ["one"], rules: [], mcp: true }], skillsMount: "per-agent" });
       // Given skills, and like another agent.
-      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] });
-      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }]);
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] });
+      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }]);
       expect(copied(before.name, "claude")).toEqual(["one", "two"]);
       expect(copied(before.name, "codex")).toEqual([]);
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", like: "claude" }] });
-      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["one", "two"] }]);
+      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: ["one", "two"], rules: [], mcp: true }]);
       // `skills` given is every agent's; a removed agent's profile and folder go.
       await recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets, skills: ["two"] });
-      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["two"], profiles: [{ id: "codex", skills: ["two"] }] });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["two"], profiles: [{ id: "codex", skills: ["two"], rules: [], mcp: true }] });
       expect(existsSync(join(paths.root, "profiles", before.name, "claude"))).toBe(false);
       expect(copied(before.name, "codex")).toEqual(["two"]);
+      // Rules and MCP: given for one, every rule the sandbox had for an agent added (none here), `like` copies them.
+      await saveRule(deps, "style", "---\npaths:\n  - src/**\n---\nTabs.\n");
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", rules: ["style"], mcp: false }] });
+      expect(readRecord(paths, before.name)?.profiles).toEqual([
+        { id: "claude", skills: ["two"], rules: [], mcp: true },
+        { id: "codex", skills: ["two"], rules: ["style"], mcp: false },
+      ]);
+      expect(readdirSync(join(paths.root, "profiles", before.name, "claude", "rules"))).toEqual([]);
+      expect(readFileSync(join(paths.root, "profiles", before.name, "codex", "RULES.md"), "utf8")).toBe("Tabs.\n");
+      const launch = daemonArgs(readRecord(paths, before.name)!, paths.paseoRuntime).at(-1)!;
+      expect(launch).toContain('psbx_link "/home/agent/.claude/rules" "/home/agent/.paseo-sbx/profiles/claude/rules" "claude" rules "claude-rules"');
+      expect(launch).toContain("psbx_codex_rules");
+      expect(launch).toContain('psbx_mcp_toml "/home/agent/.codex/config.toml" "codex" off');
+      expect(launch).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" on');
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "claude", like: "codex" }] });
+      expect(readRecord(paths, before.name)?.profiles?.[0]).toEqual({ id: "claude", skills: ["two"], rules: ["style"], mcp: false });
+      // Claude Code gets the rule as it is, its frontmatter kept.
+      expect(readFileSync(join(paths.root, "profiles", before.name, "claude", "rules", "style.md"), "utf8")).toContain("paths:");
+      // Removed and added again with nothing given: every rule the sandbox has.
+      await recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets });
+      await recreateHost(deps, hostsApi, before.name, { agents: ["codex", "claude"], secrets });
+      expect(readRecord(paths, before.name)?.profiles?.[1]).toEqual({ id: "claude", skills: ["two"], rules: ["style"], mcp: true });
     });
 
     it("moves a host made before profiles to per-agent skills, each agent with the skills it saw", async () => {
@@ -2738,7 +2785,7 @@ exec "${realGit}" "$@"
       mkdirSync(join(paths.root, "skills", before.name, "one"), { recursive: true });
       expect(daemonArgs(readRecord(paths, before.name)!, paths.paseoRuntime).at(-1)).not.toContain("psbx_link");
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
-      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }], skillsMount: "per-agent" });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }], skillsMount: "per-agent" });
       expect(copied(before.name, "claude")).toEqual(["one"]);
       // Its shared folder goes once the per-agent copies are made.
       expect(existsSync(join(paths.root, "skills", before.name))).toBe(false);
@@ -2750,7 +2797,7 @@ exec "${realGit}" "$@"
       mkdirSync(libs, { recursive: true });
       daemons.stop.mockClear();
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"], mounts: [{ path: libs, target: "/home/agent/.codex" }] })).rejects.toThrow(
-        /where the sandbox's skills are mounted or linked/,
+        /where the sandbox's skills or rules are mounted or linked/,
       );
       expect(daemons.stop).not.toHaveBeenCalled();
       expect(calls.filter((args) => args[0] === "rm" || args[0] === "create")).toEqual([]);
@@ -3308,7 +3355,7 @@ exec "${realGit}" "$@"
     expect(chosen.record.skills).toEqual(["two"]);
     expect(copied(chosen.record.name)).toEqual(["two"]);
     expect(readFileSync(join(paths.root, "profiles", chosen.record.name, "claude", "skills", "two", "SKILL.md"), "utf8")).toBe("# two\n");
-    expect(chosen.record).toMatchObject({ profiles: [{ id: "claude", skills: ["two"] }], skillsMount: "per-agent" });
+    expect(chosen.record).toMatchObject({ profiles: [{ id: "claude", skills: ["two"], rules: [], mcp: true }], skillsMount: "per-agent" });
     const all = await createHost(deps, hostsApi, { source: repo });
     expect(all.record.skills).toEqual(["one", "two"]);
     expect(copied(all.record.name)).toEqual(["one", "two"]);
@@ -3320,20 +3367,20 @@ exec "${realGit}" "$@"
     librarySkill("two");
     credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_ANTHROPIC_MODE=none\n";
     const secrets = [{ service: "openai", value: "sk-test-1" }];
-    await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"], profiles: [{ id: "codex", skills: [] }] })).rejects.toThrow(
+    await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"], profiles: [{ id: "codex", skills: [], rules: [], mcp: true }] })).rejects.toThrow(
       /profile was given for codex, which is not one of the sandbox's agents/,
     );
     await expect(
-      createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", skills: ["nope"] }] }),
+      createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", skills: ["nope"], rules: [], mcp: true }] }),
     ).rejects.toThrow(/not in the skills library: nope/);
     expect(calls.some((args) => args[0] === "create")).toBe(false);
     // Claude gets the sandbox's skills; Codex, a reviewer here, none.
-    const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, skills: ["one", "two"], profiles: [{ id: "codex", skills: [] }] });
+    const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, skills: ["one", "two"], profiles: [{ id: "codex", skills: [], rules: [], mcp: true }] });
     expect(created.record).toMatchObject({
       skills: ["one", "two"],
       profiles: [
-        { id: "claude", skills: ["one", "two"] },
-        { id: "codex", skills: [] },
+        { id: "claude", skills: ["one", "two"], rules: [], mcp: true },
+        { id: "codex", skills: [], rules: [], mcp: true },
       ],
       skillsMount: "per-agent",
     });
@@ -3346,6 +3393,20 @@ exec "${realGit}" "$@"
     const launch = daemonArgs(created.record, paths.paseoRuntime).at(-1)!;
     expect(launch).toContain('psbx_link "/home/agent/.claude/skills" "/home/agent/.paseo-sbx/profiles/claude/skills" "claude"');
     expect(launch).toContain('psbx_link "/home/agent/.codex/skills/paseo-sbx" "/home/agent/.paseo-sbx/profiles/codex/skills" "codex"');
+    // Rules and MCP per agent: a rule not in the library is refused before anything is made; the
+    // rules files are written before B's launch links them.
+    await expect(
+      createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", rules: ["nope"] }] }),
+    ).rejects.toThrow(/not in the rules library: nope/);
+    await saveRule(deps, "review", "Review well.\n");
+    const reviewer = await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, profiles: [{ id: "claude", rules: ["review"] }, { id: "codex", skills: [], mcp: false }] });
+    expect(reviewer.record.profiles).toEqual([
+      { id: "claude", skills: ["one", "two"], rules: ["review"], mcp: true },
+      { id: "codex", skills: [], rules: [], mcp: false },
+    ]);
+    expect(readFileSync(join(paths.root, "profiles", reviewer.record.name, "claude", "rules", "review.md"), "utf8")).toBe("Review well.\n");
+    expect(readFileSync(join(paths.root, "profiles", reviewer.record.name, "codex", "RULES.md"), "utf8")).toBe("");
+    expect(daemonArgs(reviewer.record, paths.paseoRuntime).at(-1)).toContain('psbx_mcp_toml "/home/agent/.codex/config.toml" "codex" off');
   });
 
   it("refuses a creation without skills given when the library cannot be read, before anything is made", async () => {
@@ -3759,6 +3820,14 @@ exec "${realGit}" "$@"
       "hosts.skills-remove",
       "hosts.host-skills",
       "hosts.skills-set",
+      "hosts.rules-library",
+      "hosts.rules-read",
+      "hosts.rules-save",
+      "hosts.rules-import",
+      "hosts.rules-remove",
+      "hosts.host-profiles",
+      "hosts.rules-set",
+      "hosts.agent-mcp-set",
       "hosts.secrets",
       "hosts.secret-set",
       "hosts.secret-remove",

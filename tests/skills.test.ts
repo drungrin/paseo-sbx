@@ -2,7 +2,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { HostRecord, Template } from "../shared/hosts";
+import { setHostSkillsRpc, type HostRecord, type Template } from "../shared/hosts";
+import type { AgentProfile } from "../shared/profiles";
 import { removeTemplate, writeTemplate } from "../server/hosts/template-store";
 
 const TEMPLATE: Template = {
@@ -315,11 +316,16 @@ describe("a host's skills folder", () => {
 });
 
 describe("a per-agent host's skills folders", () => {
+  it("takes each agent's skills alone: rules and MCP have their own calls", () => {
+    expect(setHostSkillsRpc.input.safeParse({ name: "h", profiles: [{ id: "claude", skills: [] }] }).success).toBe(true);
+    expect(setHostSkillsRpc.input.safeParse({ name: "h", profiles: [{ id: "claude", rules: ["style"] }] }).success).toBe(false);
+  });
+
   const MIX = [
     { id: "claude", ref: "docker.io/sbx/claude-mixin:1", version: "1" },
     { id: "codex", ref: "docker.io/sbx/codex-mixin:1", version: "1" },
   ];
-  const perAgent = (profiles: { id: string; skills: string[] }[], overrides: Partial<HostRecord> = {}) =>
+  const perAgent = (profiles: AgentProfile[], overrides: Partial<HostRecord> = {}) =>
     host(A, { workload: "docker.io/sbx/shell:1", mix: MIX, skillsMount: "per-agent", profiles, skills: [...new Set(profiles.flatMap((p) => p.skills))], ...overrides });
   const agentCopies = (agent: string) => {
     const dir = agentSkillsDir(paths, A, agent);
@@ -330,8 +336,8 @@ describe("a per-agent host's skills folders", () => {
     skill("one");
     skill("two");
     perAgent([
-      { id: "claude", skills: ["one", "two"] },
-      { id: "codex", skills: [] },
+      { id: "claude", skills: ["one", "two"], rules: [], mcp: true },
+      { id: "codex", skills: [], rules: [], mcp: true },
     ]);
     // A shared folder left by the Recreate that made it per-agent goes.
     mkdirSync(join(skillsDir(paths, A), "one"), { recursive: true });
@@ -341,7 +347,7 @@ describe("a per-agent host's skills folders", () => {
     expect(existsSync(agentSkillsDir(paths, A, "codex"))).toBe(true);
     expect(existsSync(skillsDir(paths, A))).toBe(false);
     expect(statSync(profilesDir(paths, A)).mode & 0o777).toBe(0o700);
-    perAgent([{ id: "codex", skills: ["two"] }], { mix: [MIX[1]!] });
+    perAgent([{ id: "codex", skills: ["two"], rules: [], mcp: true }], { mix: [MIX[1]!] });
     expect(await syncSkills({ paths, run }, A)).toEqual({ copied: ["codex: two"], removed: ["claude/"] });
     expect(readdirSync(profilesDir(paths, A))).toEqual(["codex"]);
     expect(agentCopies("codex")).toEqual(["two"]);
@@ -353,26 +359,26 @@ describe("a per-agent host's skills folders", () => {
     skill("one");
     skill("two");
     perAgent([
-      { id: "claude", skills: ["one"] },
-      { id: "codex", skills: ["one"] },
+      { id: "claude", skills: ["one"], rules: [], mcp: true },
+      { id: "codex", skills: ["one"], rules: [], mcp: true },
     ]);
-    const some = await setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [] }] });
-    expect(some).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    const some = await setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [], rules: [], mcp: true }] });
+    expect(some).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] });
     expect(agentCopies("codex")).toEqual([]);
-    const every = await setHostSkills({ paths, run }, A, { skills: ["two"], profiles: [{ id: "claude", skills: ["one", "two"] }] });
-    expect(every).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["two"] }] });
+    const every = await setHostSkills({ paths, run }, A, { skills: ["two"], profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }] });
+    expect(every).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }] });
     expect(agentCopies("claude")).toEqual(["one", "two"]);
     expect(agentCopies("codex")).toEqual(["two"]);
-    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi is not one of/);
-    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["nope"] }] })).rejects.toThrow(/not in the skills library: nope/);
-    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [] }, { id: "codex", skills: ["one"] }] })).rejects.toThrow(/two profiles/);
-    expect(readRecord(paths, A)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["two"] }]);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "pi", skills: [], rules: [], mcp: true }] })).rejects.toThrow(/pi is not one of/);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["nope"], rules: [], mcp: true }] })).rejects.toThrow(/not in the skills library: nope/);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [], rules: [], mcp: true }, { id: "codex", skills: ["one"], rules: [], mcp: true }] })).rejects.toThrow(/two profiles/);
+    expect(readRecord(paths, A)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }]);
   });
 
   it("gives a shared VM the same skills for every agent, and refuses one agent's own there", async () => {
     skill("one");
     host(A, { workload: "docker.io/sbx/shell:1", mix: MIX, skills: [] });
-    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["one"] }] })).rejects.toThrow(/Recreate it to choose per agent/);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["one"], rules: [], mcp: true }] })).rejects.toThrow(/Recreate it to choose per agent/);
     expect(await setHostSkills({ paths, run }, A, { skills: ["one"] })).toMatchObject({ skills: ["one"], profiles: null, skillsMount: "shared" });
     expect(copies(A)).toEqual(["one"]);
     expect(existsSync(profilesDir(paths, A))).toBe(false);
@@ -381,12 +387,12 @@ describe("a per-agent host's skills folders", () => {
   it("counts a skill in an agent's profile or a template's as used", async () => {
     skill("one");
     perAgent([
-      { id: "claude", skills: [] },
-      { id: "codex", skills: ["one"] },
+      { id: "claude", skills: [], rules: [], mcp: true },
+      { id: "codex", skills: ["one"], rules: [], mcp: true },
     ]);
     await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/one is chosen for a\/main/);
-    perAgent([{ id: "claude", skills: [] }, { id: "codex", skills: [] }]);
-    const template = writeTemplate(paths, { ...TEMPLATE, profiles: [{ id: "claude", skills: ["one"] }] });
+    perAgent([{ id: "claude", skills: [], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }]);
+    const template = writeTemplate(paths, { ...TEMPLATE, profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }] });
     await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/the template "Base"/);
     expect((await libraryView({ paths, run })).skills).toEqual([{ name: "one", hosts: [], templates: [{ id: template.id, name: "Base" }] }]);
   });

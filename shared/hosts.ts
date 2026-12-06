@@ -4,6 +4,7 @@ import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
 import { agentProfileSchema, skillsMountSchema } from "./profiles";
+import { RULE_MAX_BYTES, RULE_NAME_PATTERN } from "./rules";
 import { SKILL_NAME_PATTERN } from "./skills";
 import { gitDirMountSchema, hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
 
@@ -211,8 +212,19 @@ const operationViewSchema = z.object({
   startedAt: z.number(),
 });
 
-/** An agent's skills as `hosts.create`, `hosts.skills-set` and the templates take them. */
-export const profileInputSchema = z.object({ id: z.string().regex(AGENT_ID), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) });
+/**
+ * An agent's profile as `hosts.create`, `hosts.recreate` and the templates take it: a field left out
+ * comes from elsewhere (the sandbox's skills, the template's profile, the recorded one; no rules and
+ * MCP on for a new one).
+ */
+export const profileInputSchema = z.object({
+  id: z.string().regex(AGENT_ID),
+  skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+  /** Rules from the rules library (`hosts.rules-library`). */
+  rules: z.array(z.string().regex(RULE_NAME_PATTERN)).optional(),
+  /** Whether it gets the sandbox's MCP servers (all or none: one gateway serves them). */
+  mcp: z.boolean().optional(),
+});
 
 export const createHostRpc = defineRpc({
   name: "hosts.create",
@@ -262,15 +274,20 @@ export const createHostRpc = defineRpc({
      * otherwise for one. Omitted: every skill the library has now.
      */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
-    /** The skills of some agents (`shared/profiles.ts`); an agent left out gets `skills`. */
+    /**
+     * Some agents' profiles (`shared/profiles.ts`): their skills, rules and MCP; a field left out gets
+     * `skills`, no rules and MCP on (or, from a template, the template's for that agent).
+     */
     profiles: z.array(profileInputSchema).optional(),
     /**
      * A template (`templates.list`) to start from. A field left out comes from it: agents, access,
      * secrets, skills, MCP, memory and CPUs, workspace mode and extra folders. `null` or `[]` clears
      * memory, CPUs, skills, MCP, extra folders and Kubernetes; `access` and `secrets` are merged by
      * agent and by service instead, what is given winning (`secrets: null` drops the template's
-     * secrets; an agent left out of `agents` drops its access). Profiles: an agent's given here wins,
-     * else `skills` given here, else the template's profile for it, else the template's skills. A token or secret value not given
+     * secrets; an agent left out of `agents` drops its access). Profiles, field by field: an agent's
+     * given here wins, else (skills) `skills` given here, else the template's profile for it, else
+     * every skill and rule the template has. A rule of the template no longer in the library refuses
+     * the creation, named. A token or secret value not given
      * comes from the template's credentials (a token only for the same URL), and one the template
      * lacks is refused, named. A skill or MCP server of the template that
      * is gone refuses the creation, named. Kubernetes: see `kubeAccess`.
@@ -392,16 +409,19 @@ export const recreateHostRpc = defineRpc({
      */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
     /**
-     * Some agents' profiles from now on: `skills`, or `like` another agent's profile as recorded.
-     * An agent left out keeps its own (or gets `skills` when given); an agent added and left out gets
-     * every skill the sandbox has. A removed agent's profile goes. Recreate always moves the VM to
-     * per-agent skills (`skillsMount`).
+     * Some agents' profiles from now on: `skills`, `rules` and `mcp` (a field left out stays as
+     * recorded), or `like` another agent's profile as recorded. An agent left out keeps its own (or
+     * gets `skills` when given); an agent added and left out gets every skill and rule the sandbox
+     * has, MCP on. A removed agent's profile goes. Recreate always moves the VM to per-agent skills
+     * (`skillsMount`).
      */
     profiles: z
       .array(
         z.object({
           id: z.string().regex(AGENT_ID),
           skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+          rules: z.array(z.string().regex(RULE_NAME_PATTERN)).optional(),
+          mcp: z.boolean().optional(),
           like: z.string().regex(AGENT_ID).optional(),
         }),
       )
@@ -731,13 +751,120 @@ export const hostSkillsRpc = defineRpc({
 export const setHostSkillsRpc = defineRpc({
   name: "hosts.skills-set",
   input: z
-    .object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(), profiles: z.array(profileInputSchema).optional() })
+    .object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(), profiles: z.array(z.object({ id: z.string().regex(AGENT_ID), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) })).optional() })
     .refine((input) => input.skills !== undefined || input.profiles !== undefined, { message: "give skills, profiles or both" }),
   output: z.object({
     skills: z.array(z.string()),
     profiles: z.array(agentProfileSchema).nullable().default(null),
     syncError: z.string().nullable(),
   }),
+});
+
+const ruleNameSchema = z.string().regex(RULE_NAME_PATTERN);
+
+/**
+ * The rules library: the plugin's own folder of agent rules (sbx has none), one Markdown file per
+ * rule, named by its path without `.md`. Each rule with the hosts and templates that have it, and
+ * whether it is conditional (a `paths:` frontmatter, which only Claude Code reads: the other agents
+ * get it for every file).
+ */
+export const rulesLibraryRpc = defineRpc({
+  name: "hosts.rules-library",
+  input: z.object({}),
+  output: z.object({
+    /** The library's folder on this host. */
+    folder: z.string(),
+    rules: z.array(
+      z.object({ name: z.string(), bytes: z.number(), conditional: z.boolean(), hosts: z.array(hostRefSchema), templates: z.array(templateRefSchema) }),
+    ),
+  }),
+});
+
+/** A rule's text. */
+export const readRuleRpc = defineRpc({
+  name: "hosts.rules-read",
+  input: z.object({ name: ruleNameSchema }),
+  output: z.object({ name: z.string(), text: z.string() }),
+});
+
+/**
+ * Adds a rule to the library, or changes one (`replace`, else a name taken is refused). The hosts
+ * that have it get the new text from their agents' next session.
+ */
+export const saveRuleRpc = defineRpc({
+  name: "hosts.rules-save",
+  input: z.object({
+    name: ruleNameSchema,
+    text: z.string().refine((text) => new TextEncoder().encode(text).length <= RULE_MAX_BYTES, `a rule is at most ${RULE_MAX_BYTES / 1024} KiB`),
+    replace: z.boolean().optional(),
+  }),
+  output: z.object({ name: z.string(), syncErrors: z.array(z.object({ host: z.string(), error: z.string() })) }),
+});
+
+/**
+ * Imports this host's own rules (Claude Code's `~/.claude/rules`, its folders kept) into the library.
+ * A rule of the same name with another text is refused unless `replace`; the hosts that have a
+ * replaced rule get it as with `hosts.rules-save`.
+ */
+export const importRulesRpc = defineRpc({
+  name: "hosts.rules-import",
+  input: z.object({ replace: z.boolean().optional() }),
+  output: z.object({
+    /** The folder read. */
+    folder: z.string(),
+    added: z.array(z.string()),
+    replaced: z.array(z.string()),
+    /** Already in the library with the same text. */
+    unchanged: z.array(z.string()),
+    /** Files not taken, each with why (not Markdown, a name the library cannot keep, too big, a link to nothing, a line of Codex's markers). */
+    skipped: z.array(z.object({ path: z.string(), reason: z.string() })),
+    syncErrors: z.array(z.object({ host: z.string(), error: z.string() })),
+  }),
+});
+
+/** Removes a rule from the library; refused while a host or a template has it, naming them. */
+export const removeRuleRpc = defineRpc({
+  name: "hosts.rules-remove",
+  input: z.object({ name: ruleNameSchema }),
+  output: z.object({ removed: z.boolean() }),
+});
+
+/**
+ * A host's profiles (`profilesOf`: each agent's skills, rules and MCP), how its VM delivers skills
+ * and rules (`skillsMount`: only a per-agent VM has rules), and why the last refresh of its rules or
+ * the last change of an agent's MCP failed, if it did.
+ */
+export const hostProfilesRpc = defineRpc({
+  name: "hosts.host-profiles",
+  input: z.object({ name: z.string() }),
+  output: z.object({
+    profiles: z.array(agentProfileSchema).nullable(),
+    skillsMount: skillsMountSchema,
+    rulesError: z.string().nullable(),
+    mcpError: z.string().nullable(),
+  }),
+});
+
+/**
+ * Chooses some agents' rules from the library. Only on a per-agent VM (a shared one has nowhere to
+ * put them: Recreate it). Recorded, then its rules files follow; the agents read them from their next
+ * session (Codex's, in its `AGENTS.md`, are rewritten in a running VM).
+ */
+export const setHostRulesRpc = defineRpc({
+  name: "hosts.rules-set",
+  input: z.object({ name: z.string(), profiles: z.array(z.object({ id: z.string().regex(AGENT_ID), rules: z.array(ruleNameSchema) })).min(1) }),
+  output: z.object({ profiles: z.array(agentProfileSchema), rulesError: z.string().nullable() }),
+});
+
+/**
+ * Turns the sandbox's MCP servers on or off for some agents: sbx gives every agent one gateway with
+ * all of them, so it is all or none per agent. Recorded; a running VM changes at once (the agents
+ * see it from their next session), a stopped one at its next start.
+ */
+export const setAgentMcpRpc = defineRpc({
+  name: "hosts.agent-mcp-set",
+  input: z.object({ name: z.string(), agents: z.array(z.object({ id: z.string().regex(AGENT_ID), mcp: z.boolean() })).min(1) }),
+  output: z.object({ profiles: z.array(agentProfileSchema), mcpError: z.string().nullable() }),
 });
 
 /** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */
@@ -969,6 +1096,8 @@ export const templateViewSchema = templateSchema.extend({
   /** Its skills no longer in the library, and its MCP servers no longer registered: creation from it is refused until it is edited. Null when sbx could not tell. */
   missingSkills: z.array(z.string()).nullable(),
   missingMcp: z.array(z.string()).nullable(),
+  /** Its profiles' rules no longer in the rules library: creation from it is refused until it is edited. */
+  missingRules: z.array(z.string()).default([]),
 });
 export type TemplateView = z.infer<typeof templateViewSchema>;
 

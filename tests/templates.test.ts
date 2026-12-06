@@ -10,6 +10,7 @@ import { writeRecord } from "../server/hosts/records";
 import type { SbxResult, SbxRunner } from "../server/hosts/sbx";
 import { readTemplate, readTemplateCredentials, writeTemplate } from "../server/hosts/template-store";
 import { applyTemplate, deleteTemplate, editTemplate, listTemplateViews, saveTemplate, saveTemplateFromHost, type TemplateDeps } from "../server/hosts/templates";
+import { saveRule } from "../server/hosts/rules";
 
 let root: string;
 let paths: HostPaths;
@@ -259,8 +260,8 @@ describe("creating from a template", () => {
       skills: ["one"],
       // A template from before profiles: every agent gets its skills.
       profiles: [
-        { id: "claude", skills: ["one"] },
-        { id: "codex", skills: ["one"] },
+        { id: "claude", skills: ["one"], rules: [], mcp: true },
+        { id: "codex", skills: ["one"], rules: [], mcp: true },
       ],
       mcp: ["exa"],
       memoryMiB: 4096,
@@ -271,7 +272,7 @@ describe("creating from a template", () => {
       template: { id: "t-0123456789ab", name: "Base" },
     });
     const cleared = await applyTemplate(deps, { source: "/s", template: "t-0123456789ab", memoryMiB: null, cpus: 0, skills: [], mcp: [], mounts: [], agents: ["codex"] });
-    expect(cleared).toMatchObject({ memoryMiB: null, cpus: 0, skills: [], profiles: [{ id: "codex", skills: [] }], mcp: [], mounts: [], agents: ["codex"], access: {} });
+    expect(cleared).toMatchObject({ memoryMiB: null, cpus: 0, skills: [], profiles: [{ id: "codex", skills: [], rules: [], mcp: true }], mcp: [], mounts: [], agents: ["codex"], access: {} });
   });
 
   it("merges access and secrets, the given winning, and reuses a token only for the same URL", async () => {
@@ -335,43 +336,75 @@ describe("creating from a template", () => {
 
 describe("each agent's skills in a template", () => {
   it("keeps a host's profiles, writes out each agent's when saved, and edits them for one agent or every one", async () => {
-    host({ skillsMount: "per-agent", skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    host({ skillsMount: "per-agent", skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] });
     const fromHost = await saveTemplateFromHost(deps, { host: NAME, name: "Mine" });
-    expect(fromHost).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    expect(fromHost).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] });
     // A host made before profiles: every agent with the host's skills.
     host({ name: "paseo-host-old-0123abcd", skills: ["two"] });
-    expect(await saveTemplateFromHost(deps, { host: "paseo-host-old-0123abcd", name: "Old" })).toMatchObject({ profiles: [{ id: "claude", skills: ["two"] }, { id: "codex", skills: ["two"] }] });
+    expect(await saveTemplateFromHost(deps, { host: "paseo-host-old-0123abcd", name: "Old" })).toMatchObject({ profiles: [{ id: "claude", skills: ["two"], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }] });
 
-    const saved = await saveTemplate(deps, { name: "Split", agents: ["claude", "codex"], skills: ["one"], profiles: [{ id: "codex", skills: ["two"] }] });
-    expect(saved).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["two"] }] });
-    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "codex", skills: [] }] })).rejects.toThrow(/codex, which is not one of/);
-    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "claude", skills: ["gone"] }] })).rejects.toThrow(/not in the skills library: gone/);
+    const saved = await saveTemplate(deps, { name: "Split", agents: ["claude", "codex"], skills: ["one"], profiles: [{ id: "codex", skills: ["two"], rules: [], mcp: true }] });
+    expect(saved).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }] });
+    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "codex", skills: [], rules: [], mcp: true }] })).rejects.toThrow(/codex, which is not one of/);
+    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "claude", skills: ["gone"], rules: [], mcp: true }] })).rejects.toThrow(/not in the skills library: gone/);
 
-    let edited = await editTemplate(deps, { id: saved.id, profiles: [{ id: "claude", skills: [] }] });
-    expect(edited).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: [] }, { id: "codex", skills: ["two"] }] });
+    let edited = await editTemplate(deps, { id: saved.id, profiles: [{ id: "claude", skills: [], rules: [], mcp: true }] });
+    expect(edited).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: [], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }] });
     edited = await editTemplate(deps, { id: saved.id, skills: ["one"] });
-    expect(edited).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["one"] }] });
-    await expect(editTemplate(deps, { id: saved.id, profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi, which is not one of/);
+    expect(edited).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: ["one"], rules: [], mcp: true }] });
+    await expect(editTemplate(deps, { id: saved.id, profiles: [{ id: "pi", skills: [], rules: [], mcp: true }] })).rejects.toThrow(/pi, which is not one of/);
 
     // A skill only one agent's profile has still counts as the template's.
-    writeTemplate(paths, template({ id: "t-bbbbbbbbbbbb", name: "Codex two", skills: [], profiles: [{ id: "codex", skills: ["two"] }] }));
+    writeTemplate(paths, template({ id: "t-bbbbbbbbbbbb", name: "Codex two", skills: [], profiles: [{ id: "codex", skills: ["two"], rules: [], mcp: true }] }));
     library = ["one"];
     const { templates } = await listTemplateViews(deps);
     expect(templates.find((entry) => entry.id === "t-bbbbbbbbbbbb")).toMatchObject({ missingSkills: ["two"] });
   });
 
   it("gives each agent what is given for it, else what is given for every agent, else the template's for it", async () => {
-    writeTemplate(paths, template({ agents: ["claude", "codex"], skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] }), credentials);
+    writeTemplate(paths, template({ agents: ["claude", "codex"], skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] }), credentials);
     const base = { source: "/src/app", template: "t-0123456789ab" };
-    expect(await applyTemplate(deps, base)).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] });
-    expect(await applyTemplate(deps, { ...base, profiles: [{ id: "codex", skills: ["one"] }] })).toMatchObject({ profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["one"] }] });
-    expect(await applyTemplate(deps, { ...base, skills: ["two"] })).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: ["two"] }, { id: "codex", skills: ["two"] }] });
+    expect(await applyTemplate(deps, base)).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: [], rules: [], mcp: true }] });
+    expect(await applyTemplate(deps, { ...base, profiles: [{ id: "codex", skills: ["one"], rules: [], mcp: true }] })).toMatchObject({ profiles: [{ id: "claude", skills: ["one", "two"], rules: [], mcp: true }, { id: "codex", skills: ["one"], rules: [], mcp: true }] });
+    expect(await applyTemplate(deps, { ...base, skills: ["two"] })).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: ["two"], rules: [], mcp: true }, { id: "codex", skills: ["two"], rules: [], mcp: true }] });
     // An agent the template does not have gets every skill the template has.
-    expect(await applyTemplate(deps, { ...base, agents: ["codex", "pi"] })).toMatchObject({ profiles: [{ id: "codex", skills: [] }, { id: "pi", skills: ["one", "two"] }] });
-    await expect(applyTemplate(deps, { ...base, profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi, which is not one of/);
+    expect(await applyTemplate(deps, { ...base, agents: ["codex", "pi"] })).toMatchObject({ profiles: [{ id: "codex", skills: [], rules: [], mcp: true }, { id: "pi", skills: ["one", "two"], rules: [], mcp: true }] });
+    await expect(applyTemplate(deps, { ...base, profiles: [{ id: "pi", skills: [], rules: [], mcp: true }] })).rejects.toThrow(/pi, which is not one of/);
     library = ["one"];
     await expect(applyTemplate(deps, base)).rejects.toThrow(/no longer in the library: two/);
     // Skills chosen for every agent replace the template's, gone or not.
     expect(await applyTemplate(deps, { ...base, skills: ["one"] })).toMatchObject({ skills: ["one"] });
+  });
+
+  it("carries each agent's rules and MCP, and flags or refuses a rule gone from the library", async () => {
+    await saveRule(deps, "style", "Tabs.\n");
+    await saveRule(deps, "review", "Review well.\n");
+    host({
+      access: [{ id: "claude", mode: "signin" }, { id: "codex", mode: "signin" }] as HostRecord["access"],
+      skillsMount: "per-agent",
+      profiles: [{ id: "claude", skills: ["one"], rules: ["style", "review"], mcp: true }, { id: "codex", skills: [], rules: [], mcp: false }],
+    });
+    const fromHost = await saveTemplateFromHost(deps, { host: NAME, name: "Project" });
+    expect(fromHost.profiles).toEqual([{ id: "claude", skills: ["one"], rules: ["style", "review"], mcp: true }, { id: "codex", skills: [], rules: [], mcp: false }]);
+    expect(fromHost.missingRules).toEqual([]);
+    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "claude", rules: ["nope"] }] })).rejects.toThrow(/not in the rules library: nope/);
+    // Edited for one agent, field by field: its skills stay.
+    const edited = await editTemplate(deps, { id: fromHost.id, profiles: [{ id: "codex", rules: ["review"], mcp: true }] });
+    expect(edited.profiles).toEqual([{ id: "claude", skills: ["one"], rules: ["style", "review"], mcp: true }, { id: "codex", skills: [], rules: ["review"], mcp: true }]);
+    await expect(editTemplate(deps, { id: fromHost.id, profiles: [{ id: "codex", rules: ["nope"] }] })).rejects.toThrow(/not in the rules library: nope/);
+
+    const base = { source: "/src/app", template: fromHost.id };
+    // The template's for its agents; one it lacks gets every skill and rule it has, MCP on.
+    expect((await applyTemplate(deps, { ...base, agents: ["claude", "codex", "pi"] })).profiles).toEqual([
+      { id: "claude", skills: ["one"], rules: ["style", "review"], mcp: true },
+      { id: "codex", skills: [], rules: ["review"], mcp: true },
+      { id: "pi", skills: ["one"], rules: ["style", "review"], mcp: true },
+    ]);
+    expect((await applyTemplate(deps, { ...base, profiles: [{ id: "claude", mcp: false }] })).profiles?.[0]).toEqual({ id: "claude", skills: ["one"], rules: ["style", "review"], mcp: false });
+    writeTemplate(paths, { ...readTemplate(paths, fromHost.id)!, profiles: [{ id: "claude", skills: [], rules: ["style", "gone"], mcp: true }] });
+    expect((await listTemplateViews(deps)).templates.find((entry) => entry.id === fromHost.id)?.missingRules).toEqual(["gone"]);
+    await expect(applyTemplate(deps, base)).rejects.toThrow(/has rules no longer in the rules library: gone/);
+    // Rules chosen for the agent replace the template's, gone or not.
+    expect((await applyTemplate(deps, { ...base, agents: ["claude"], profiles: [{ id: "claude", rules: [] }] })).profiles).toEqual([{ id: "claude", skills: [], rules: [], mcp: true }]);
   });
 });
