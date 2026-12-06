@@ -3,6 +3,7 @@ import { z } from "zod";
 import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
 import { MCP_NAME_PATTERN } from "./mcp";
+import { agentProfileSchema, skillsMountSchema } from "./profiles";
 import { SKILL_NAME_PATTERN } from "./skills";
 import { gitDirMountSchema, hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
 
@@ -133,12 +134,23 @@ export const hostRecordSchema = z.object({
    */
   mcpLoaded: z.array(z.string()).default([]),
   /**
-   * Skills from the library (sbx's skills store of the sandbox-host instance) copied into this
-   * sandbox's own skills folder, mounted read-only where its agents read skills
-   * (`server/hosts/skills.ts`). Null on hosts made before it: their VM mounts the whole store, until
-   * a Recreate gives them their own folder.
+   * Skills from the library (sbx's skills store of the sandbox-host instance) this sandbox has: every
+   * skill of its agents' profiles (`profiles`), kept so that the library and the templates see who
+   * uses a skill. Null on hosts made before per-sandbox skills: their VM mounts the whole store, until
+   * a Recreate gives them their own folders.
    */
   skills: z.array(z.string()).nullable().default(null),
+  /**
+   * Each agent's profile (`shared/profiles.ts`): the skills that agent alone gets. Null on hosts made
+   * before profiles, where every agent has `skills` (`profilesOf`); written for every agent once one
+   * is edited, at creation and at Recreate.
+   */
+  profiles: z.array(agentProfileSchema).nullable().default(null),
+  /**
+   * How its VM delivers skills, fixed when the VM is made: `shared` (hosts made before profiles: one
+   * folder for every agent) until a Recreate makes it `per-agent` (`shared/profiles.ts`).
+   */
+  skillsMount: skillsMountSchema.default("shared"),
   /**
    * The template it was created from (`hosts.create`'s `template`), as it was named then; null when
    * none. A copy: later changes to the template change nothing here.
@@ -199,6 +211,9 @@ const operationViewSchema = z.object({
   startedAt: z.number(),
 });
 
+/** An agent's skills as `hosts.create`, `hosts.skills-set` and the templates take them. */
+export const profileInputSchema = z.object({ id: z.string().regex(AGENT_ID), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) });
+
 export const createHostRpc = defineRpc({
   name: "hosts.create",
   input: z.object({
@@ -242,14 +257,20 @@ export const createHostRpc = defineRpc({
      * (`hostMcp` in the plugin settings), keeping only the registered ones. Resolved once, here.
      */
     mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
-    /** Skills of the library it gets (`hosts.skills-library`). Omitted: every skill the library has now. */
+    /**
+     * Skills of the library it gets (`hosts.skills-library`): every agent's, unless `profiles` says
+     * otherwise for one. Omitted: every skill the library has now.
+     */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    /** The skills of some agents (`shared/profiles.ts`); an agent left out gets `skills`. */
+    profiles: z.array(profileInputSchema).optional(),
     /**
      * A template (`templates.list`) to start from. A field left out comes from it: agents, access,
      * secrets, skills, MCP, memory and CPUs, workspace mode and extra folders. `null` or `[]` clears
      * memory, CPUs, skills, MCP, extra folders and Kubernetes; `access` and `secrets` are merged by
      * agent and by service instead, what is given winning (`secrets: null` drops the template's
-     * secrets; an agent left out of `agents` drops its access). A token or secret value not given
+     * secrets; an agent left out of `agents` drops its access). Profiles: an agent's given here wins,
+     * else `skills` given here, else the template's profile for it, else the template's skills. A token or secret value not given
      * comes from the template's credentials (a token only for the same URL), and one the template
      * lacks is refused, named. A skill or MCP server of the template that
      * is gone refuses the creation, named. Kubernetes: see `kubeAccess`.
@@ -365,11 +386,26 @@ export const recreateHostRpc = defineRpc({
     /** Its MCP servers from now on (registered names); omitted keeps the recorded ones. */
     mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
     /**
-     * Its skills from now on; omitted keeps the recorded ones. A host made before per-sandbox skills
-     * (`skills: null`) gets every skill the library has now, which is what it sees; Recreate is
-     * refused if the library cannot be read.
+     * Every agent's skills from now on, unless `profiles` says otherwise for one; omitted, each agent
+     * keeps its own. A host made before per-sandbox skills (`skills: null`) gets every skill the
+     * library has now, which is what it sees; Recreate is refused if the library cannot be read.
      */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    /**
+     * Some agents' profiles from now on: `skills`, or `like` another agent's profile as recorded.
+     * An agent left out keeps its own (or gets `skills` when given); an agent added and left out gets
+     * every skill the sandbox has. A removed agent's profile goes. Recreate always moves the VM to
+     * per-agent skills (`skillsMount`).
+     */
+    profiles: z
+      .array(
+        z.object({
+          id: z.string().regex(AGENT_ID),
+          skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+          like: z.string().regex(AGENT_ID).optional(),
+        }),
+      )
+      .optional(),
   }),
   output: operationViewSchema,
 });
@@ -671,23 +707,37 @@ export const removeSkillRpc = defineRpc({
 });
 
 /**
- * A host's skills: those chosen (null for a host made before per-sandbox skills, which sees the whole
- * library until Recreated) and why the last refresh of its copies failed, if it did.
+ * A host's skills: every skill it has (null for a host made before per-sandbox skills, which sees the
+ * whole library until Recreated), each agent's (`profilesOf`; null with it), how its VM delivers
+ * them, and why the last refresh of its copies failed, if it did.
  */
 export const hostSkillsRpc = defineRpc({
   name: "hosts.host-skills",
   input: z.object({ name: z.string() }),
-  output: z.object({ skills: z.array(z.string()).nullable(), syncError: z.string().nullable() }),
+  output: z.object({
+    skills: z.array(z.string()).nullable(),
+    profiles: z.array(agentProfileSchema).nullable().default(null),
+    skillsMount: skillsMountSchema.default("shared"),
+    syncError: z.string().nullable(),
+  }),
 });
 
 /**
- * Chooses a host's skills from the library: recorded, then copied into or removed from its own folder,
- * which a running VM sees at once. Refused for a host made before per-sandbox skills: Recreate it.
+ * Chooses a host's skills from the library: `skills` for every agent, `profiles` for some (only on a
+ * per-agent VM: a shared one gives every agent the same folder, Recreate it first). Recorded, then
+ * copied into or removed from its folders, which a running VM's agents see from their next session.
+ * Refused for a host made before per-sandbox skills: Recreate it.
  */
 export const setHostSkillsRpc = defineRpc({
   name: "hosts.skills-set",
-  input: z.object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) }),
-  output: z.object({ skills: z.array(z.string()), syncError: z.string().nullable() }),
+  input: z
+    .object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(), profiles: z.array(profileInputSchema).optional() })
+    .refine((input) => input.skills !== undefined || input.profiles !== undefined, { message: "give skills, profiles or both" }),
+  output: z.object({
+    skills: z.array(z.string()),
+    profiles: z.array(agentProfileSchema).nullable().default(null),
+    syncError: z.string().nullable(),
+  }),
 });
 
 /** Services `sbx secret set` takes (sbx 0.54): its proxy signs requests to their hosts in. */
@@ -887,7 +937,10 @@ export const templateSchema = z.object({
   access: z.array(templateAccessSchema).default([]),
   /** The services of its sandbox-only secrets (their values are in its credentials, or missing). */
   secrets: z.array(z.string()).default([]),
+  /** Every skill it has: its profiles' (an agent without a profile, in a template made before them, gets these). */
   skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).default([]),
+  /** Each agent's profile (`shared/profiles.ts`); empty in a template made before profiles. */
+  profiles: z.array(agentProfileSchema).default([]),
   mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).default([]),
   memoryMiB: z.number().int().min(512).nullable().default(null),
   cpus: z.number().int().min(1).nullable().default(null),
@@ -934,8 +987,8 @@ const secretValuesSchema = z.array(z.object({ service: z.string(), value: z.stri
 
 /**
  * Turns a sandbox host with a usable VM into a template: its agents (`startingMix`), their access,
- * its sandbox-only secrets, skills (all the library has now for a host from before per-sandbox
- * skills), MCP servers, memory, CPUs, Kubernetes context, workspace mode and extra folders, and the
+ * its sandbox-only secrets, each agent's profile (all the library has now for a host from before
+ * per-sandbox skills), MCP servers, memory, CPUs, Kubernetes context, workspace mode and extra folders, and the
  * values of its credentials from the copy the plugin keeps. A value the copy lacks (a host made
  * before it kept one) can be given here; one not given is saved as missing (`credentials`), and
  * creation from the template asks for it. A name already taken needs `replace`, which overwrites
@@ -971,7 +1024,9 @@ export const saveTemplateRpc = defineRpc({
     access: accessMapSchema.optional(),
     /** Its sandbox-only secrets: a value omitted comes from `fromTemplateId`. */
     secrets: z.array(z.object({ service: z.string(), value: z.string().min(1).optional() })).optional(),
+    /** Every agent's skills, unless `profiles` says otherwise for one. */
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    profiles: z.array(profileInputSchema).optional(),
     mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
     memoryMiB: z.number().int().min(512).nullable().optional(),
     cpus: z.number().int().min(0).nullable().optional(),
@@ -982,13 +1037,17 @@ export const saveTemplateRpc = defineRpc({
   output: z.object({ template: templateViewSchema }),
 });
 
-/** Renames a template and changes its skills, MCP servers and resources; what is omitted stays. Agents and credentials change by saving it again. */
+/**
+ * Renames a template and changes its skills (`skills` for every agent, `profiles` for some), MCP
+ * servers and resources; what is omitted stays. Agents and credentials change by saving it again.
+ */
 export const editTemplateRpc = defineRpc({
   name: "templates.edit",
   input: z.object({
     id: z.string().regex(TEMPLATE_ID),
     name: templateNameSchema.optional(),
     skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(),
+    profiles: z.array(profileInputSchema).optional(),
     mcp: z.array(z.string().regex(MCP_NAME_PATTERN)).optional(),
     memoryMiB: z.number().int().min(512).nullable().optional(),
     cpus: z.number().int().min(0).nullable().optional(),

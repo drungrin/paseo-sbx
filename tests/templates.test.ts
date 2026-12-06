@@ -89,6 +89,7 @@ const template = (overrides: Partial<Template> = {}): Template => ({
   access: [{ id: "claude", mode: "endpoint", url: HTTPS, auth: "api-key", apiType: null, model: "m", token: "sbx" }],
   secrets: ["github"],
   skills: ["one"],
+  profiles: [],
   mcp: ["exa"],
   memoryMiB: 4096,
   cpus: 2,
@@ -256,6 +257,11 @@ describe("creating from a template", () => {
       access: { claude: { mode: "endpoint", url: HTTPS, auth: "api-key", model: "m", token: TOKEN } },
       secrets: [{ service: "github", value: KEY }],
       skills: ["one"],
+      // A template from before profiles: every agent gets its skills.
+      profiles: [
+        { id: "claude", skills: ["one"] },
+        { id: "codex", skills: ["one"] },
+      ],
       mcp: ["exa"],
       memoryMiB: 4096,
       cpus: 2,
@@ -265,7 +271,7 @@ describe("creating from a template", () => {
       template: { id: "t-0123456789ab", name: "Base" },
     });
     const cleared = await applyTemplate(deps, { source: "/s", template: "t-0123456789ab", memoryMiB: null, cpus: 0, skills: [], mcp: [], mounts: [], agents: ["codex"] });
-    expect(cleared).toMatchObject({ memoryMiB: null, cpus: 0, skills: [], mcp: [], mounts: [], agents: ["codex"], access: {} });
+    expect(cleared).toMatchObject({ memoryMiB: null, cpus: 0, skills: [], profiles: [{ id: "codex", skills: [] }], mcp: [], mounts: [], agents: ["codex"], access: {} });
   });
 
   it("merges access and secrets, the given winning, and reuses a token only for the same URL", async () => {
@@ -324,5 +330,48 @@ describe("creating from a template", () => {
     mkdirSync(join(paths.root, "credentials", "templates"), { recursive: true });
     writeFileSync(templateCredentialsFile(paths, "t-0123456789ab"), "nope");
     await expect(applyTemplate(deps, { source: "/s", template: "t-0123456789ab" })).rejects.toThrow(/the template "Base"'s credentials cannot be read/);
+  });
+});
+
+describe("each agent's skills in a template", () => {
+  it("keeps a host's profiles, writes out each agent's when saved, and edits them for one agent or every one", async () => {
+    host({ skillsMount: "per-agent", skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    const fromHost = await saveTemplateFromHost(deps, { host: NAME, name: "Mine" });
+    expect(fromHost).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    // A host made before profiles: every agent with the host's skills.
+    host({ name: "paseo-host-old-0123abcd", skills: ["two"] });
+    expect(await saveTemplateFromHost(deps, { host: "paseo-host-old-0123abcd", name: "Old" })).toMatchObject({ profiles: [{ id: "claude", skills: ["two"] }, { id: "codex", skills: ["two"] }] });
+
+    const saved = await saveTemplate(deps, { name: "Split", agents: ["claude", "codex"], skills: ["one"], profiles: [{ id: "codex", skills: ["two"] }] });
+    expect(saved).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["two"] }] });
+    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "codex", skills: [] }] })).rejects.toThrow(/codex, which is not one of/);
+    await expect(saveTemplate(deps, { name: "Bad", agents: ["claude"], profiles: [{ id: "claude", skills: ["gone"] }] })).rejects.toThrow(/not in the skills library: gone/);
+
+    let edited = await editTemplate(deps, { id: saved.id, profiles: [{ id: "claude", skills: [] }] });
+    expect(edited).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: [] }, { id: "codex", skills: ["two"] }] });
+    edited = await editTemplate(deps, { id: saved.id, skills: ["one"] });
+    expect(edited).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["one"] }] });
+    await expect(editTemplate(deps, { id: saved.id, profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi, which is not one of/);
+
+    // A skill only one agent's profile has still counts as the template's.
+    writeTemplate(paths, template({ id: "t-bbbbbbbbbbbb", name: "Codex two", skills: [], profiles: [{ id: "codex", skills: ["two"] }] }));
+    library = ["one"];
+    const { templates } = await listTemplateViews(deps);
+    expect(templates.find((entry) => entry.id === "t-bbbbbbbbbbbb")).toMatchObject({ missingSkills: ["two"] });
+  });
+
+  it("gives each agent what is given for it, else what is given for every agent, else the template's for it", async () => {
+    writeTemplate(paths, template({ agents: ["claude", "codex"], skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] }), credentials);
+    const base = { source: "/src/app", template: "t-0123456789ab" };
+    expect(await applyTemplate(deps, base)).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] });
+    expect(await applyTemplate(deps, { ...base, profiles: [{ id: "codex", skills: ["one"] }] })).toMatchObject({ profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["one"] }] });
+    expect(await applyTemplate(deps, { ...base, skills: ["two"] })).toMatchObject({ skills: ["two"], profiles: [{ id: "claude", skills: ["two"] }, { id: "codex", skills: ["two"] }] });
+    // An agent the template does not have gets every skill the template has.
+    expect(await applyTemplate(deps, { ...base, agents: ["codex", "pi"] })).toMatchObject({ profiles: [{ id: "codex", skills: [] }, { id: "pi", skills: ["one", "two"] }] });
+    await expect(applyTemplate(deps, { ...base, profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi, which is not one of/);
+    library = ["one"];
+    await expect(applyTemplate(deps, base)).rejects.toThrow(/no longer in the library: two/);
+    // Skills chosen for every agent replace the template's, gone or not.
+    expect(await applyTemplate(deps, { ...base, skills: ["one"] })).toMatchObject({ skills: ["one"] });
   });
 });

@@ -296,20 +296,18 @@ describe("extra folders (planMounts)", () => {
     expect(() => plan([{ path: join(root, "lone"), target: "/work/lone" }], { gitDir })).not.toThrow();
   });
 
-  it("gives sbx the workspace, the extras, the git folder, the runtime and the skills folder, and checks the same", () => {
+  it("gives sbx the workspace, the extras, the git folder, the runtime and the profiles folder, and checks the same", () => {
     const planned = {
       mounts: [{ path: "/l", target: null, readOnly: true }, { path: "/d", target: "/work/d", readOnly: false }, { path: "/e", target: "/work/e", readOnly: true }],
       gitDir: "/g/.git",
       extraGitDirs: [{ path: "/w/.git", readOnly: false }, { path: "/v/.git", readOnly: true }],
     };
-    expect(workspaceArgs("/p", planned, "/rt", "/sk")).toEqual([
-      "/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/w/.git", "/v/.git:ro", "/rt:ro", "/sk:/home/agent/.claude/skills:ro", "/sk:/home/agent/.agents/skills:ro",
+    expect(workspaceArgs("/p", planned, "/rt", "/pr")).toEqual([
+      "/p", "/l:ro", "/d:/work/d", "/e:/work/e:ro", "/g/.git", "/w/.git", "/v/.git:ro", "/rt:ro", "/pr:/home/agent/.paseo-sbx/profiles:ro",
     ]);
-    const skills = [
-      { path: "/sk", target: "/home/agent/.claude/skills", readOnly: true },
-      { path: "/sk", target: "/home/agent/.agents/skills", readOnly: true },
-    ];
-    expect(requestedMounts("direct", "/p", planned, "/rt", "/sk")).toEqual([
+    // Nothing at the shared skills folders: Codex, Pi and Antigravity all read `.agents/skills`.
+    const skills = [{ path: "/pr", target: "/home/agent/.paseo-sbx/profiles", readOnly: true }];
+    expect(requestedMounts("direct", "/p", planned, "/rt", "/pr")).toEqual([
       { path: "/p", target: null, readOnly: false },
       ...planned.mounts,
       { path: "/g/.git", target: null, readOnly: false },
@@ -318,11 +316,17 @@ describe("extra folders (planMounts)", () => {
       { path: "/rt", target: null, readOnly: true },
       ...skills,
     ]);
-    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null, extraGitDirs: [] }, "/rt", "/sk")).toEqual([{ path: "/rt", target: null, readOnly: true }, ...skills]);
+    expect(requestedMounts("clone", "/st", { mounts: [], gitDir: null, extraGitDirs: [] }, "/rt", "/pr")).toEqual([{ path: "/rt", target: null, readOnly: true }, ...skills]);
   });
 
-  it("refuses an extra that targets the skills folders", () => {
+  it("refuses an extra that targets the skills folders, the profiles mount or an agent's skills link", () => {
     expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.claude/skills" }])).toThrow(/where the sandbox's skills are mounted/);
+    for (const target of ["/home/agent/.paseo-sbx", "/home/agent/.paseo-sbx/profiles/x", "/home/agent/.codex", "/home/agent/.codex/skills", "/home/agent/.gemini/config/skills", "/home/agent/.pi/agent"]) {
+      expect(() => plan([{ path: join(root, "libs"), target }])).toThrow(/where the sandbox's skills are mounted or linked/);
+    }
+    // Next to them is fine: Codex's own `.system` skills, Antigravity's settings.
+    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.codex/skills/mine" }])).not.toThrow();
+    expect(() => plan([{ path: join(root, "libs"), target: "/home/agent/.gemini/antigravity-cli" }])).not.toThrow();
   });
 });
 

@@ -90,10 +90,15 @@ export function removeTemplate(paths: HostPaths, id: string): boolean {
   return existed;
 }
 
+/** Every skill a template gives: its skills and its profiles' (each once). */
+export function templateSkills(template: Pick<Template, "skills" | "profiles">): string[] {
+  return [...new Set([...template.skills, ...template.profiles.flatMap((profile) => profile.skills)])];
+}
+
 /** The templates that have a skill, or an MCP server: the library and the registry refuse to remove it while they do. */
 export function templatesWithSkill(paths: HostPaths, skill: string): { id: string; name: string }[] {
   return listTemplates(paths)
-    .filter((template) => template.skills.includes(skill))
+    .filter((template) => templateSkills(template).includes(skill))
     .map(({ id, name }) => ({ id, name }));
 }
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../shared/hosts";
-import { GUEST_SKILL_DIRS } from "../shared/workspace";
+import { GUEST_PROFILES } from "../shared/workspace";
 import { addSkills, syncSkills } from "../server/hosts/skills";
 import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
@@ -122,6 +122,8 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     mcpLoaded: [],
     template: null,
     skills: null,
+    profiles: null,
+    skillsMount: "shared",
     ports: [],
     state: "active",
     step: null,
@@ -1474,7 +1476,7 @@ describe("provisioning", () => {
   const repoKey = () => `git:${realpathSync(join(repo, ".git"))}`;
   let calls: string[][];
   let inspectMounts: object[];
-  /** Whether `sbx inspect` shows the sandbox's skills folder at both skills paths, as asked. */
+  /** Whether `sbx inspect` shows the sandbox's profiles folder at `GUEST_PROFILES`, as asked. */
   let skillsMounted: boolean;
   /** The skills library `sbx skills ls --json` prints: its store and skills. */
   let library: { store: string; skills: string[] };
@@ -1531,8 +1533,8 @@ describe("provisioning", () => {
       if (args[0] === "settings") return ok("false");
       if (args[0] === "mcp" && args[1] === "ls") return ok(JSON.stringify(["deepwiki", "exa"].map((name) => ({ name, status: "ready" }))));
       if (args[0] === "inspect") {
-        const skills = join(paths.root, "skills", args[1]);
-        const own = skillsMounted ? GUEST_SKILL_DIRS.map((dir) => ({ host_path: skills, container_target: dir, read_only: true })) : [];
+        const profiles = join(paths.root, "profiles", args[1]);
+        const own = skillsMounted ? [{ host_path: profiles, container_target: GUEST_PROFILES, read_only: true }] : [];
         return ok(JSON.stringify({ host_mounts: [...inspectMounts, ...own] }));
       }
       if (args[0] === "skills" && args[1] === "ls") return ok(JSON.stringify(library));
@@ -1605,12 +1607,12 @@ describe("provisioning", () => {
     return calls.find((args) => args[0] === "create")![3];
   }
 
-  /** `sbx create`'s arguments up to the sandbox's skills folder, which ends them, read-only at both skills paths. */
+  /** `sbx create`'s arguments up to the sandbox's profiles folder, which ends them, read-only at `GUEST_PROFILES`. */
   function beforeSkills(create: string[]): string[] {
-    const skills = join(paths.root, "skills", create[create.indexOf("--name") + 1]);
-    expect(create.slice(-2)).toEqual(GUEST_SKILL_DIRS.map((dir) => `${skills}:${dir}:ro`));
+    const profiles = join(paths.root, "profiles", create[create.indexOf("--name") + 1]);
+    expect(create.slice(-1)).toEqual([`${profiles}:${GUEST_PROFILES}:ro`]);
     expect(create[create.indexOf("--skills") + 1]).toBe("off");
-    return create.slice(0, -2);
+    return create.slice(0, -1);
   }
 
   /** Puts a skill in the library's store, with one file. */
@@ -1620,9 +1622,10 @@ describe("provisioning", () => {
     if (!library.skills.includes(skill)) library.skills.push(skill);
   }
 
-  /** What a host's own skills folder holds. */
-  function copied(name: string): string[] {
-    const dir = join(paths.root, "skills", name);
+  /** What an agent's skills folder holds (a per-agent host's; else the shared folder of a host made before them). */
+  function copied(name: string, agent = "claude"): string[] {
+    const own = join(paths.root, "profiles", name, agent, "skills");
+    const dir = existsSync(join(paths.root, "profiles", name)) ? own : join(paths.root, "skills", name);
     return existsSync(dir) ? readdirSync(dir).sort() : [];
   }
 
@@ -2638,7 +2641,7 @@ exec "${realGit}" "$@"
       librarySkill("two");
       deps.mcpServers = async () => ["deepwiki"];
       const before = await hostWithWork();
-      const created = { record: updateRecord(paths, before.name, { skills: ["one"] }) };
+      const created = { record: updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] }) };
       deps.mcpServers = async () => ["exa"];
       calls = [];
       await recreateHost(deps, hostsApi, created.record.name, { agents: ["claude"] });
@@ -2659,11 +2662,11 @@ exec "${realGit}" "$@"
       librarySkill("one");
       librarySkill("two");
       const before = await hostWithWork();
-      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"] });
+      updateRecord(paths, before.name, { mcp: ["deepwiki"], skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] });
       const install = deps.paseoInstall;
       // While Recreate syncs the Paseo copy, a change lands from the host's tabs.
       deps.paseoInstall = () => {
-        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"] });
+        updateRecord(paths, before.name, { mcp: ["exa"], skills: ["two"], profiles: [{ id: "claude", skills: ["two"] }] });
         return install();
       };
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
@@ -2674,7 +2677,7 @@ exec "${realGit}" "$@"
       librarySkill("one");
       librarySkill("two");
       const before = await hostWithWork();
-      const old = updateRecord(paths, before.name, { skills: null });
+      const old = updateRecord(paths, before.name, { skills: null, profiles: null, skillsMount: "shared" });
       rmSync(join(paths.root, "skills", before.name), { recursive: true, force: true });
       daemons.stop.mockClear();
       const run = deps.run;
@@ -2688,6 +2691,68 @@ exec "${realGit}" "$@"
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
       expect(readRecord(paths, before.name)?.skills).toEqual(["one", "two"]);
       expect(copied(before.name)).toEqual(["one", "two"]);
+    });
+
+    it("gives each agent of the new mix a profile: its own, one given or like another, else every skill the sandbox has", async () => {
+      librarySkill("one");
+      librarySkill("two");
+      const before = await hostWithWork();
+      updateRecord(paths, before.name, { skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }] });
+      credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_ANTHROPIC_MODE=none\n";
+      const secrets = [{ service: "openai", value: "sk-test-2" }];
+      // Refused before anything changes.
+      const refused: [{ id: string; skills?: string[]; like?: string }[], RegExp][] = [
+        [[{ id: "pi", skills: [] }], /profile was given for pi, which is not one of the agents asked for/],
+        [[{ id: "codex", like: "pi" }], /codex cannot be like pi, which the sandbox does not have/],
+        [[{ id: "codex" }], /codex's profile needs skills, or another agent to be like/],
+        [[{ id: "codex", skills: ["nope"] }], /not in the skills library: nope/],
+      ];
+      for (const [profiles, why] of refused) {
+        await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles })).rejects.toThrow(why);
+      }
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret", "mcp"].includes(args[0]))).toEqual([]);
+      // An agent added and not given gets every skill the sandbox has.
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: ["one"] }], skillsMount: "per-agent" });
+      // Given skills, and like another agent.
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }] });
+      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: [] }]);
+      expect(copied(before.name, "claude")).toEqual(["one", "two"]);
+      expect(copied(before.name, "codex")).toEqual([]);
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", like: "claude" }] });
+      expect(readRecord(paths, before.name)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["one", "two"] }]);
+      // `skills` given is every agent's; a removed agent's profile and folder go.
+      await recreateHost(deps, hostsApi, before.name, { agents: ["codex"], secrets, skills: ["two"] });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["two"], profiles: [{ id: "codex", skills: ["two"] }] });
+      expect(existsSync(join(paths.root, "profiles", before.name, "claude"))).toBe(false);
+      expect(copied(before.name, "codex")).toEqual(["two"]);
+    });
+
+    it("moves a host made before profiles to per-agent skills, each agent with the skills it saw", async () => {
+      librarySkill("one");
+      const before = await hostWithWork();
+      // As a host made before profiles: one shared folder, every agent with its skills.
+      updateRecord(paths, before.name, { skills: ["one"], profiles: null, skillsMount: "shared" });
+      rmSync(join(paths.root, "profiles", before.name), { recursive: true, force: true });
+      mkdirSync(join(paths.root, "skills", before.name, "one"), { recursive: true });
+      expect(daemonArgs(readRecord(paths, before.name)!, paths.paseoRuntime).at(-1)).not.toContain("psbx_link");
+      await recreateHost(deps, hostsApi, before.name, { agents: ["claude"] });
+      expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }], skillsMount: "per-agent" });
+      expect(copied(before.name, "claude")).toEqual(["one"]);
+      // Its shared folder goes once the per-agent copies are made.
+      expect(existsSync(join(paths.root, "skills", before.name))).toBe(false);
+    });
+
+    it("refuses, before the old VM goes, an extra folder that would hide the profiles mount or an agent's skills link", async () => {
+      const before = await hostWithWork();
+      const libs = join(root, "libs");
+      mkdirSync(libs, { recursive: true });
+      daemons.stop.mockClear();
+      await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"], mounts: [{ path: libs, target: "/home/agent/.codex" }] })).rejects.toThrow(
+        /where the sandbox's skills are mounted or linked/,
+      );
+      expect(daemons.stop).not.toHaveBeenCalled();
+      expect(calls.filter((args) => args[0] === "rm" || args[0] === "create")).toEqual([]);
     });
 
     it("keeps the VM's commits, then builds the VM again with the new mix, name, port and resources", async () => {
@@ -3241,10 +3306,45 @@ exec "${realGit}" "$@"
     const chosen = await createHost(deps, hostsApi, { source: repo, skills: ["two"] });
     expect(chosen.record.skills).toEqual(["two"]);
     expect(copied(chosen.record.name)).toEqual(["two"]);
-    expect(readFileSync(join(paths.root, "skills", chosen.record.name, "two", "SKILL.md"), "utf8")).toBe("# two\n");
+    expect(readFileSync(join(paths.root, "profiles", chosen.record.name, "claude", "skills", "two", "SKILL.md"), "utf8")).toBe("# two\n");
+    expect(chosen.record).toMatchObject({ profiles: [{ id: "claude", skills: ["two"] }], skillsMount: "per-agent" });
     const all = await createHost(deps, hostsApi, { source: repo });
     expect(all.record.skills).toEqual(["one", "two"]);
     expect(copied(all.record.name)).toEqual(["one", "two"]);
+  });
+
+  it("gives each agent its own skills, in its own folder of the profiles mount, and refuses a profile it cannot give", async () => {
+    inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    librarySkill("one");
+    librarySkill("two");
+    credentialEnv = "SBX_CRED_OPENAI_MODE=apikey\nSBX_CRED_ANTHROPIC_MODE=none\n";
+    const secrets = [{ service: "openai", value: "sk-test-1" }];
+    await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"], profiles: [{ id: "codex", skills: [] }] })).rejects.toThrow(
+      /profile was given for codex, which is not one of the sandbox's agents/,
+    );
+    await expect(
+      createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, profiles: [{ id: "codex", skills: ["nope"] }] }),
+    ).rejects.toThrow(/not in the skills library: nope/);
+    expect(calls.some((args) => args[0] === "create")).toBe(false);
+    // Claude gets the sandbox's skills; Codex, a reviewer here, none.
+    const created = await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], secrets, skills: ["one", "two"], profiles: [{ id: "codex", skills: [] }] });
+    expect(created.record).toMatchObject({
+      skills: ["one", "two"],
+      profiles: [
+        { id: "claude", skills: ["one", "two"] },
+        { id: "codex", skills: [] },
+      ],
+      skillsMount: "per-agent",
+    });
+    expect(copied(created.record.name, "claude")).toEqual(["one", "two"]);
+    expect(copied(created.record.name, "codex")).toEqual([]);
+    expect(existsSync(join(paths.root, "profiles", created.record.name, "codex", "skills"))).toBe(true);
+    // Nothing in the shared folder, which no per-agent VM mounts.
+    expect(existsSync(join(paths.root, "skills", created.record.name))).toBe(false);
+    // B's launch links each agent's skills folder into the profiles mount.
+    const launch = daemonArgs(created.record, paths.paseoRuntime).at(-1)!;
+    expect(launch).toContain('psbx_link "/home/agent/.claude/skills" "/home/agent/.paseo-sbx/profiles/claude/skills" "claude"');
+    expect(launch).toContain('psbx_link "/home/agent/.codex/skills/paseo-sbx" "/home/agent/.paseo-sbx/profiles/codex/skills" "codex"');
   });
 
   it("refuses a creation without skills given when the library cannot be read, before anything is made", async () => {
@@ -3260,8 +3360,8 @@ exec "${realGit}" "$@"
     // sbx shows nothing at the skills paths: the mount check fails the creation.
     skillsMounted = false;
     inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
-    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/skills\/paseo-host-app-[0-9a-f]+ is not mounted/);
-    expect(existsSync(join(paths.root, "skills", nameOf()))).toBe(false);
+    await expect(createHost(deps, hostsApi, { source: repo })).rejects.toThrow(/profiles\/paseo-host-app-[0-9a-f]+ is not mounted/);
+    expect(existsSync(join(paths.root, "profiles", nameOf()))).toBe(false);
     expect(readRecord(paths, nameOf())).toBeNull();
   });
 
@@ -3572,7 +3672,7 @@ exec "${realGit}" "$@"
     writeTemplate(
       paths,
       {
-        id: "t-0123456789ab", name: "Base", from: null, agents: ["codex"], secrets: ["github"], skills: [], mcp: [], memoryMiB: 2048, cpus: null,
+        id: "t-0123456789ab", name: "Base", from: null, agents: ["codex"], secrets: ["github"], skills: [], profiles: [], mcp: [], memoryMiB: 2048, cpus: null,
         access: [{ id: "codex", mode: "endpoint", url, auth: null, apiType: null, model: null, token: "host" }],
         kubeAccess: null, mode: "clone", mounts: [], createdAt: 1, updatedAt: 1,
       },
