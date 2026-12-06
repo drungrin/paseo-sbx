@@ -429,7 +429,7 @@ export function RulesLibrarySection() {
           }
         />
       ) : null}
-      <ImportRulesDialog visible={importing} onClose={() => setImporting(false)} onDone={setNotice} />
+      {importing ? <ImportRulesDialog visible onClose={() => setImporting(false)} onDone={setNotice} /> : null}
 
       <Dialog
         visible={removing !== null}
@@ -526,7 +526,14 @@ function RuleEditorDialog({
           </Field>
         ) : null}
         {name !== null && current.isLoading ? <Skeleton lines={4} height={14} /> : null}
-        {current.error ? <Alert tone="destructive" title="Could not read the rule" description={errorMessage(current.error)} /> : null}
+        {current.error ? (
+          <Alert
+            tone="destructive"
+            title="Could not read the rule"
+            description={errorMessage(current.error)}
+            action={<Button label="Retry" size="sm" variant="secondary" busy={current.isFetching} onPress={() => void current.refetch()} />}
+          />
+        ) : null}
         {name === null || current.data ? (
           <Field
             label="Text (Markdown)"
@@ -794,7 +801,14 @@ function EditTemplateDialog({ template, templates, onClose }: { template: Templa
       {
         id: template.id,
         ...(trimmed !== template.name ? { name: trimmed! } : {}),
-        ...(profilesChanged ? { profiles: profiles.map((profile) => ({ id: profile.id, skills: profile.skills, rules: profile.rules, mcp: profile.mcp })) } : {}),
+        // Only the profiles changed: the server keeps the others as they are (and does not check them).
+        ...(profilesChanged
+          ? {
+              profiles: profiles
+                .filter((profile) => !sameProfiles([profile], original.filter((entry) => entry.id === profile.id)))
+                .map((profile) => ({ id: profile.id, skills: profile.skills, rules: profile.rules, mcp: profile.mcp })),
+            }
+          : {}),
         ...(!same(mcp, template.mcp) ? { mcp } : {}),
         ...(memoryMiB !== template.memoryMiB ? { memoryMiB } : {}),
         ...(cpuCount !== template.cpus ? { cpus: cpuCount } : {}),
@@ -866,7 +880,7 @@ function EditTemplateDialog({ template, templates, onClose }: { template: Templa
           )}
         </Field>
         <Field label="MCP per agent" hint="An agent gets every MCP server of the sandbox, or none.">
-          <AgentMcpList profiles={profiles} onChange={(agent, on) => setProfiles(mcpSet(profiles, agent, on))} />
+          <AgentMcpList profiles={profiles} disabled={skillNames === null || ruleNames === null} onChange={(agent, on) => setProfiles(mcpSet(profiles, agent, on))} />
         </Field>
         <Field label={`MCP servers (${mcp.length})`}>
           {serverNames ? (

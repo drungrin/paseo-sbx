@@ -174,7 +174,7 @@ function AgentMcpSection({ record }: { record: ListedHost }) {
         <HelperText>{`An agent either gets every MCP server of this sandbox or none: they all come through one gateway. ${NEXT_SESSION_NOTE}`}</HelperText>
         {own.isLoading ? <Skeleton lines={2} height={14} /> : null}
         {own.error ? <Alert tone="destructive" title="Could not load this sandbox's agents" description={errorMessage(own.error)} /> : null}
-        {mcpError ? <Alert tone="destructive" title="An agent's MCP could not be changed in the VM" description={`${mcpError}. It is applied again at the next start.`} /> : null}
+        {mcpError ? <Alert tone="destructive" title="An agent's MCP could not be changed in the VM" description={mcpError} /> : null}
         {set.error ? <Alert tone="destructive" title="Could not change an agent's MCP" description={errorMessage(set.error)} /> : null}
         {own.data && own.data.profiles === null ? (
           <HelperText tone="warning">{`${record.name} was made before per-sandbox skills, so it has no profiles: Recreate it (Agents tab) to choose MCP per agent.`}</HelperText>
