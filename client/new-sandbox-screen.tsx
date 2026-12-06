@@ -1081,45 +1081,45 @@ function WorkspaceSummaryCard({
   const items: SummaryItem[] = [
     {
       label: "Template",
-      leading: <Icon name="copy" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="Copy" size={15} color={tokens.mutedForeground} />,
       value: templateName ?? "None",
       tone: templateName ? undefined : "neutral",
     },
     {
       label: "Workspace",
-      leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="FolderGit2" size={15} color={tokens.mutedForeground} />,
       value: repoName ?? "Not selected",
       description: repoPath ?? "Choose a workspace or custom path",
       tone: repoName ? undefined : "neutral",
     },
     {
       label: "Mode",
-      leading: <Icon name="layers" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="Layers" size={15} color={tokens.mutedForeground} />,
       value: mode ? MODE_TEXT[mode].short : "—",
     },
     ...(mode === "direct"
       ? [
           {
             label: "Branch",
-            leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
+            leading: <Icon name="GitBranch" size={15} color={tokens.mutedForeground} />,
             value: git ? (baseBranch ?? "None checked out") : "Not a git repository",
           },
         ]
       : [
           {
             label: "Base branch",
-            leading: <Icon name="git-branch" size={15} color={tokens.mutedForeground} />,
+            leading: <Icon name="GitBranch" size={15} color={tokens.mutedForeground} />,
             value: baseBranch ?? "—",
           },
           {
             label: "New branch",
-            leading: <Icon name="git-branch-plus" size={15} color={tokens.mutedForeground} />,
+            leading: <Icon name="GitBranchPlus" size={15} color={tokens.mutedForeground} />,
             value: newBranch ?? "—",
           },
         ]),
     {
       label: `Additional folders (${extras.length})`,
-      leading: <Icon name="folder-git-2" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="FolderGit2" size={15} color={tokens.mutedForeground} />,
       value:
         extras.length > 0 ? (
           <View style={{ gap: 2, marginTop: 2 }}>
@@ -1135,7 +1135,7 @@ function WorkspaceSummaryCard({
     },
     {
       label: `Agents (${agents.length})`,
-      leading: <Icon name="layers" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="Layers" size={15} color={tokens.mutedForeground} />,
       value:
         agents.length > 0 ? (
           <View style={{ gap: 6, marginTop: 2 }}>
@@ -1191,7 +1191,7 @@ function WorkspaceSummaryCard({
     },
     {
       label: "Environment",
-      leading: <Icon name="cpu" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="Cpu" size={15} color={tokens.mutedForeground} />,
       value: "Isolated microVM",
       description: "Docker Hardened Images (SBX)",
       badge: kube ? (
@@ -1200,12 +1200,12 @@ function WorkspaceSummaryCard({
     },
     {
       label: "Skills & MCP",
-      leading: <Icon name="puzzle" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="Puzzle" size={15} color={tokens.mutedForeground} />,
       value: `Skills: ${skillsSummary} · MCP: ${mcpSummary}`,
     },
     {
       label: "Resources",
-      leading: <Icon name="sliders-horizontal" size={15} color={tokens.mutedForeground} />,
+      leading: <Icon name="SlidersHorizontal" size={15} color={tokens.mutedForeground} />,
       value: `Memory: ${memorySummary} · CPUs: ${cpuSummary}`,
     },
   ];

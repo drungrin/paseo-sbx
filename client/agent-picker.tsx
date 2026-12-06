@@ -431,7 +431,7 @@ function AgentCard({
       onPress={onToggle}
       trailing={
         <IconButton
-          icon="settings"
+          icon="Settings"
           accessibilityLabel={`Configure ${agent.displayName}`}
           size="sm"
           variant="quiet"

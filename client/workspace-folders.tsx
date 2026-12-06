@@ -125,7 +125,7 @@ export function ExtraFolders({
               <Text style={{ color: tokens.foreground, fontSize: 12 }}>{draft.readOnly ? "Read-only" : "Read-write"}</Text>
             </View>
             <IconButton
-              icon={<Icon name="trash-2" size={15} color={tokens.mutedForeground} />}
+              icon={<Icon name="Trash2" size={15} color={tokens.mutedForeground} />}
               accessibilityLabel={`Remove additional folder ${index + 1}`}
               onPress={() => onDrafts(drafts.filter((_, i) => i !== index))}
               disabled={disabled}
