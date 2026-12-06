@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HostRecord, Template } from "../shared/hosts";
 import type { AgentProfile } from "../shared/profiles";
-import { CODEX_RULES_START } from "../shared/workspace";
-import { agentMcpError, setAgentMcp } from "../server/hosts/agent-mcp";
+import { CODEX_RULES_END, CODEX_RULES_START } from "../shared/workspace";
+import { agentMcpError, forgetAgentMcpError, setAgentMcp } from "../server/hosts/agent-mcp";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
 import { readRecord, writeRecord } from "../server/hosts/records";
 import {
@@ -119,6 +119,8 @@ describe("rules library", () => {
     ]);
     for (const name of ["../x", "/abs", "a//b", ".hidden", "a/../b"]) await expect(saveRule(deps, name, "x")).rejects.toThrow(/not a rule name/);
     await expect(saveRule(deps, "big", "x".repeat(256 * 1024 + 1))).rejects.toThrow(/at most 256 KiB/);
+    // A line of Codex's markers would end its block early.
+    await expect(saveRule(deps, "docs", `Example:\n  ${CODEX_RULES_END}\nmore\n`)).rejects.toThrow(/cannot have the line <!-- paseo-sbx:rules end -->/);
     expect(() => checkRules(paths, ["style", "nope"])).toThrow(/not in the rules library: nope/);
   });
 
@@ -130,9 +132,10 @@ describe("rules library", () => {
     writeFileSync(join(from, "notes.txt"), "not a rule");
     writeFileSync(join(from, "bad name.md"), "x");
     symlinkSync(join(root, "nowhere"), join(from, "gone.md"));
+    writeFileSync(join(from, "markers.md"), `${CODEX_RULES_START}\n`);
     const first = await importRules(deps, false, from);
     expect(first).toMatchObject({ folder: from, added: ["backend/api", "style"], replaced: [], unchanged: [] });
-    expect(first.skipped.map((entry) => entry.path).sort()).toEqual(["bad name.md", "gone.md", "notes.txt"]);
+    expect(first.skipped.map((entry) => entry.path).sort()).toEqual(["bad name.md", "gone.md", "markers.md", "notes.txt"]);
     writeFileSync(join(from, "style.md"), "Spaces.\n");
     await expect(importRules(deps, false, from)).rejects.toThrow(/already in the rules library with another text: style/);
     expect(readRule(paths, "style")).toBe("Tabs.\n");
@@ -192,6 +195,18 @@ describe("a host's rules", () => {
     await saveRule(deps, "review", "Review twice.\n", true);
     expect(rulesSyncError(A)).toMatch(/could not write/);
     expect(readFileSync(agentFile("codex", "RULES.md"), "utf8")).toBe("Review twice.\n");
+    expect(execs()).toHaveLength(2);
+    // Codex's file on the host is already the new one: the next sync, whatever starts it, still writes
+    // the block, and the failure stays until it is written.
+    await setHostRules(deps, A, [{ id: "claude", rules: [] }]);
+    expect(execs()).toHaveLength(3);
+    expect(rulesSyncError(A)).toMatch(/could not write/);
+    delete results["exec " + A];
+    await setHostRules(deps, A, [{ id: "claude", rules: ["review"] }]);
+    expect(execs()).toHaveLength(4);
+    expect(rulesSyncError(A)).toBeNull();
+    await setHostRules(deps, A, [{ id: "claude", rules: [] }]);
+    expect(execs()).toHaveLength(4);
   });
 
   it("keeps an agent's last rules when one is gone from the library, and says so", async () => {
@@ -231,12 +246,16 @@ describe("an agent's MCP", () => {
     writeRecord(paths, { ...readRecord(paths, A)!, state: "active" });
     await setAgentMcp(deps, A, [{ id: "codex", mcp: true }]);
     expect(execs()).toHaveLength(1);
+    // Every agent's choice: a success leaves none behind.
     expect(execs()[0]![4]).toContain('psbx_mcp_toml "/home/agent/.codex/config.toml" "codex" on');
-    expect(execs()[0]![4]).not.toContain(".claude.json");
+    expect(execs()[0]![4]).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" on');
     results["exec " + A] = { code: 1, stdout: "", stderr: "paseo-sbx: could not take the MCP gateway out" };
     await setAgentMcp(deps, A, [{ id: "claude", mcp: false }]);
     expect(agentMcpError(A)).toMatch(/could not take the MCP gateway out.*applied again when the VM starts/);
     expect(readRecord(paths, A)?.profiles?.find((entry) => entry.id === "claude")?.mcp).toBe(false);
+    // B's launch applies them all again: the failure is no longer the news.
+    forgetAgentMcpError(A);
+    expect(agentMcpError(A)).toBeNull();
   });
 
   it("refuses a host from before per-sandbox skills, an agent it lacks, and one named twice", async () => {

@@ -21,6 +21,11 @@ export function agentMcpError(name: string): string | null {
   return applyErrors.get(name) ?? null;
 }
 
+/** Forgets a host's MCP failure: B's launch applies every agent's choice again (a failure there is a notice). */
+export function forgetAgentMcpError(name: string): void {
+  applyErrors.delete(name);
+}
+
 /** Turns the sandbox's MCP servers on or off for some agents. */
 export async function setAgentMcp(
   deps: { paths: HostPaths; run: SbxRunner },
@@ -47,9 +52,10 @@ export async function setAgentMcp(
     return choice ? { ...profile, mcp: choice.mcp } : profile;
   });
   const updated = updateRecord(deps.paths, name, { profiles });
+  // Every agent's choice, not only the ones given: a success leaves none of them behind.
   if (updated.state === "active") {
     try {
-      await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(agentMcpLines(updated, given.map((choice) => choice.id)))], "change the agents' MCP in the VM", {
+      await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(agentMcpLines(updated))], "change the agents' MCP in the VM", {
         timeoutMs: 60_000,
       });
       applyErrors.delete(name);

@@ -5,7 +5,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { startingMix, type HostRecord } from "../../shared/hosts";
 import { profilesOf, rulesUnion, type AgentProfile } from "../../shared/profiles";
 import { concatRules, isConditional, RULE_MAX_BYTES, RULE_NAME_PATTERN } from "../../shared/rules";
-import { AGENT_RULE_LINKS, hostTitle, RULES_FILE, RULES_FOLDER } from "../../shared/workspace";
+import { AGENT_RULE_LINKS, CODEX_RULES_END, CODEX_RULES_START, hostTitle, RULES_FILE, RULES_FOLDER } from "../../shared/workspace";
 import { codexRulesLines, execScript } from "./daemon";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
@@ -108,15 +108,14 @@ function hostRules(record: HostRecord): string[] {
 }
 
 /** The hosts and templates that have a rule. */
-function usersOf(paths: HostPaths, rule: string): { hosts: { name: string; title: string }[]; templates: { id: string; name: string }[] } {
-  return {
-    hosts: listRecords(paths)
-      .filter((record) => hostRules(record).includes(rule))
-      .map((record) => ({ name: record.name, title: hostTitle(record.source, record.branch) })),
-    templates: listTemplates(paths)
-      .filter((template) => templateRules(template).includes(rule))
-      .map(({ id, name }) => ({ id, name })),
-  };
+/** Who has a rule, from the records and templates read once. */
+function usersOfRules(paths: HostPaths): (rule: string) => { hosts: { name: string; title: string }[]; templates: { id: string; name: string }[] } {
+  const records = listRecords(paths).map((record) => ({ rules: hostRules(record), ref: { name: record.name, title: hostTitle(record.source, record.branch) } }));
+  const templates = listTemplates(paths).map((template) => ({ rules: templateRules(template), ref: { id: template.id, name: template.name } }));
+  return (rule) => ({
+    hosts: records.filter((record) => record.rules.includes(rule)).map((record) => record.ref),
+    templates: templates.filter((template) => template.rules.includes(rule)).map((template) => template.ref),
+  });
 }
 
 export interface RulesLibraryView {
@@ -125,18 +124,26 @@ export interface RulesLibraryView {
 }
 
 export function rulesLibraryView(paths: HostPaths): RulesLibraryView {
+  const usersOf = usersOfRules(paths);
   return {
     folder: rulesDir(paths),
     rules: listRules(paths).map((name) => {
       const file = ruleFile(paths, name);
       const text = readFileSync(file, "utf8");
-      return { name, bytes: statSync(file).size, conditional: isConditional(text), ...usersOf(paths, name) };
+      return { name, bytes: statSync(file).size, conditional: isConditional(text), ...usersOf(name) };
     }),
   };
 }
 
+/** A line of the rule that would end or start Codex's block early (`codexRulesLines`), or null. */
+function markerLine(text: string): string | null {
+  return text.split("\n").map((line) => line.trim()).find((line) => line === CODEX_RULES_START || line === CODEX_RULES_END) ?? null;
+}
+
 function checkText(text: string): void {
   if (Buffer.byteLength(text) > RULE_MAX_BYTES) throw new Error(`a rule is at most ${RULE_MAX_BYTES / 1024} KiB`);
+  const marker = markerLine(text);
+  if (marker) throw new Error(`a rule cannot have the line ${marker}: it marks the plugin's rules in Codex's AGENTS.md`);
 }
 
 export interface HostSyncError {
@@ -160,7 +167,7 @@ export async function saveRule(deps: { paths: HostPaths; run: SbxRunner }, name:
 export function removeRule(paths: HostPaths, name: string): void {
   const file = ruleFile(paths, name);
   if (!existsSync(file)) throw new Error(`no rule ${name} in the rules library`);
-  const users = usersOf(paths, name);
+  const users = usersOfRules(paths)(name);
   const named = [...users.hosts.map((host) => host.title), ...users.templates.map((template) => `template ${template.name}`)];
   if (named.length > 0) throw new Error(`${name} is used by ${named.join(", ")}: take it out of them first`);
   rmSync(file);
@@ -201,7 +208,12 @@ export async function importRules(deps: { paths: HostPaths; run: SbxRunner }, re
       else if (!entry.endsWith(".md")) result.skipped.push({ path: rel, reason: "not a Markdown (.md) file" });
       else if (!RULE_NAME_PATTERN.test(rel.slice(0, -3))) result.skipped.push({ path: rel, reason: "a name the library cannot keep (letters, digits, ., - and _ in each part)" });
       else if (stat.size > RULE_MAX_BYTES) result.skipped.push({ path: rel, reason: `bigger than ${RULE_MAX_BYTES / 1024} KiB` });
-      else take.push({ name: rel.slice(0, -3), text: readFileSync(path, "utf8") });
+      else {
+        const text = readFileSync(path, "utf8");
+        const marker = markerLine(text);
+        if (marker) result.skipped.push({ path: rel, reason: `it has the line ${marker}, which marks the plugin's rules in Codex's AGENTS.md` });
+        else take.push({ name: rel.slice(0, -3), text });
+      }
     }
   };
   walk(from);
@@ -240,6 +252,8 @@ function queued<T>(name: string, task: () => Promise<T>): Promise<T> {
 }
 
 const syncErrors = new Map<string, string>();
+/** Hosts whose running VM did not get Codex's block when its file last changed: tried again at the next sync. */
+const codexPending = new Set<string>();
 
 /** Why the last refresh of a host's rules failed, or null. */
 export function rulesSyncError(name: string): string | null {
@@ -288,7 +302,8 @@ function sameFolder(dir: string, files: readonly { name: string; text: string }[
  * its rules (Claude Code) or one file of them (the others, Codex's copied into its `AGENTS.md`), as the
  * library has them now. A rule no longer in the library keeps the agent's last files as they were, and
  * the failure is kept for the host's screen. A running VM gets Codex's block again when its file
- * changed (`sbx exec`; never on a stopped VM, which it would start: B's launch writes it at start).
+ * changed, and at each sync after a try that failed (`sbx exec`; never on a stopped VM, which it would
+ * start: B's launch writes it at start).
  * Nothing for a shared VM, which has nowhere to put rules.
  */
 export function syncRules(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ changed: string[] }> {
@@ -328,8 +343,13 @@ async function syncNow(deps: { paths: HostPaths; run: SbxRunner }, name: string)
       }
     }
     const current = readRecord(deps.paths, name);
-    if (changed.includes("codex") && current?.state === "active") {
+    if (changed.includes("codex")) codexPending.add(name);
+    if (current?.state !== "active" || !profiles.some((profile) => profile.id === "codex")) {
+      // B's launch writes it at start.
+      codexPending.delete(name);
+    } else if (codexPending.has(name)) {
       await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(codexRulesLines())], "write Codex's rules in the VM", { timeoutMs: 60_000 });
+      codexPending.delete(name);
     }
     if (missing.size > 0) throw new Error(`not in the rules library any more (the agents keep their last rules): ${[...missing].join(", ")}`);
     syncErrors.delete(name);
@@ -375,7 +395,6 @@ export async function setHostRules(
   if (record.skillsMount !== "per-agent") {
     throw new Error(`${name}'s VM was made before per-agent profiles and has nowhere to put rules: Recreate it to give its agents rules`);
   }
-  checkRules(deps.paths, given.flatMap((profile) => profile.rules));
   const agents = startingMix(record);
   const seen = new Set<string>();
   for (const profile of given) {
@@ -383,8 +402,9 @@ export async function setHostRules(
     if (seen.has(profile.id)) throw new Error(`two profiles were given for ${profile.id}`);
     seen.add(profile.id);
   }
-  // Read again just before the write: a Recreate that began meanwhile has its own profiles.
+  // Checked and read again just before the write: a rule removed or a Recreate begun meanwhile.
   const updated = await queued(name, async () => {
+    checkRules(deps.paths, given.flatMap((profile) => profile.rules));
     const current = readRecord(deps.paths, name);
     if (!current || (current.state !== "active" && current.state !== "stopped" && current.state !== "archived")) {
       throw new Error(`sandbox host ${name} is ${current?.state ?? "gone"}: its rules change once it is made`);

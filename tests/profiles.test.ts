@@ -103,6 +103,9 @@ describe("profiles with rules and MCP", () => {
     expect(stripFrontmatter(conditional)).toBe("Use tabs.\n");
     expect(concatRules([{ name: "a", text: conditional }, { name: "b", text: "\n" }, { name: "c", text: "Be brief." }])).toBe("Use tabs.\n\nBe brief.\n");
     expect(concatRules([])).toBe("");
+    // An empty frontmatter ends at its own second line, not at a later rule in the text.
+    expect(stripFrontmatter("---\n---\nRule A\n\n---\nRule B\n")).toBe("Rule A\n\n---\nRule B\n");
+    expect(isConditional("---\n---\npaths: x\n")).toBe(false);
   });
 });
 
@@ -160,6 +163,13 @@ describe("B's launch with rules and MCP", () => {
     writeFileSync(rules, "");
     run(codex);
     expect(readFileSync(agents, "utf8")).toBe(`${guidance}\n`);
+    // A start marker left without its end (edited in the VM) keeps what follows it.
+    const orphan = `${guidance}\n${CODEX_RULES_START}\nold rule\nmy notes\n`;
+    writeFileSync(agents, orphan);
+    writeFileSync(rules, "Rule three.\n");
+    run(codex);
+    run(codex);
+    expect(readFileSync(agents, "utf8")).toBe(`${orphan}${CODEX_RULES_START}\nRule three.\n${CODEX_RULES_END}\n`);
   });
 
   it("takes the MCP gateway out for an agent that is off, keeps it, and puts it back when it is on again", () => {
@@ -202,8 +212,6 @@ describe("B's launch with rules and MCP", () => {
     sbxStart();
     expect(run(agentMcpLines({ mix, profiles: off(["codex"]) })).code).toBe(0);
     expect(readFileSync(codex, "utf8")).toBe(dropped);
-    // Only the agents named, for a change in a running VM.
-    expect(agentMcpLines({ mix, profiles: off(["pi"]) }, ["pi"]).filter((line) => line.startsWith("psbx_mcp_json \""))).toHaveLength(1);
   });
 
   it("fails, said, when an MCP file cannot be read", () => {

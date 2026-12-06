@@ -213,9 +213,9 @@ const operationViewSchema = z.object({
 });
 
 /**
- * An agent's profile as `hosts.create`, `hosts.skills-set` and the templates take it: a field left out
+ * An agent's profile as `hosts.create`, `hosts.recreate` and the templates take it: a field left out
  * comes from elsewhere (the sandbox's skills, the template's profile, the recorded one; no rules and
- * MCP on for a new one). `hosts.skills-set` reads only `skills`.
+ * MCP on for a new one).
  */
 export const profileInputSchema = z.object({
   id: z.string().regex(AGENT_ID),
@@ -751,7 +751,7 @@ export const hostSkillsRpc = defineRpc({
 export const setHostSkillsRpc = defineRpc({
   name: "hosts.skills-set",
   input: z
-    .object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(), profiles: z.array(profileInputSchema).optional() })
+    .object({ name: z.string(), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).optional(), profiles: z.array(z.object({ id: z.string().regex(AGENT_ID), skills: z.array(z.string().regex(SKILL_NAME_PATTERN)) })).optional() })
     .refine((input) => input.skills !== undefined || input.profiles !== undefined, { message: "give skills, profiles or both" }),
   output: z.object({
     skills: z.array(z.string()),

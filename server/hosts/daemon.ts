@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import type { GuestProvider, piFiles } from "./agents";
 import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
+import { forgetAgentMcpError } from "./agent-mcp";
 import { basename } from "node:path";
 import { AGENT_RULE_LINKS, AGENT_SKILL_LINKS, CODEX_AGENTS_FILE, CODEX_RULES_END, CODEX_RULES_START, GUEST_HOME, GUEST_PROFILES, RULES_FILE, RULES_FOLDER } from "../../shared/workspace";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, GUEST_FRONT_KEY } from "./kubernetes";
@@ -150,7 +151,8 @@ export function profileLinks(record: Pick<HostRecord, "skillsMount" | "mix">): s
  * Codex's rules: Codex reads no rules folder, and an `AGENTS.override.md` would hide sbx's guidance
  * (spike S8), so they go in a block of its `AGENTS.md`, between the plugin's markers, after sbx's
  * guidance: the block is taken out and written again from `GUEST_PROFILES/codex/RULES.md` (none when
- * that is empty or missing), the rest of the file as it was. sbx keeps an appended block across
+ * that is empty or missing), the rest of the file as it was (a start marker without its end, edited
+ * in the VM, is kept with what follows it rather than taken as a block). sbx keeps an appended block across
  * restarts. Run by B's launch, and by `sbx exec` when Codex's rules change in a running VM.
  */
 export function codexRulesLines(): string[] {
@@ -159,7 +161,7 @@ export function codexRulesLines(): string[] {
   return [
     'psbx_codex_rules() { ' +
       `f="${f}"; s="${from}"; ` +
-      `{ mkdir -p "$(dirname "$f")" && touch "$f" && awk -v a='${CODEX_RULES_START}' -v b='${CODEX_RULES_END}' '$0==a{k=1} !k{print} $0==b{k=0}' "$f" > "$f.psbx" && ` +
+      `{ mkdir -p "$(dirname "$f")" && touch "$f" && awk -v a='${CODEX_RULES_START}' -v b='${CODEX_RULES_END}' '$0==a{if(k)printf "%s",t; k=1; t=$0 ORS; next} k{t=t $0 ORS; if($0==b){k=0; t=""} next} {print} END{if(k)printf "%s",t}' "$f" > "$f.psbx" && ` +
       `{ [ ! -s "$s" ] || { { [ -z "$(tail -c1 "$f.psbx")" ] || echo >> "$f.psbx"; } && { echo '${CODEX_RULES_START}'; cat "$s"; echo '${CODEX_RULES_END}'; } >> "$f.psbx"; }; } && ` +
       'mv "$f.psbx" "$f" && ' +
       `{ [ ! -s "$s" ] || grep -qxF '${CODEX_RULES_START}' "$f"; }; } || { rm -f "$f.psbx"; ${fail("could not write Codex's rules into $f: codex may not get its profile's rules")}; }; }`,
@@ -187,9 +189,9 @@ export const GUEST_MCP_KEPT = `${GUEST_HOME}/.paseo-sbx-mcp`;
  * read back; a failure is a notice. Nothing for a host without profiles (every agent on, as sbx
  * leaves it). Run also by `sbx exec` when an agent's MCP changes in a running VM.
  */
-export function agentMcpLines(record: Pick<HostRecord, "mix" | "profiles">, only?: readonly string[]): string[] {
+export function agentMcpLines(record: Pick<HostRecord, "mix" | "profiles">): string[] {
   if (!record.profiles) return [];
-  const agents = record.mix.map((entry) => entry.id).filter((id) => AGENT_MCP_FILES[id] && (!only || only.includes(id)));
+  const agents = record.mix.map((entry) => entry.id).filter((id) => AGENT_MCP_FILES[id]);
   if (agents.length === 0) return [];
   const e = MCP_GATEWAY_ENTRY;
   const kept = `${GUEST_MCP_KEPT}/$a`;
@@ -388,6 +390,8 @@ export class HostDaemons {
     const entry = this.wanted.get(name);
     if (!entry || entry.child) return;
     const started = Date.now();
+    // The launch applies each agent's MCP choice again: an earlier live failure is no longer the news.
+    forgetAgentMcpError(name);
     const child = this.spawner(daemonArgs(entry.record, this.paseoRuntime));
     entry.child = child;
     entry.notices = [];

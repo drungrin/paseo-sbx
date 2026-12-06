@@ -434,7 +434,9 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   const profiles = profilesDir(deps.paths, name);
   for (const agent of mix) mkdirSync(agentSkillsDir(deps.paths, name, agent.id), { recursive: true, mode: 0o700 });
   mkdirSync(profiles, { recursive: true, mode: 0o700 });
-  void refreshHostSkills(deps, readRecord(deps.paths, name)!);
+  void syncSkills(deps, name).catch((error: unknown) => {
+    console.warn(`[paseo-sbx] ${name}: refreshing its skills: ${message(error)}`);
+  });
   // Its agents' rules, before B's launch links them: plugin files only, written at once.
   await syncRules(deps, name).catch((error: unknown) => {
     console.warn(`[paseo-sbx] ${name}: writing its agents' rules: ${message(error)}`);

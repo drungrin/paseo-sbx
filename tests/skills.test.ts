@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { HostRecord, Template } from "../shared/hosts";
+import { setHostSkillsRpc, type HostRecord, type Template } from "../shared/hosts";
 import type { AgentProfile } from "../shared/profiles";
 import { removeTemplate, writeTemplate } from "../server/hosts/template-store";
 
@@ -316,6 +316,11 @@ describe("a host's skills folder", () => {
 });
 
 describe("a per-agent host's skills folders", () => {
+  it("takes each agent's skills alone: rules and MCP have their own calls", () => {
+    expect(setHostSkillsRpc.input.safeParse({ name: "h", profiles: [{ id: "claude", skills: [] }] }).success).toBe(true);
+    expect(setHostSkillsRpc.input.safeParse({ name: "h", profiles: [{ id: "claude", rules: ["style"] }] }).success).toBe(false);
+  });
+
   const MIX = [
     { id: "claude", ref: "docker.io/sbx/claude-mixin:1", version: "1" },
     { id: "codex", ref: "docker.io/sbx/codex-mixin:1", version: "1" },

@@ -8,7 +8,7 @@ export const RULE_NAME_PATTERN = /^(?=.{1,200}$)[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-
 /** A rule's text at most, in bytes: a rule is instructions, not a document. */
 export const RULE_MAX_BYTES = 256 * 1024;
 
-const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/;
+const FRONTMATTER = /^---[ \t]*\r?\n(?:---[ \t]*(?:\r?\n|$)|([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$))/;
 
 /** A rule's text without its YAML frontmatter (`---` … `---` at the top), for agents that do not read it. */
 export function stripFrontmatter(text: string): string {
@@ -21,7 +21,7 @@ export function stripFrontmatter(text: string): string {
  */
 export function isConditional(text: string): boolean {
   const match = FRONTMATTER.exec(text);
-  return match !== null && /^paths\s*:/m.test(match[1]!);
+  return match !== null && /^paths\s*:/m.test(match[1] ?? "");
 }
 
 /**
