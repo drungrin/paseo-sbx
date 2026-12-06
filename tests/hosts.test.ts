@@ -1321,6 +1321,28 @@ describe("B", () => {
     expect(children).toHaveLength(2);
   });
 
+  it("restarts B with an agent's MCP as changed while it ran, not as it was started", () => {
+    vi.useFakeTimers();
+    const launched: string[][] = [];
+    const children: EventEmitter[] = [];
+    const spawner: Spawner = (args) => {
+      launched.push(args);
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });
+      children.push(child);
+      return child as never;
+    };
+    const daemons = new HostDaemons(spawner, "/l", () => undefined);
+    const claude = (mcp: boolean) => record({ mix: [{ id: "claude", ref: "r", version: "1" }], skills: [], skillsMount: "per-agent", profiles: [{ id: "claude", skills: [], rules: [], mcp }] });
+    daemons.start(claude(true));
+    expect(launched[0]!.join(" ")).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" on');
+    daemons.update(claude(false));
+    expect(children).toHaveLength(1);
+    children[0]!.emit("close", 1);
+    vi.advanceTimersByTime(1000);
+    expect(launched[1]!.join(" ")).toContain('psbx_mcp_json "/home/agent/.claude.json" "claude" off');
+    daemons.stopAll();
+  });
+
   function fakeSpawner(children: EventEmitter[]): Spawner {
     return () => {
       const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill: vi.fn() });

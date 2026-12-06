@@ -10,6 +10,7 @@ import { codexRulesLines, execScript } from "./daemon";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
+import { hostQueue } from "./queue";
 import { profilesDir } from "./skills";
 import { listTemplates } from "./template-store";
 
@@ -107,7 +108,6 @@ function hostRules(record: HostRecord): string[] {
   return rulesUnion(record.profiles ?? []);
 }
 
-/** The hosts and templates that have a rule. */
 /** Who has a rule, from the records and templates read once. */
 function usersOfRules(paths: HostPaths): (rule: string) => { hosts: { name: string; title: string }[]; templates: { id: string; name: string }[] } {
   const records = listRecords(paths).map((record) => ({ rules: hostRules(record), ref: { name: record.name, title: hostTitle(record.source, record.branch) } }));
@@ -191,8 +191,8 @@ export interface ImportResult {
 /**
  * Imports the rules of a folder (Claude Code's `~/.claude/rules` by default), its folders kept. A rule
  * already in the library with another text is refused, all of them named, unless `replace`; nothing is
- * written then. Files that are not Markdown, too big or with a name the library cannot keep are
- * skipped, each with why. The hosts that have a replaced rule get it.
+ * written then. Files that are not Markdown, too big, links to nothing, with a name the library cannot
+ * keep or with a line of Codex's markers are skipped, each with why. The hosts that have a replaced rule get it.
  */
 export async function importRules(deps: { paths: HostPaths; run: SbxRunner }, replace = false, from = hostRulesDir()): Promise<ImportResult> {
   const result: ImportResult = { folder: from, added: [], replaced: [], unchanged: [], skipped: [], syncErrors: [] };
@@ -237,19 +237,7 @@ export async function importRules(deps: { paths: HostPaths; run: SbxRunner }, re
 }
 
 /** Each sandbox's rules queue: its rules files are written one change after another. */
-const queues = new Map<string, Promise<unknown>>();
-
-function queued<T>(name: string, task: () => Promise<T>): Promise<T> {
-  const previous = queues.get(name) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
-  queues.set(name, next);
-  void next
-    .finally(() => {
-      if (queues.get(name) === next) queues.delete(name);
-    })
-    .catch(() => undefined);
-  return next;
-}
+const queued = hostQueue();
 
 const syncErrors = new Map<string, string>();
 /** Hosts whose running VM did not get Codex's block when its file last changed: tried again at the next sync. */
@@ -302,12 +290,21 @@ function sameFolder(dir: string, files: readonly { name: string; text: string }[
  * its rules (Claude Code) or one file of them (the others, Codex's copied into its `AGENTS.md`), as the
  * library has them now. A rule no longer in the library keeps the agent's last files as they were, and
  * the failure is kept for the host's screen. A running VM gets Codex's block again when its file
- * changed, and at each sync after a try that failed (`sbx exec`; never on a stopped VM, which it would
- * start: B's launch writes it at start).
+ * changed, and at each sync after a try that failed (`sbx exec`; never on a VM that is not running,
+ * which it would start: B's launch writes it, and `syncRulesStarted` again once the host is active).
  * Nothing for a shared VM, which has nowhere to put rules.
  */
 export function syncRules(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ changed: string[] }> {
   return queued(name, () => syncNow(deps, name));
+}
+
+/**
+ * After a Start, once the host is active: Codex's block is written again in the VM, for a change of
+ * its rules made while B was coming up, after its launch had written the block.
+ */
+export function syncRulesStarted(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ changed: string[] }> {
+  codexPending.add(name);
+  return syncRules(deps, name);
 }
 
 async function syncNow(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ changed: string[] }> {
@@ -319,13 +316,14 @@ async function syncNow(deps: { paths: HostPaths; run: SbxRunner }, name: string)
     const missing = new Set<string>();
     const changed: string[] = [];
     for (const profile of profiles) {
-      const absent = profile.rules.filter((rule) => !known.has(rule));
+      // A rule with a line of Codex's markers (put in the folder by hand) would break its block: as missing.
+      const absent = profile.rules.filter((rule) => !known.has(rule) || markerLine(readRule(deps.paths, rule)) !== null);
       for (const rule of absent) missing.add(rule);
       const agentDir = join(profilesDir(deps.paths, name), profile.id);
       mkdirSync(agentDir, { recursive: true, mode: 0o700 });
       chmodSync(agentDir, 0o700);
       if (absent.length > 0 && (existsSync(join(agentDir, RULES_FILE)) || existsSync(join(agentDir, RULES_FOLDER)))) continue;
-      const rules = profile.rules.filter((rule) => known.has(rule)).map((rule) => ({ name: rule, text: readRule(deps.paths, rule) }));
+      const rules = profile.rules.filter((rule) => !absent.includes(rule)).map((rule) => ({ name: rule, text: readRule(deps.paths, rule) }));
       if (needsFolder(profile.id)) {
         if (!sameFolder(join(agentDir, RULES_FOLDER), rules)) {
           placeFolder(join(agentDir, RULES_FOLDER), rules);
@@ -345,13 +343,13 @@ async function syncNow(deps: { paths: HostPaths; run: SbxRunner }, name: string)
     const current = readRecord(deps.paths, name);
     if (changed.includes("codex")) codexPending.add(name);
     if (current?.state !== "active" || !profiles.some((profile) => profile.id === "codex")) {
-      // B's launch writes it at start.
+      // Never on a VM that is not running, which it would start: B's launch writes the block.
       codexPending.delete(name);
     } else if (codexPending.has(name)) {
       await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(codexRulesLines())], "write Codex's rules in the VM", { timeoutMs: 60_000 });
       codexPending.delete(name);
     }
-    if (missing.size > 0) throw new Error(`not in the rules library any more (the agents keep their last rules): ${[...missing].join(", ")}`);
+    if (missing.size > 0) throw new Error(`not in the rules library any more, or with a line of Codex's markers (the agents keep their last rules): ${[...missing].join(", ")}`);
     syncErrors.delete(name);
     return { changed };
   } catch (error) {

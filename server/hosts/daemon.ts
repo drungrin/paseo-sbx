@@ -364,6 +364,15 @@ export class HostDaemons {
     this.launch(record.name);
   }
 
+  /**
+   * The record B's next launch reads (a restart after B ends) for a choice changed while it runs that
+   * the launch applies, as an agent's MCP. Nothing for a host whose B is not wanted.
+   */
+  update(record: HostRecord): void {
+    const entry = this.wanted.get(record.name);
+    if (entry) entry.record = record;
+  }
+
   /** What B's latest launch reported with `NOTICE_PREFIX` (a step that failed while B still started). */
   notices(name: string): string[] {
     return [...(this.wanted.get(name)?.notices ?? [])];

@@ -21,7 +21,7 @@ import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, mcpSettled, registeredHostMcp, staticMcp } from "./mcp";
 import { agentSkillsDir, checkSkills, profilesDir, readLibrary, removeSkillsDir, syncSkills } from "./skills";
-import { checkRules, syncRules } from "./rules";
+import { checkRules, syncRules, syncRulesStarted } from "./rules";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
@@ -1222,7 +1222,10 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
     console.warn(`[paseo-sbx] ${name}: publishing its ports again: ${message(caught)}`);
     error = `ports not checked after Start: ${message(caught)}`;
   }
-  return updateRecord(deps.paths, name, { state: "active", workspaceId, error });
+  const active = updateRecord(deps.paths, name, { state: "active", workspaceId, error });
+  // A change of Codex's rules while B was coming up (after its launch wrote the block) reaches it now.
+  void syncRulesStarted(deps, name).catch(() => undefined);
+  return active;
 }
 
 /**

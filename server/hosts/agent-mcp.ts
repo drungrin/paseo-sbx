@@ -2,6 +2,7 @@ import { startingMix, type HostRecord } from "../../shared/hosts";
 import { profilesOf } from "../../shared/profiles";
 import { agentMcpLines, execScript } from "./daemon";
 import type { HostPaths } from "./paths";
+import { hostQueue } from "./queue";
 import { readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
 
@@ -15,6 +16,8 @@ import { sbxOk, type SbxRunner } from "./sbx";
  */
 
 const applyErrors = new Map<string, string>();
+/** One change in a VM at a time, each applying the record as it is then: the last applies the last choices. */
+const queued = hostQueue();
 
 /** Why the last change of a host's agents' MCP failed in its VM, or null. */
 export function agentMcpError(name: string): string | null {
@@ -52,17 +55,20 @@ export async function setAgentMcp(
     return choice ? { ...profile, mcp: choice.mcp } : profile;
   });
   const updated = updateRecord(deps.paths, name, { profiles });
-  // Every agent's choice, not only the ones given: a success leaves none of them behind.
-  if (updated.state === "active") {
+  await queued(name, async () => {
+    // Every agent's choice as recorded now, not only the ones given: a success leaves none behind.
+    const current = readRecord(deps.paths, name);
+    if (current?.state !== "active") {
+      applyErrors.delete(name);
+      return;
+    }
     try {
-      await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(agentMcpLines(updated))], "change the agents' MCP in the VM", {
-        timeoutMs: 60_000,
-      });
+      await sbxOk(deps.run, ["exec", name, "sh", "-c", execScript(agentMcpLines(current))], "change the agents' MCP in the VM", { timeoutMs: 60_000 });
       applyErrors.delete(name);
     } catch (error) {
       // Recorded: B's launch applies it at the next start.
       applyErrors.set(name, `${error instanceof Error ? error.message : String(error)} (it is applied again when the VM starts)`);
     }
-  } else applyErrors.delete(name);
+  });
   return updated;
 }

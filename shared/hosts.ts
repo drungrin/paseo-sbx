@@ -816,7 +816,7 @@ export const importRulesRpc = defineRpc({
     replaced: z.array(z.string()),
     /** Already in the library with the same text. */
     unchanged: z.array(z.string()),
-    /** Files not taken, each with why (not Markdown, a name the library cannot keep, too big). */
+    /** Files not taken, each with why (not Markdown, a name the library cannot keep, too big, a link to nothing, a line of Codex's markers). */
     skipped: z.array(z.object({ path: z.string(), reason: z.string() })),
     syncErrors: z.array(z.object({ host: z.string(), error: z.string() })),
   }),

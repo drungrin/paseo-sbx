@@ -20,6 +20,7 @@ import {
   saveRule,
   setHostRules,
   syncRules,
+  syncRulesStarted,
 } from "../server/hosts/rules";
 import type { SbxResult, SbxRunner } from "../server/hosts/sbx";
 import { profilesDir } from "../server/hosts/skills";
@@ -209,12 +210,35 @@ describe("a host's rules", () => {
     expect(execs()).toHaveLength(4);
   });
 
+  it("takes a rule with a line of Codex's markers, put in the folder by hand, as missing", async () => {
+    await saveRule(deps, "review", "Review well.\n");
+    host({ profiles: [profile("claude"), profile("codex", ["review"])], mix: MIX.slice(0, 2) });
+    await syncRules(deps, A);
+    writeFileSync(join(rulesDir(paths), "review.md"), `a\n${CODEX_RULES_END}\nb\n`);
+    await expect(syncRules(deps, A)).rejects.toThrow(/with a line of Codex's markers .*: review/);
+    expect(readFileSync(agentFile("codex", "RULES.md"), "utf8")).toBe("Review well.\n");
+  });
+
+  it("writes Codex's block again once a Start made the host active, for a change while B came up", async () => {
+    await saveRule(deps, "review", "Review well.\n");
+    host({ state: "active", profiles: [profile("claude"), profile("codex", ["review"])], mix: MIX.slice(0, 2) });
+    await syncRulesStarted(deps, A);
+    expect(execs()).toHaveLength(1);
+    // Nothing changed since: no more.
+    await syncRules(deps, A);
+    expect(execs()).toHaveLength(1);
+    // A host without Codex needs none.
+    host({ state: "active", profiles: [profile("claude")], mix: MIX.slice(0, 1) });
+    await syncRulesStarted(deps, A);
+    expect(execs()).toHaveLength(1);
+  });
+
   it("keeps an agent's last rules when one is gone from the library, and says so", async () => {
     await saveRule(deps, "style", "Tabs.\n");
     host({ profiles: [profile("claude", ["style"]), profile("codex", ["style"])], mix: MIX.slice(0, 2) });
     await syncRules(deps, A);
     rmSync(join(rulesDir(paths), "style.md"));
-    await expect(syncRules(deps, A)).rejects.toThrow(/not in the rules library any more \(the agents keep their last rules\): style/);
+    await expect(syncRules(deps, A)).rejects.toThrow(/not in the rules library any more, or with a line of Codex's markers \(the agents keep their last rules\): style/);
     expect(rulesSyncError(A)).toMatch(/style/);
     expect(readFileSync(agentFile("claude", "rules/style.md"), "utf8")).toBe("Tabs.\n");
     expect(readFileSync(agentFile("codex", "RULES.md"), "utf8")).toBe("Tabs.\n");
@@ -256,6 +280,28 @@ describe("an agent's MCP", () => {
     // B's launch applies them all again: the failure is no longer the news.
     forgetAgentMcpError(A);
     expect(agentMcpError(A)).toBeNull();
+  });
+
+  it("changes a running VM one call at a time, the last applying every latest choice", async () => {
+    host({ state: "active", mix: MIX.slice(0, 2), profiles: [profile("claude"), profile("codex")] });
+    const scripts: string[] = [];
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const slow: SbxRunner = async (args) => {
+      scripts.push(args[4] ?? "");
+      if (scripts.length === 1) await held;
+      return ok();
+    };
+    const first = setAgentMcp({ paths, run: slow }, A, [{ id: "claude", mcp: false }]);
+    const second = setAgentMcp({ paths, run: slow }, A, [{ id: "codex", mcp: false }]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The second waits for the first.
+    expect(scripts).toHaveLength(1);
+    release();
+    await Promise.all([first, second]);
+    expect(scripts).toHaveLength(2);
+    expect(scripts[1]).toContain('"claude" off');
+    expect(scripts[1]).toContain('"codex" off');
   });
 
   it("refuses a host from before per-sandbox skills, an agent it lacks, and one named twice", async () => {

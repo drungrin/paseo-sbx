@@ -347,6 +347,8 @@ export function registerHostHandlers(
   server.handle(setAgentMcpRpc, async ({ name, agents }) => {
     existingRecord(deps, name);
     const record = await setAgentMcp(deps, name, agents);
+    // A restart of B applies this choice, not the one it was started with.
+    deps.daemons.update(readRecord(deps.paths, name) ?? record);
     return { profiles: profilesOf(record, startingMix(record)) ?? [], mcpError: agentMcpError(name) };
   });
   server.handle(hostSecretsRpc, async ({ name }) => {
