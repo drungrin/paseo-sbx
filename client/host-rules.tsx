@@ -6,14 +6,14 @@ import { errorMessage } from "./format";
 import { HelperText } from "./frame";
 import { useHostProfiles, useRulesLibrary, useSetHostRules } from "./host-queries";
 import { ProfileMatrix } from "./profile-matrix";
-import { agentLabel, cellToggled, columnSet, NEXT_SESSION_NOTE } from "./profiles";
+import { agentLabel, cellToggled, changingCell, columnSet, NEXT_SESSION_NOTE } from "./profiles";
 
 /**
  * A sandbox host's rules: the rules library in rows, its agents in columns. Only a per-agent VM has
  * somewhere to put them (a profiles mount); a shared one (made before per-agent profiles) needs a
  * Recreate first, which the server says when asked, and this tab says before. Each agent reads its
  * rules where it alone reads instructions: Claude Code's rules folder, Antigravity's GEMINI.md, Pi's
- * APPEND_SYSTEM.md, a block of Codex's AGENTS.md.
+ * APPEND_SYSTEM.md, a block of Codex's own ~/.codex/AGENTS.md.
  */
 export function HostRulesSection({ record, onManage, onRecreate }: { record: ListedHost; onManage?(): void; onRecreate?(): void }) {
   const library = useRulesLibrary();
@@ -32,7 +32,8 @@ export function HostRulesSection({ record, onManage, onRecreate }: { record: Lis
   });
   const chosen = [...new Set(profiles.flatMap((profile) => profile.rules))];
   const gone = library.data ? chosen.filter((name) => !names.includes(name)) : [];
-  const rulesError = set.data?.rulesError ?? own.data?.rulesError ?? null;
+  // The record's, refetched after each change and after a Start that writes them again.
+  const rulesError = own.data?.rulesError ?? null;
 
   const apply = (next: AgentProfile[], agent: string) => {
     const changed = next.find((profile) => profile.id === agent);
@@ -57,15 +58,22 @@ export function HostRulesSection({ record, onManage, onRecreate }: { record: Lis
       {library.error ? <Alert tone="destructive" title="Could not read the rules library" description={errorMessage(library.error)} /> : null}
 
       <Section
-        title={`Rules${perAgent && library.data ? ` (${chosen.length} of ${names.length})` : ""}`}
+        title={`Rules${perAgent && library.data ? ` (${chosen.length} of ${names.length})` : perAgent && library.error ? ` (${chosen.length} chosen)` : ""}`}
         action={onManage ? <Button label="Manage rules" size="sm" variant="secondary" onPress={onManage} /> : undefined}
       >
         <Card>
           <HelperText>
-            {`Instructions for the agents, from the rules library: each agent gets its own, where it alone reads instructions (Claude Code's rules folder, Codex's AGENTS.md, Antigravity's GEMINI.md, Pi's APPEND_SYSTEM.md). ${NEXT_SESSION_NOTE}`}
+            {`Instructions for the agents, from the rules library: each agent gets its own, where it alone reads instructions (Claude Code's rules folder, a block of Codex's ~/.codex/AGENTS.md, Antigravity's GEMINI.md, Pi's APPEND_SYSTEM.md). ${NEXT_SESSION_NOTE}`}
           </HelperText>
           {library.isLoading || own.isLoading ? <Skeleton lines={3} height={16} /> : null}
-          {perAgent && library.data && names.length === 0 && gone.length === 0 ? (
+          {perAgent && library.error ? (
+            <View style={{ gap: 4 }}>
+              <HelperText>The rules library could not be read, so the rules cannot be changed here until it can. Chosen now:</HelperText>
+              {profiles.map((profile) => (
+                <HelperText key={profile.id}>{`${agentLabel(profile.id)}: ${profile.rules.join(", ") || "none"}`}</HelperText>
+              ))}
+            </View>
+          ) : perAgent && library.data && names.length === 0 && gone.length === 0 ? (
             <Empty
               title="The rules library is empty"
               description="Import this host's ~/.claude/rules or add rules in the Rules tab."
@@ -80,6 +88,7 @@ export function HostRulesSection({ record, onManage, onRecreate }: { record: Lis
               onCell={(column, name, on) => apply(cellToggled(profiles, column, "rules", name, on, names), column)}
               onColumn={(column, on) => apply(columnSet(profiles, column, "rules", names, on), column)}
               disabled={set.isPending}
+              busy={pending ? changingCell(own.data?.profiles ?? [], pending, "rules") : null}
               gone={gone}
               goneDetail="Chosen for this sandbox, but no longer in the rules library: turn it off."
               details={details}

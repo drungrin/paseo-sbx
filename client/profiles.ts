@@ -98,6 +98,23 @@ export function sameProfiles(a: readonly AgentProfile[], b: readonly AgentProfil
   return left.every((entry, index) => entry === right[index]);
 }
 
+/**
+ * The matrix cell a change is applying (`agent:item`), shown as such: one agent, one item turned on
+ * or off; null for anything wider (All, None).
+ */
+export function changingCell(
+  before: readonly AgentProfile[],
+  changes: readonly ({ id: string } & Partial<Record<ProfileList, string[]>>)[] | undefined,
+  field: ProfileList,
+): string | null {
+  const change = changes?.length === 1 ? changes[0] : undefined;
+  const next = change?.[field];
+  if (!change || !next) return null;
+  const was = before.find((profile) => profile.id === change.id)?.[field] ?? [];
+  const differ = [...next.filter((name) => !was.includes(name)), ...was.filter((name) => !next.includes(name))];
+  return differ.length === 1 ? `${change.id}:${differ[0]}` : null;
+}
+
 /** Items chosen in some profile that are not in `names` (gone from the library), each once. */
 export function goneItems(profiles: readonly AgentProfile[], field: ProfileList, names: readonly string[]): string[] {
   return [...new Set(profiles.flatMap((profile) => profile[field]))].filter((name) => !names.includes(name));

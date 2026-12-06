@@ -283,6 +283,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // An agent without a profile in the form (none chosen yet, or just added): the template's fallback,
   // else every library skill, no rules, MCP on (what a creation without profiles gives it).
   const fallback = (): ProfileFields => (template ? templateFallback(template) : { skills: [...(libraryNames ?? [])], rules: [], mcp: true });
+  // Without a template, an agent's default skills are the library's: until it is read, the other
+  // controls stay off, so a change there cannot freeze an empty skills list into the profiles.
+  const awaitingLibrary = !template && libraryNames === null;
   const shownProfiles = profilesForMix(mix ?? [], profiles ?? [], fallback);
   const { skills: shownSkills, rules: shownRules } = unions(shownProfiles);
   const shownMcp = mcp ?? (registryNames ? preselection.filter((name) => registryNames.includes(name)) : preselection);
@@ -865,6 +868,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                       isOn={(column, name) => (shownProfiles.find((profile) => profile.id === column)?.rules ?? []).includes(name)}
                       onCell={(column, name, on) => setProfiles(cellToggled(shownProfiles, column, "rules", name, on, ruleNames))}
                       onColumn={(column, on) => setProfiles(columnSet(shownProfiles, column, "rules", ruleNames, on))}
+                      disabled={awaitingLibrary}
                       gone={goneRules}
                       goneDetail="No longer in the rules library: turn it off to create."
                     />
@@ -924,8 +928,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             </Field>
             {shownProfiles.length > 0 ? (
               <Field label="MCP per agent" hint="An agent gets every MCP server of the sandbox, or none: they all come through one gateway.">
-                <AgentMcpList profiles={shownProfiles} onChange={(agent, on) => setProfiles(mcpSet(shownProfiles, agent, on))} />
+                <AgentMcpList profiles={shownProfiles} disabled={awaitingLibrary} onChange={(agent, on) => setProfiles(mcpSet(shownProfiles, agent, on))} />
               </Field>
+            ) : null}
+            {awaitingLibrary && shownProfiles.length > 0 ? (
+              <HelperText tone="warning">Rules and MCP per agent can be changed once the skills library is read.</HelperText>
             ) : null}
             <Divider />
             <ProfileSummaries profiles={shownProfiles} />

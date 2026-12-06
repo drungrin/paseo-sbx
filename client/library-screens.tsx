@@ -635,8 +635,9 @@ function ImportRulesDialog({
 }
 
 /**
- * The Templates tab of Sandbox hosts: each template with what it stores and lacks, the skills and MCP
- * servers it has that are gone, Edit (name, skills, MCP servers, resources) and Delete. A sandbox is
+ * The Templates tab of Sandbox hosts: each template with what it stores and lacks, each agent's
+ * profile, the skills, rules and MCP servers it has that are gone, Edit (name, each agent's skills,
+ * rules and MCP, the MCP servers, resources) and Delete. A sandbox is
  * created from one in New sandbox workspace; any working sandbox becomes one from its Details.
  */
 export function TemplatesSection({ hosts }: { hosts: readonly ListedHost[] }) {

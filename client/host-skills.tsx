@@ -7,7 +7,7 @@ import { HelperText } from "./frame";
 import { useHostSkills, useSetHostSkills, useSkillsLibrary } from "./host-queries";
 import { toggled } from "./library";
 import { ProfileMatrix } from "./profile-matrix";
-import { agentLabel, cellToggled, columnSet, NEXT_SESSION_NOTE } from "./profiles";
+import { agentLabel, cellToggled, changingCell, columnSet, NEXT_SESSION_NOTE } from "./profiles";
 
 /** The column of a shared VM: one folder, every agent. */
 const SHARED = "shared";
@@ -70,7 +70,7 @@ export function HostSkillsSection({ record, onManage, onRecreate }: { record: Li
       const name = [...pending.skills.filter((entry) => !before.includes(entry)), ...before.filter((entry) => !pending.skills!.includes(entry))];
       return name.length === 1 ? `${SHARED}:${name[0]}` : null;
     }
-    return null;
+    return changingCell(own.data?.profiles ?? [], pending.profiles, "skills");
   })();
 
   return (

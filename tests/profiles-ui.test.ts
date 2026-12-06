@@ -4,6 +4,7 @@ import type { AgentProfile } from "../shared/profiles";
 import { hostRowLine, templateLine } from "../client/library";
 import {
   cellToggled,
+  changingCell,
   columnSet,
   goneItems,
   mcpSet,
@@ -69,6 +70,14 @@ describe("profiles in the screens", () => {
     expect(sameProfiles(profiles, [p("codex", ["c", "b"], ["r2"]), p("claude", ["b", "a"], ["r1"])])).toBe(true);
     expect(sameProfiles(profiles, [p("claude", ["a", "b"], ["r1"]), p("codex", ["b", "c"], ["r2"], false)])).toBe(false);
     expect(sameProfiles(profiles, profiles.slice(0, 1))).toBe(false);
+  });
+
+  it("names the one cell a change is applying, and none for a whole column", () => {
+    const before = [p("claude", ["a"], ["r1"]), p("codex", [])];
+    expect(changingCell(before, [{ id: "codex", skills: ["a"] }], "skills")).toBe("codex:a");
+    expect(changingCell(before, [{ id: "claude", rules: [] }], "rules")).toBe("claude:r1");
+    expect(changingCell(before, [{ id: "codex", skills: ["a", "b"] }], "skills")).toBeNull();
+    expect(changingCell(before, undefined, "skills")).toBeNull();
   });
 
   it("gives an added agent its starting profile at Recreate", () => {

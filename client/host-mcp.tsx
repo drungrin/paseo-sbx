@@ -166,7 +166,8 @@ function AgentMcpSection({ record }: { record: ListedHost }) {
     const changed = pending?.find((entry) => entry.id === profile.id);
     return changed ? { ...profile, mcp: changed.mcp } : profile;
   });
-  const mcpError = set.data?.mcpError ?? own.data?.mcpError ?? null;
+  // The record's, refetched after each change and after a Start that applies it again.
+  const mcpError = own.data?.mcpError ?? null;
   return (
     <Section title="MCP per agent">
       <Card>
