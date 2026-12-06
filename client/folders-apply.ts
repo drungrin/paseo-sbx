@@ -12,8 +12,12 @@ type FoldersRecord = Pick<HostRecord, "state" | "recreating" | "mounts" | "acces
 /** What the Folders tab's Apply needs to know besides the rows: the instance's credentials and the host's Kubernetes selection. */
 export interface FoldersContext {
   credentials: AgentCredentials | undefined;
-  kubernetes: { available: boolean; ready: boolean };
+  /** `stuck`: the host's context cannot be kept as it is (gone from the kubeconfig, or the contexts cannot be read). */
+  kubernetes: { available: boolean; ready: boolean; stuck?: boolean };
 }
+
+/** The blocker while the rows match the record: the tab shows no warning for it. */
+export const NO_CHANGE = "No change to apply.";
 
 /**
  * Why the Folders tab's Apply cannot run now, or null. Apply is a Recreate that keeps everything but
@@ -22,8 +26,11 @@ export interface FoldersContext {
  */
 export function foldersBlocker(record: FoldersRecord, drafts: readonly MountDraft[], context: FoldersContext): string | null {
   if (mountsInvalid(drafts)) return "Check the additional folders.";
-  if (recreateMounts(drafts, record.mounts) === undefined) return "No change to apply.";
+  if (recreateMounts(drafts, record.mounts) === undefined) return NO_CHANGE;
   if (!recreatable(record)) return "This sandbox is no longer ready to recreate.";
+  // Until the instance's modes are known the recorded ones cannot be sent, and the server would give
+  // each agent its default instead (Claude's gateway over a recorded key).
+  if (context.credentials === undefined) return "Waiting for the instance's credentials to load.";
   const mix = startingMix(record);
   const conflict = mixCredentialConflict(mix);
   if (conflict) return `${conflict} Use Recreate under the Agents tab.`;
@@ -35,6 +42,9 @@ export function foldersBlocker(record: FoldersRecord, drafts: readonly MountDraf
   if (access) return `${access} Use Recreate under the Agents tab, where it can be given.`;
   if (record.kubeAccess && !context.kubernetes.available) {
     return "Kubernetes is disabled in settings: recreating would remove this sandbox's Kubernetes context. Turn it on again, or use Recreate under the Agents tab.";
+  }
+  if (record.kubeAccess && context.kubernetes.stuck) {
+    return "The sandbox's Kubernetes context cannot be kept as it is (gone from the kubeconfig, or its contexts cannot be read): choose another or turn it off with Recreate under the Agents tab.";
   }
   if (!context.kubernetes.ready) return "Waiting for the sandbox's Kubernetes selection to load.";
   return null;

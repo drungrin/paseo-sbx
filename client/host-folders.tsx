@@ -1,9 +1,9 @@
 import { Alert, Button, Card, Dialog, useKitTokens } from "@drungrin/paseo-ui-kit";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import type { HostRecord } from "../shared/hosts";
-import { errorMessage } from "./format";
-import { foldersBlocker, foldersRecreateInput } from "./folders-apply";
+import { errorMessage, newerVersions } from "./format";
+import { foldersBlocker, foldersRecreateInput, NO_CHANGE } from "./folders-apply";
 import { Actions, Divider, HelperText, MonoText } from "./frame";
 import { useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useRecreateHost } from "./host-queries";
@@ -20,8 +20,9 @@ function Heading({ children }: { children: string }) {
 /**
  * A sandbox host's folders: its workspace (mode, folder, branch, the git folders mounted with it) and
  * its additional folders, editable. sbx fixes a VM's mounts when it is made, so Apply recreates the
- * VM with the same agents, access, skills, MCP servers, credentials and Kubernetes context, and only
- * the additional folders changed. The Agents tab's Recreate keeps the folders as they are.
+ * VM with the same agents and access, skills, MCP servers, credentials and Kubernetes context, and only
+ * the additional folders changed; like any Recreate it also takes this release's agent versions (the
+ * confirmation says so for the host). The Agents tab's Recreate keeps the folders as they are.
  */
 export function HostFoldersSection({ record, compact = false }: { record: HostRecord; compact?: boolean }) {
   const tokens = useKitTokens();
@@ -34,18 +35,26 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
   const direct = record.mode === "direct";
 
   // The rows follow the record (an Apply here, or a Recreate elsewhere) until they are edited, and
-  // again once an Apply has gone through.
-  const edited = useRef(false);
+  // again once an Apply has gone through: then they show the folders as the server recorded them.
+  const [edited, setEdited] = useState(false);
   const recorded = JSON.stringify(record.mounts);
   useEffect(() => {
-    if (!edited.current) setExtras(mountDrafts(record.mounts));
-  }, [recorded]);
+    if (!edited) setExtras(mountDrafts(record.mounts));
+  }, [recorded, edited]);
   const edit = (next: MountDraft[]) => {
-    edited.current = true;
+    setEdited(true);
     setExtras(next);
   };
 
-  const blocker = foldersBlocker(record, extras, { credentials: known, kubernetes });
+  const { contexts } = kubernetes;
+  const stuck = !!contexts.error || !!contexts.data?.error || (!!contexts.data && !contexts.isFetching && !contexts.isPlaceholderData && !kubernetes.selected);
+  const blocker = foldersBlocker(record, extras, { credentials: known, kubernetes: { ...kubernetes, stuck } });
+  // What any Recreate changes besides the folders, for this host.
+  const changes = [
+    newerVersions(record) ? "• The agents move to the versions this release pins." : null,
+    record.workload ? null : "• This old-base host moves to the current base, with Claude.",
+    record.skills === null ? "• Skills: the VM gets the library's skills as they are now, as its own (it mounted the whole store)." : null,
+  ].filter((line) => line !== null);
   const ready = blocker === null && !recreate.isPending;
 
   function apply() {
@@ -54,14 +63,12 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
     const input = foldersRecreateInput(record, extras, known, kubernetes.grant);
     if (!input) return;
     recreate.mutate(input, {
-      onSuccess: () => {
-        edited.current = false;
-      },
+      onSuccess: () => setEdited(false),
     });
   }
 
   function discard() {
-    edited.current = false;
+    setEdited(false);
     setExtras(mountDrafts(record.mounts));
   }
 
@@ -96,11 +103,11 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
 
       <Divider />
       <HelperText>
-        sbx mounts folders only when it makes a VM: Apply recreates it with the same agents, skills, MCP servers, credentials and Kubernetes context.
+        sbx mounts folders only when it makes a VM: Apply recreates it with the same agents, skills, MCP servers, credentials and Kubernetes context, at this release's agent versions.
       </HelperText>
-      {blocker && blocker !== "No change to apply." && !recreate.isPending ? <HelperText tone="warning">{blocker}</HelperText> : null}
+      {blocker && blocker !== NO_CHANGE && !recreate.isPending ? <HelperText tone="warning">{blocker}</HelperText> : null}
       <Actions>
-        <Button label="Discard changes" variant="secondary" disabled={recreate.isPending || blocker === "No change to apply."} onPress={discard} />
+        <Button label="Discard changes" variant="secondary" disabled={recreate.isPending || blocker === NO_CHANGE} onPress={discard} />
         <Button label="Apply…" busyLabel="Applying…" variant="primary" disabled={!ready} busy={recreate.isPending} onPress={() => setConfirmOpen(true)} />
       </Actions>
 
@@ -128,10 +135,16 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
               ].join("\n")}
             </HelperText>
           </View>
+          {changes.length > 0 ? (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>What else changes</Text>
+              <HelperText>{changes.join("\n")}</HelperText>
+            </View>
+          ) : null}
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept</Text>
             <HelperText>
-              {`${direct ? "Your folder, untouched" : "The committed work, in the staging clone"}; the folders on this host (removing one here only stops mounting it); the same agents and their access, skills, MCP servers, sandbox-only secrets and endpoint tokens (from the plugin's copy), Kubernetes context, network rules, published ports, name and port.`}
+              {`${direct ? "Your folder, untouched" : "The committed work, in the staging clone"}; the folders on this host (removing one here only stops mounting it); the same agents and their access, the skills chosen, MCP servers, sandbox-only secrets and endpoint tokens (from the plugin's copy), Kubernetes context, network rules, published ports, name and port.`}
             </HelperText>
           </View>
         </View>

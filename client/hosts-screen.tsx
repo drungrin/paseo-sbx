@@ -625,7 +625,7 @@ function HostDetailView({
       />
 
       {tab === "ports" ? <PortsSection record={record} compact={compact} /> : null}
-      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} compact={compact} onFolders={() => setTab("folders")} /> : null}
+      {tab === "agents" ? <HostAgentsSection key={record.name} record={record} onFolders={() => setTab("folders")} /> : null}
       {tab === "folders" ? <HostFoldersSection key={record.name} record={record} compact={compact} /> : null}
       {tab === "network" ? <HostNetworkSection record={record} /> : null}
       {tab === "kubernetes" ? <HostKubernetesSection record={record} onRecreate={() => setTab("agents")} /> : null}

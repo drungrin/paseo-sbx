@@ -25,7 +25,7 @@ function ownAdvice(own: readonly string[], mix: readonly string[], modes: Chosen
  * A sandbox host's agents & recreate flow: pick agents, optional per-sandbox keys and Kubernetes
  * context, then confirm Recreate in a clear dialog showing what is preserved vs. discarded.
  */
-export function HostAgentsSection({ record, onFolders }: { record: HostRecord; compact?: boolean; onFolders?(): void }) {
+export function HostAgentsSection({ record, onFolders }: { record: HostRecord; onFolders?(): void }) {
   const tokens = useKitTokens();
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;

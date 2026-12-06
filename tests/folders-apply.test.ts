@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { foldersBlocker, foldersRecreateInput } from "../client/folders-apply";
+import { foldersBlocker, foldersRecreateInput, NO_CHANGE } from "../client/folders-apply";
 import type { AgentCredentials } from "../client/agent-credentials";
 import type { HostRecord } from "../shared/hosts";
 
@@ -46,7 +46,7 @@ const row = (path: string, target = "", readOnly = false) => ({ path, target, re
 
 describe("foldersBlocker", () => {
   it("has nothing to apply while the rows are the recorded folders", () => {
-    expect(foldersBlocker(record(), [row("/work/libs", "", true)], ok)).toBe("No change to apply.");
+    expect(foldersBlocker(record(), [row("/work/libs", "", true)], ok)).toBe(NO_CHANGE);
   });
 
   it("allows a change, a removal of every folder included", () => {
@@ -70,6 +70,16 @@ describe("foldersBlocker", () => {
     expect(foldersBlocker(https, [], ok)).toBeNull();
   });
 
+  it("waits for the instance's credentials, without which the recorded access cannot be sent", () => {
+    expect(foldersBlocker(record(), [], { ...ok, credentials: undefined })).toMatch(/credentials to load/);
+    expect(foldersBlocker(record(), [], { ...ok, credentials: "failed" })).toBeNull();
+  });
+
+  it("sends the user to Agents for agents whose credentials collide", () => {
+    const mixed = record({ mix: [{ id: "claude", ref: "r", version: "1" }, { id: "pi", ref: "r", version: "1" }] as Rec["mix"], access: [] });
+    expect(foldersBlocker(mixed, [], ok)).toMatch(/Recreate under the Agents tab/);
+  });
+
   it("sends the user to Agents for an access the instance no longer offers", () => {
     const gone: AgentCredentials = { ...credentials, agents: [{ id: "codex", modes: [{ mode: "key", available: false, reason: "no key" }], defaultMode: null }] };
     expect(foldersBlocker(record(), [], { ...ok, credentials: gone })).toMatch(/Agents tab/);
@@ -79,6 +89,11 @@ describe("foldersBlocker", () => {
     const kube = record({ kubeAccess: { context: "dev", file: "/k" } as HostRecord["kubeAccess"] });
     expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: false, ready: true } })).toMatch(/Kubernetes is disabled/);
     expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: true, ready: false } })).toMatch(/Kubernetes selection/);
+    expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: true, ready: false, stuck: true } })).toMatch(/cannot be kept as it is/);
+  });
+
+  it("does not wait on Kubernetes for a host without a context", () => {
+    expect(foldersBlocker(record(), [], { credentials, kubernetes: { available: false, ready: true } })).toBeNull();
   });
 });
 
