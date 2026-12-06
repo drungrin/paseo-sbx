@@ -50,9 +50,26 @@ import {
   useHostBranches,
   useHostRecords,
   useMcpRegistry,
+  useRulesLibrary,
   useSkillsLibrary,
   useTemplates,
 } from "./host-queries";
+import { AgentMcpList, ProfileMatrix, ProfileSummaries } from "./profile-matrix";
+import {
+  agentLabel,
+  cellToggled,
+  columnSet,
+  goneItems,
+  mcpSet,
+  NEXT_SESSION_NOTE,
+  profilesForMix,
+  profileSummary,
+  templateFallback,
+  templateProfiles,
+  unions,
+  type ProfileFields,
+} from "./profiles";
+import type { AgentProfile } from "../shared/profiles";
 import { InProgressSection } from "./hosts-screen";
 import {
   checkOnlyTokens,
@@ -118,8 +135,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const [remembered, setRemembered] = useState<string | null>(null);
   // The template the form started from (null: none), and what it filled in.
   const [templateId, setTemplateId] = useState<string | null>(null);
-  /** The skills and MCP servers chosen; null: the defaults (every library skill; the repository's pre-selection). */
-  const [skills, setSkills] = useState<string[] | null>(null);
+  /**
+   * Each agent's skills, rules and MCP (the agents of the mix; one missing gets the fallback), and the
+   * MCP servers chosen. Null: the defaults (every agent with every library skill, no rules, MCP on;
+   * the repository's pre-selection of servers).
+   */
+  const [profiles, setProfiles] = useState<AgentProfile[] | null>(null);
   const [mcp, setMcp] = useState<string[] | null>(null);
   /** Values typed for the template's missing secrets, by service. */
   const [missingValues, setMissingValues] = useState<Record<string, string>>({});
@@ -152,6 +173,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const docker = useDockerStatus();
   const templates = useTemplates();
   const library = useSkillsLibrary();
+  const rulesLibrary = useRulesLibrary();
   const registry = useMcpRegistry();
   const template = templates.data?.templates.find((entry) => entry.id === templateId) ?? null;
   // Read by the repository effects below: a template's choices are not replaced by the repository's.
@@ -209,7 +231,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     kubernetes.reset();
     if (!next) {
       setDrafts({});
-      setSkills(null);
+      setProfiles(null);
       setMcp(null);
       setMemory("");
       setCpus("");
@@ -220,7 +242,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     const agents = knownMix(next.agents);
     setMix(agents.length > 0 ? agents : [...DEFAULT_MIX]);
     setDrafts(preloadDrafts(next.access));
-    setSkills([...next.skills]);
+    setProfiles(templateProfiles(next, agents.length > 0 ? agents : [...DEFAULT_MIX]));
     setMcp([...next.mcp]);
     setMemory(gibText(next.memoryMiB));
     setCpus(next.cpus === null ? "" : String(next.cpus));
@@ -257,29 +279,42 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const libraryNames = library.data && !library.data.error ? library.data.skills.map((skill) => skill.name) : null;
   const registryNames = registry.data?.listed ? registry.data.servers.map((server) => server.name) : null;
   const preselection = settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
-  const shownSkills = skills ?? libraryNames ?? [];
+  const ruleNames = rulesLibrary.data ? rulesLibrary.data.rules.map((rule) => rule.name) : null;
+  // An agent without a profile in the form (none chosen yet, or just added): the template's fallback,
+  // else every library skill, no rules, MCP on (what a creation without profiles gives it).
+  const fallback = (): ProfileFields => (template ? templateFallback(template) : { skills: [...(libraryNames ?? [])], rules: [], mcp: true });
+  // Without a template, an agent's default skills are the library's: until it is read, the other
+  // controls stay off, so a change there cannot freeze an empty skills list into the profiles.
+  const awaitingLibrary = !template && libraryNames === null;
+  const shownProfiles = profilesForMix(mix ?? [], profiles ?? [], fallback);
+  const { skills: shownSkills, rules: shownRules } = unions(shownProfiles);
   const shownMcp = mcp ?? (registryNames ? preselection.filter((name) => registryNames.includes(name)) : preselection);
-  const goneSkills = libraryNames ? shownSkills.filter((name) => !libraryNames.includes(name)) : [];
+  const goneSkills = libraryNames ? goneItems(shownProfiles, "skills", libraryNames) : [];
+  const goneRules = ruleNames ? goneItems(shownProfiles, "rules", ruleNames) : [];
   const goneMcp = registryNames ? shownMcp.filter((name) => !registryNames.includes(name)) : [];
   // A listing that cannot be read refuses the creation on the server when it must check a list: the
   // skills chosen (from a template, its own) or, none chosen, the library's defaults; the MCP servers
   // chosen (the repository's pre-selection alone is tolerated). Create waits.
-  const skillsNeedLibrary = skills === null || skills.length > 0;
+  const skillsNeedLibrary = profiles === null || shownSkills.length > 0;
   const mcpNeedsRegistry = mcp !== null && mcp.length > 0;
   const readIssue =
     !libraryNames && !library.isLoading && skillsNeedLibrary
       ? "The skills library cannot be read: Create waits until it can (Retry under Skills)."
-      : !registryNames && !registry.isLoading && mcpNeedsRegistry
-        ? "The MCP servers cannot be listed: Create waits until they can (Retry under MCP servers)."
-        : null;
+      : !ruleNames && !rulesLibrary.isLoading && shownRules.length > 0
+        ? "The rules library cannot be read: Create waits until it can (Retry under Rules)."
+        : !registryNames && !registry.isLoading && mcpNeedsRegistry
+          ? "The MCP servers cannot be listed: Create waits until they can (Retry under MCP servers)."
+          : null;
   // A skill or MCP server chosen (from a template or here) and gone since: the server refuses it by
   // name, so Create waits with the same words, template or not.
   const goneIssue =
     goneSkills.length > 0
       ? `Remove the skills no longer in the library: ${goneSkills.join(", ")}.`
-      : goneMcp.length > 0
-        ? `Remove the MCP servers no longer registered: ${goneMcp.join(", ")}.`
-        : null;
+      : goneRules.length > 0
+        ? `Remove the rules no longer in the rules library: ${goneRules.join(", ")}.`
+        : goneMcp.length > 0
+          ? `Remove the MCP servers no longer registered: ${goneMcp.join(", ")}.`
+          : null;
   const templateIssue = template
     ? uncovered.length > 0
       ? `Enter the values the template lacks: ${listLine(uncovered.map((service) => `the ${service} secret`))}.`
@@ -340,6 +375,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
     }
   }
 
+  /** Every agent's profile as `hosts.create` and `templates.save` take it: explicit, so nothing comes from elsewhere. */
+  const profilesPayload = () => shownProfiles.map((profile) => ({ id: profile.id, skills: profile.skills, rules: profile.rules, mcp: profile.mcp }));
+
   function submit() {
     if (!ready || source === null || mix === null) return;
     if (effectiveMode === "clone" && base === null) return;
@@ -364,13 +402,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         ...(template
           ? {
               // From a template, a field left out is the template's: the form says each one. Its
-              // skills and MCP servers are always the form's (a non-empty list waits for its listing).
+              // profiles and MCP servers are always the form's (a non-empty list waits for its listing).
               template: template.id,
               mounts,
               kubeAccess: kubernetes.grant ?? null,
               memoryMiB,
               cpus: cpuCount,
               skills: shownSkills,
+              profiles: profilesPayload(),
               mcp: shownMcp,
             }
           : {
@@ -378,7 +417,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               ...(kubernetes.grant ? { kubeAccess: kubernetes.grant } : {}),
               ...(typeof memoryMiB === "number" ? { memoryMiB } : {}),
               ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
-              ...(skills !== null ? { skills } : {}),
+              // No profile chosen: the server's default (every library skill for every agent, no rules, MCP on).
+              ...(profiles !== null ? { skills: shownSkills, profiles: profilesPayload() } : {}),
               ...(mcp !== null ? { mcp } : {}),
             }),
       },
@@ -425,7 +465,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   const templateKeys = template ? storedSecrets(template) : [];
   const blocker = accessIssue ?? goneIssue ?? templateIssue ?? readIssue ?? (countPending ? "Counting uncommitted changes…" : null);
-  const skillsSummary = libraryNames || skills !== null ? `${shownSkills.length}${libraryNames ? ` of ${libraryNames.length}` : ""}` : "Every library skill";
+  const skillsSummary = libraryNames || profiles !== null ? shownProfiles.map(profileSummary).join(" · ") || "No agent yet" : "Every library skill for every agent";
   const mcpSummary = registryNames || mcp !== null ? String(shownMcp.length) : "Repository's pre-selection";
   const templateOptions: SelectOption<string>[] = [
     { value: "", label: "No template", description: "Start from this repository's own choices" },
@@ -440,8 +480,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         : (accessProblem(mix, known, checkOnlyTokens(drafts), recorded) ??
           (extrasInvalid ? "Fix the extra folders." : null) ??
           (memoryMiB === "invalid" || cpuCount === "invalid" ? "Fix the memory or CPUs." : null) ??
-          (skills === null && !libraryNames ? "The skills library is not loaded yet." : null) ??
+          (profiles === null && !libraryNames ? "The skills library is not loaded yet." : null) ??
           (!libraryNames && shownSkills.length > 0 ? "The skills library cannot be read yet: its skills cannot be checked." : null) ??
+          (!ruleNames && shownRules.length > 0 ? "The rules library cannot be read yet: its rules cannot be checked." : null) ??
           (!registryNames && shownMcp.length > 0 ? "The MCP servers cannot be listed yet: they cannot be checked." : null));
   function saveInput() {
     const services = template ? template.secrets : [];
@@ -453,6 +494,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       access: accessPayload(mix ?? [], known, drafts, recorded),
       ...(secrets.length > 0 ? { secrets } : {}),
       skills: shownSkills,
+      profiles: profilesPayload(),
       mcp: shownMcp,
       memoryMiB: memoryMiB === "invalid" ? null : memoryMiB,
       cpus: cpuCount === "invalid" ? null : cpuCount,
@@ -529,7 +571,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       <SplitLayout compact={layout.compact} asideWidth={340} hideAsideOnCompact aside={asidePanel}>
         <Section title="Template">
           <Card>
-            <Field label="Start from" hint="A template fills in the agents with their access and credentials, skills, MCP servers, resources, workspace mode and extra folders. Everything stays editable.">
+            <Field label="Start from" hint="A template fills in the agents with their access and credentials, each agent's skills, rules and MCP, the MCP servers, resources, workspace mode and extra folders. Pick it here each time; everything stays editable.">
               <Combobox<string>
                 value={templateId ?? ""}
                 options={templateOptions}
@@ -774,19 +816,27 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
           </Card>
         </Section>
 
-        <Section title="3 · Skills & MCP servers">
+        <Section title="3 · Skills, rules & MCP">
           <Card>
-            <Field label={`Skills (${skillsSummary})`} hint="Copied from the skills library into this sandbox, read-only. Change them later in Sandbox hosts → Details → Skills.">
+            <HelperText>{`Each agent gets its own skills, rules and MCP (its profile): copied from the libraries, read-only where that agent alone reads them. Change them later in Sandbox hosts → Details. ${NEXT_SESSION_NOTE}`}</HelperText>
+            <Field label="Skills per agent">
               {libraryNames ? (
-                libraryNames.length + shownSkills.length > 0 ? (
-                  <PickList
-                    maxHeight={260}
-                    label="Skills for this sandbox"
-                    names={libraryNames}
-                    chosen={shownSkills}
-                    onChange={setSkills}
-                    goneDetail="No longer in the library: remove it to create."
-                  />
+                libraryNames.length + goneSkills.length > 0 ? (
+                  shownProfiles.length > 0 ? (
+                    <ProfileMatrix
+                      maxHeight={260}
+                      label="Skills for this sandbox"
+                      names={libraryNames}
+                      columns={shownProfiles.map((profile) => ({ id: profile.id, label: agentLabel(profile.id) }))}
+                      isOn={(column, name) => (shownProfiles.find((profile) => profile.id === column)?.skills ?? []).includes(name)}
+                      onCell={(column, name, on) => setProfiles(cellToggled(shownProfiles, column, "skills", name, on, libraryNames))}
+                      onColumn={(column, on) => setProfiles(columnSet(shownProfiles, column, "skills", libraryNames, on))}
+                      gone={goneSkills}
+                      goneDetail="No longer in the library: turn it off to create."
+                    />
+                  ) : (
+                    <HelperText>Choose the agents first.</HelperText>
+                  )
                 ) : (
                   <HelperText>The skills library is empty: add skills in Sandbox hosts → Skills.</HelperText>
                 )
@@ -801,6 +851,42 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                   </HelperText>
                   <Actions>
                     <Button label="Retry" size="sm" variant="secondary" busy={library.isFetching} onPress={() => void library.refetch()} />
+                  </Actions>
+                </View>
+              )}
+            </Field>
+            <Divider />
+            <Field label="Rules per agent" hint="Instructions from the rules library (Sandbox hosts → Rules).">
+              {ruleNames ? (
+                ruleNames.length + goneRules.length > 0 ? (
+                  shownProfiles.length > 0 ? (
+                    <ProfileMatrix
+                      maxHeight={220}
+                      label="Rules for this sandbox"
+                      names={ruleNames}
+                      columns={shownProfiles.map((profile) => ({ id: profile.id, label: agentLabel(profile.id) }))}
+                      isOn={(column, name) => (shownProfiles.find((profile) => profile.id === column)?.rules ?? []).includes(name)}
+                      onCell={(column, name, on) => setProfiles(cellToggled(shownProfiles, column, "rules", name, on, ruleNames))}
+                      onColumn={(column, on) => setProfiles(columnSet(shownProfiles, column, "rules", ruleNames, on))}
+                      disabled={awaitingLibrary}
+                      gone={goneRules}
+                      goneDetail="No longer in the rules library: turn it off to create."
+                    />
+                  ) : (
+                    <HelperText>Choose the agents first.</HelperText>
+                  )
+                ) : (
+                  <HelperText>The rules library is empty: add or import rules in Sandbox hosts → Rules.</HelperText>
+                )
+              ) : rulesLibrary.isLoading ? (
+                <Skeleton lines={2} height={14} />
+              ) : (
+                <View style={{ gap: 6 }}>
+                  <HelperText tone="warning">
+                    {`The rules library cannot be read${rulesLibrary.error ? ` (${errorMessage(rulesLibrary.error)})` : ""}${shownRules.length > 0 ? ": Create waits until it can be read." : "."}`}
+                  </HelperText>
+                  <Actions>
+                    <Button label="Retry" size="sm" variant="secondary" busy={rulesLibrary.isFetching} onPress={() => void rulesLibrary.refetch()} />
                   </Actions>
                 </View>
               )}
@@ -840,6 +926,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 </View>
               )}
             </Field>
+            {shownProfiles.length > 0 ? (
+              <Field label="MCP per agent" hint="An agent gets every MCP server of the sandbox, or none: they all come through one gateway.">
+                <AgentMcpList profiles={shownProfiles} disabled={awaitingLibrary} onChange={(agent, on) => setProfiles(mcpSet(shownProfiles, agent, on))} />
+              </Field>
+            ) : null}
+            {awaitingLibrary && shownProfiles.length > 0 ? (
+              <HelperText tone="warning">Rules and MCP per agent can be changed once the skills library is read.</HelperText>
+            ) : null}
+            <Divider />
+            <ProfileSummaries profiles={shownProfiles} />
           </Card>
         </Section>
 
@@ -1012,6 +1108,9 @@ function TemplateNotes({ template, kubeAgain, kubeOff }: { template: TemplateVie
       ) : null}
       {template.missingMcp && template.missingMcp.length > 0 ? (
         <HelperText tone="warning">{`MCP servers no longer registered: ${template.missingMcp.join(", ")}. Remove them below, or edit the template.`}</HelperText>
+      ) : null}
+      {template.missingRules.length > 0 ? (
+        <HelperText tone="warning">{`Rules no longer in the rules library: ${template.missingRules.join(", ")}. Turn them off below, or edit the template.`}</HelperText>
       ) : null}
       {template.kubeAccess && kubeOff ? (
         <HelperText>{`It pre-selects the Kubernetes context ${template.kubeAccess.context}, but Kubernetes is off in the plugin's settings: the sandbox is created without it.`}</HelperText>
@@ -1199,9 +1298,10 @@ function WorkspaceSummaryCard({
       ) : undefined,
     },
     {
-      label: "Skills & MCP",
+      label: "Profiles",
       leading: <Icon name="Puzzle" size={15} color={tokens.mutedForeground} />,
-      value: `Skills: ${skillsSummary} · MCP: ${mcpSummary}`,
+      value: skillsSummary,
+      description: `MCP servers: ${mcpSummary}`,
     },
     {
       label: "Resources",

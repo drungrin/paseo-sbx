@@ -22,8 +22,16 @@ import {
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
+  hostProfilesRpc,
   hostSkillsRpc,
+  importRulesRpc,
   importSkillsRpc,
+  readRuleRpc,
+  removeRuleRpc,
+  rulesLibraryRpc,
+  saveRuleRpc,
+  setAgentMcpRpc,
+  setHostRulesRpc,
   kubeContextsRpc,
   listHostsRpc,
   listTemplatesRpc,
@@ -126,7 +134,12 @@ export function useCreateHost() {
       return (await awaitOperation(await started)) as unknown as CreatedSandboxHost;
     },
     // The library and the registry say which hosts use each skill and server.
-    onSettled: () => Promise.all([client.invalidateQueries({ queryKey: ["hosts"] }), client.invalidateQueries({ queryKey: ["skills-library"] })]),
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ["hosts"] }),
+        client.invalidateQueries({ queryKey: ["skills-library"] }),
+        client.invalidateQueries({ queryKey: ["rules-library"] }),
+      ]),
   });
 }
 
@@ -148,6 +161,9 @@ function invalidateHost(client: QueryClient) {
     client.invalidateQueries({ queryKey: ["hosts"] }),
     client.invalidateQueries({ queryKey: ["host-details"] }),
     client.invalidateQueries({ queryKey: ["skills-library"] }),
+    client.invalidateQueries({ queryKey: ["rules-library"] }),
+    client.invalidateQueries({ queryKey: ["host-profiles"] }),
+    client.invalidateQueries({ queryKey: ["host-skills"] }),
   ]);
 }
 
@@ -520,19 +536,108 @@ export function useHostSkills(name: string | null) {
   return useQuery({ queryKey: ["host-skills", name], queryFn: () => get({ name: name! }), enabled: name !== null });
 }
 
-/** Chooses a host's skills: its folder changes at once, a running VM included. */
+/**
+ * Chooses a host's skills: `skills` for every agent (a shared VM), or `profiles` for some (a per-agent
+ * VM). Its folders change at once; the agents see them from their next session.
+ */
 export function useSetHostSkills(name: string) {
   const set = useRpc(setHostSkillsRpc);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (skills: string[]) => set({ name, skills }),
-    onSuccess: (result) => client.setQueryData(["host-skills", name], result),
+    mutationFn: (input: { skills?: string[]; profiles?: { id: string; skills: string[] }[] }) => set({ name, ...input }),
+    onSuccess: (result) => client.setQueryData(["host-skills", name], (current: object | undefined) => ({ ...current, ...result })),
     onSettled: () =>
       Promise.all([
         client.invalidateQueries({ queryKey: ["host-skills", name] }),
+        client.invalidateQueries({ queryKey: ["host-profiles", name] }),
         client.invalidateQueries({ queryKey: ["hosts"] }),
         client.invalidateQueries({ queryKey: ["skills-library"] }),
       ]),
+  });
+}
+
+/** A host's profiles (each agent's skills, rules and MCP), how its VM delivers them, and its last rules or MCP error. */
+export function useHostProfiles(name: string | null) {
+  const get = useRpc(hostProfilesRpc);
+  return useQuery({ queryKey: ["host-profiles", name], queryFn: () => get({ name: name! }), enabled: name !== null });
+}
+
+/** After a host's profiles changed: its profiles, its skills view, the list, and the libraries (who uses what). */
+function invalidateProfiles(client: QueryClient, name: string) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["host-profiles", name] }),
+    client.invalidateQueries({ queryKey: ["host-skills", name] }),
+    client.invalidateQueries({ queryKey: ["hosts"] }),
+    client.invalidateQueries({ queryKey: ["rules-library"] }),
+  ]);
+}
+
+/** Chooses some agents' rules (a per-agent VM only). */
+export function useSetHostRules(name: string) {
+  const set = useRpc(setHostRulesRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (profiles: { id: string; rules: string[] }[]) => set({ name, profiles }),
+    onSettled: () => invalidateProfiles(client, name),
+  });
+}
+
+/** Turns the sandbox's MCP servers on or off for some agents (all or none per agent: one gateway serves them). */
+export function useSetAgentMcp(name: string) {
+  const set = useRpc(setAgentMcpRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (agents: { id: string; mcp: boolean }[]) => set({ name, agents }),
+    onSettled: () => invalidateProfiles(client, name),
+  });
+}
+
+/** The rules library: the plugin's own folder of agent rules, with who uses each rule. */
+export function useRulesLibrary() {
+  const get = useRpc(rulesLibraryRpc);
+  return useQuery({ queryKey: ["rules-library"], queryFn: () => get({}) });
+}
+
+/** One rule's text, while it is being edited. */
+export function useRuleText(name: string | null) {
+  const get = useRpc(readRuleRpc);
+  return useQuery({ queryKey: ["rule-text", name], queryFn: () => get({ name: name! }), enabled: name !== null, staleTime: 0 });
+}
+
+/** After the rules library changed: the library, the hosts' profiles (rules errors), the templates (which flag rules gone). */
+function invalidateRules(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["rules-library"] }),
+    client.invalidateQueries({ queryKey: ["rule-text"] }),
+    client.invalidateQueries({ queryKey: ["host-profiles"] }),
+    client.invalidateQueries({ queryKey: ["templates"] }),
+  ]);
+}
+
+export function useSaveRule() {
+  const save = useRpc(saveRuleRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof save>[0]) => save(input),
+    onSettled: () => invalidateRules(client),
+  });
+}
+
+export function useImportRules() {
+  const run = useRpc(importRulesRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (replace: boolean) => run(replace ? { replace: true } : {}),
+    onSettled: () => invalidateRules(client),
+  });
+}
+
+export function useRemoveRule() {
+  const remove = useRpc(removeRuleRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => remove({ name }),
+    onSettled: () => invalidateRules(client),
   });
 }
 
@@ -544,7 +649,11 @@ export function useTemplates() {
 
 /** After a template changed: the list, and the library (which names the templates of each skill). */
 function invalidateTemplates(client: QueryClient) {
-  return Promise.all([client.invalidateQueries({ queryKey: ["templates"] }), client.invalidateQueries({ queryKey: ["skills-library"] })]);
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["templates"] }),
+    client.invalidateQueries({ queryKey: ["skills-library"] }),
+    client.invalidateQueries({ queryKey: ["rules-library"] }),
+  ]);
 }
 
 export function useSaveTemplateFromHost() {

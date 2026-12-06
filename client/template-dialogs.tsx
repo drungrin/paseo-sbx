@@ -180,7 +180,7 @@ export function TurnIntoTemplateDialog({ record, visible, onClose }: { record: L
         ) : (
           <>
             <HelperText>
-              The template takes this sandbox's agents with their access and credentials, its sandbox-only secrets, skills, MCP servers, memory, CPUs,
+              The template takes this sandbox's agents with their access and credentials, its sandbox-only secrets, each agent's skills, rules and MCP, its MCP servers, memory, CPUs,
               Kubernetes context (to select again at creation), workspace mode and extra folders.
             </HelperText>
             <NameField name={name} onName={setName} replace={replace} onReplace={setReplace} templates={list} />
@@ -255,8 +255,8 @@ export function SaveAsTemplateDialog({
       <View style={{ gap: 12 }}>
         <HelperText>
           {from
-            ? `Saves the agents, their access, the keys and tokens typed here, skills, MCP servers, resources, workspace mode and extra folders. A secret or token left empty comes from ${from.name}.`
-            : "Saves the agents, their access, the keys and tokens typed here, skills, MCP servers, resources, workspace mode and extra folders. A value not typed is saved as missing: creation from the template asks for it."}
+            ? `Saves the agents, their access, the keys and tokens typed here, each agent's skills, rules and MCP, the MCP servers, resources, workspace mode and extra folders. A secret or token left empty comes from ${from.name}.`
+            : "Saves the agents, their access, the keys and tokens typed here, each agent's skills, rules and MCP, the MCP servers, resources, workspace mode and extra folders. A value not typed is saved as missing: creation from the template asks for it."}
         </HelperText>
         <NameField name={name} onName={setName} replace={replace} onReplace={setReplace} templates={list} />
         {problem ? <Alert tone="warning" title="Not ready to save" description={problem} /> : null}

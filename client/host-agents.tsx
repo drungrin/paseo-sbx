@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Dialog, Disclosure, useKitTokens } from "@drungrin/paseo-ui-kit";
+import { Alert, Button, Card, Dialog, Disclosure, Field, Select, useKitTokens } from "@drungrin/paseo-ui-kit";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { mixCredentialConflict } from "../shared/catalog";
@@ -12,6 +12,7 @@ import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 import { mountLine } from "../shared/workspace";
 import { MODE_TEXT } from "./workspace-folders";
+import { agentLabel, startingChoices, startingProfile, type StartingChoice } from "./profiles";
 
 function ownAdvice(own: readonly string[], mix: readonly string[], modes: ChosenModes): string {
   const { onCards, others } = ownSecretsAdvice(own, mix, modes);
@@ -37,7 +38,15 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
   // Starts from the recorded access: each agent's mode, an endpoint's URL and options, never a token.
   const [drafts, setDrafts] = useState<AccessDrafts>(() => preloadDrafts(record.access));
   const [confirmOpen, setConfirmOpen] = useState(false);
+  /** How each agent added here starts (its skills, rules and MCP); absent: everything the sandbox has. */
+  const [starting, setStarting] = useState<Record<string, StartingChoice>>({});
   const direct = record.mode === "direct";
+  const recordedMix = startingMix(record);
+  const added = mix.filter((id) => !recordedMix.includes(id));
+  const removed = recordedMix.filter((id) => !mix.includes(id));
+  // "Like" another agent needs recorded profiles: a host from before per-sandbox skills has none.
+  const choices = startingChoices(record.skills === null ? [] : recordedMix);
+  const profiles = added.map((id) => startingProfile(id, starting[id] ?? "everything")).filter((entry) => entry !== null);
 
   const modes = chosenModes(mix, known, drafts);
   const endpoints = record.access.filter((entry) => entry.mode === "endpoint");
@@ -63,9 +72,11 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
         kubeAccess: kubernetes.grant,
         ...(typed.length > 0 ? { secrets: typed } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
+        ...(profiles.length > 0 ? { profiles } : {}),
       },
       {
         onSuccess: () => {
+          setStarting({});
           setKeys({});
           setDrafts((current) => withoutTokens(current));
         },
@@ -98,6 +109,28 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
         recorded={record.access}
         credentials={known}
       />
+
+      {added.length > 0 || removed.length > 0 ? (
+        <>
+          <Divider />
+          <View accessibilityLabel="Profiles of the agents added" style={{ gap: 10 }}>
+            {added.map((id) => (
+              <Field key={id} label={`${agentLabel(id)} starts with`} hint="Its skills, rules and MCP; change them later in the Skills, Rules and MCP tabs.">
+                <Select<StartingChoice>
+                  value={starting[id] ?? "everything"}
+                  options={choices}
+                  onChange={(value) => setStarting({ ...starting, [id]: value })}
+                  accessibilityLabel={`Starting profile of ${agentLabel(id)}`}
+                  showDescriptionInTrigger
+                />
+              </Field>
+            ))}
+            {removed.length > 0 ? (
+              <HelperText>{`${removed.map(agentLabel).join(", ")} ${removed.length === 1 ? "leaves" : "leave"} the sandbox, and ${removed.length === 1 ? "its profile goes" : "their profiles go"} with ${removed.length === 1 ? "it" : "them"}.`}</HelperText>
+            ) : null}
+          </View>
+        </>
+      ) : null}
 
       <Divider />
       <View accessibilityLabel="Additional folders kept" style={{ gap: 4 }}>
@@ -191,7 +224,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
             <HelperText>
-              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, its own MCP servers and skills, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
+              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, its own MCP servers, each agent's skills, rules and MCP${record.skillsMount === "shared" ? " (each agent then gets its own skills folder, starting from the shared skills)" : ""}, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
             </HelperText>
           </View>
         </View>
