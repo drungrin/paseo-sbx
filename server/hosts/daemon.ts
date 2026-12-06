@@ -83,8 +83,11 @@ const ANTIGRAVITY_GEMINI = [
   `{ jq '.modelProvider = "gemini"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || echo "${NOTICE_PREFIX}could not set Antigravity's modelProvider to gemini in $f (jq failed): Antigravity may not use its endpoint" >&2`,
 ].join("; ");
 
-/** Where B's launch moves a folder of skills found where an agent's link goes (`profileLinks`): out of every agent's reach. */
-export const GUEST_DISPLACED = `${GUEST_HOME}/.paseo-sbx/displaced`;
+/**
+ * Where B's launch moves a folder of skills found where an agent's link goes (`profileLinks`): out of
+ * every agent's reach. Not under `~/.paseo-sbx`, which sbx makes root's as the profiles mount's parent.
+ */
+export const GUEST_DISPLACED = `${GUEST_HOME}/.paseo-sbx-displaced`;
 
 /**
  * A per-agent VM's skills (`skillsMount: "per-agent"`): B's launch makes each agent's skills folder
