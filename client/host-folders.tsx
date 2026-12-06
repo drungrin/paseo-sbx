@@ -41,8 +41,10 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
   useEffect(() => {
     if (!edited) setExtras(mountDrafts(record.mounts));
   }, [recorded, edited]);
+  // Rows put back by hand exactly as recorded follow the record again (not by payload: a blank row
+  // just added must stay).
   const edit = (next: MountDraft[]) => {
-    setEdited(true);
+    setEdited(JSON.stringify(next) !== JSON.stringify(mountDrafts(record.mounts)));
     setExtras(next);
   };
 

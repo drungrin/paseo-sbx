@@ -90,6 +90,8 @@ describe("foldersBlocker", () => {
     expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: false, ready: true } })).toMatch(/Kubernetes is disabled/);
     expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: true, ready: false } })).toMatch(/Kubernetes selection/);
     expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: true, ready: false, stuck: true } })).toMatch(/cannot be kept as it is/);
+    // The plugin's settings still loading: Kubernetes reads as unavailable, which is not "disabled".
+    expect(foldersBlocker(kube, [], { credentials, kubernetes: { available: false, ready: false } })).toMatch(/settings and the sandbox's Kubernetes selection to load/);
   });
 
   it("does not wait on Kubernetes for a host without a context", () => {

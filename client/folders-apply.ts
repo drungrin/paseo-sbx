@@ -40,13 +40,14 @@ export function foldersBlocker(record: FoldersRecord, drafts: readonly MountDraf
   const recorded = record.access.map((entry) => (entry.mode === "endpoint" ? { ...entry, stored: true } : entry));
   const access = accessProblem(mix, context.credentials, preloadDrafts(record.access), recorded);
   if (access) return `${access} Use Recreate under the Agents tab, where it can be given.`;
-  if (record.kubeAccess && !context.kubernetes.available) {
-    return "Kubernetes is disabled in settings: recreating would remove this sandbox's Kubernetes context. Turn it on again, or use Recreate under the Agents tab.";
-  }
   if (record.kubeAccess && context.kubernetes.stuck) {
     return "The sandbox's Kubernetes context cannot be kept as it is (gone from the kubeconfig, or its contexts cannot be read): choose another or turn it off with Recreate under the Agents tab.";
   }
-  if (!context.kubernetes.ready) return "Waiting for the sandbox's Kubernetes selection to load.";
+  // Not ready covers the plugin's settings still loading, when Kubernetes reads as unavailable too.
+  if (!context.kubernetes.ready) return "Waiting for the plugin's settings and the sandbox's Kubernetes selection to load.";
+  if (record.kubeAccess && !context.kubernetes.available) {
+    return "Kubernetes is disabled in settings: recreating would remove this sandbox's Kubernetes context. Turn it on again, or use Recreate under the Agents tab.";
+  }
   return null;
 }
 
