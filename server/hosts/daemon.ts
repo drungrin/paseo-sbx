@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { HostRecord } from "../../shared/hosts";
 import type { GuestProvider, piFiles } from "./agents";
 import { GUEST_KUBECONFIG, GUEST_OWN_KUBECONFIG } from "../../shared/kubernetes";
+import { AGENT_SKILL_LINKS, GUEST_HOME, GUEST_PROFILES } from "../../shared/workspace";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, GUEST_FRONT_KEY } from "./kubernetes";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
@@ -82,6 +83,40 @@ const ANTIGRAVITY_GEMINI = [
   `{ jq '.modelProvider = "gemini"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || echo "${NOTICE_PREFIX}could not set Antigravity's modelProvider to gemini in $f (jq failed): Antigravity may not use its endpoint" >&2`,
 ].join("; ");
 
+/**
+ * Where B's launch moves a folder of skills found where an agent's link goes (`profileLinks`): outside
+ * every folder an agent reads skills from (any agent of the VM can still read it). Not under
+ * `~/.paseo-sbx`, which sbx makes root's as the profiles mount's parent.
+ */
+export const GUEST_DISPLACED = `${GUEST_HOME}/.paseo-sbx-displaced`;
+
+/**
+ * A per-agent VM's skills (`skillsMount: "per-agent"`): B's launch makes each agent's skills folder
+ * (`AGENT_SKILL_LINKS`) a symlink to its folder in the profiles mount, every time (a Recreate makes a
+ * new VM; the links survive a stop). An empty folder there is replaced; one with files (skills
+ * installed in the VM) is moved to `GUEST_DISPLACED`, so the agent gets only its profile's. A step
+ * that fails is a notice for Details (`NOTICE_PREFIX`), and B starts anyway.
+ */
+export function profileLinks(record: Pick<HostRecord, "skillsMount" | "mix">): string[] {
+  if (record.skillsMount !== "per-agent") return [];
+  const agents = record.mix.map((entry) => entry.id).filter((id) => AGENT_SKILL_LINKS[id]);
+  if (agents.length === 0) return [];
+  const fail = (what: string) => `echo "${NOTICE_PREFIX}${what}" >&2`;
+  const aside = `${GUEST_DISPLACED}/$a`;
+  // One function, defined in the line B's launch runs: an `if` keeps its own `;` (never `then;`).
+  const link =
+    'psbx_link() { t="$1"; s="$2"; a="$3"; ' +
+    'if [ -L "$t" ]; then [ "$(readlink "$t")" = "$s" ] || ln -sfn "$s" "$t"; ' +
+    'elif [ -d "$t" ]; then ' +
+    `if rmdir "$t" 2>/dev/null; then ln -s "$s" "$t"; ` +
+    `elif [ ! -e "${aside}" ] && mkdir -p "${GUEST_DISPLACED}" && mv "$t" "${aside}"; then ln -s "$s" "$t" && ${fail(`$t had skills of its own: moved to ${aside}, so that $a gets only its profile's`)}; ` +
+    `else ${fail("$t has skills of its own that could not be moved: $a gets them, not its profile's")}; fi; ` +
+    `elif [ -e "$t" ]; then ${fail("$t is not a folder: left as it is, so $a gets none of its profile's skills")}; ` +
+    'else mkdir -p "$(dirname "$t")" && ln -s "$s" "$t"; ' +
+    `fi || ${fail("could not link $t to $s: $a may not get its profile's skills")}; }`;
+  return [link, ...agents.map((id) => `psbx_link "${AGENT_SKILL_LINKS[id]}" "${GUEST_PROFILES}/${id}/skills" "${id}"`)];
+}
+
 export async function readGuestPassword(run: SbxRunner, sandbox: string): Promise<string> {
   const password = (await sbxOk(run, ["exec", sandbox, "sh", "-c", `cat "${PASSWORD_FILE}"`], "read B's password")).trim();
   if (!/^[A-Za-z0-9]{16,}$/.test(password)) throw new Error("B's password is missing or malformed");
@@ -92,8 +127,9 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
  * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Host gateway
  * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
- * token), with Kubernetes the kubeconfigs, and with Antigravity's endpoint its `modelProvider`.
- * Nothing from this daemon's environment, and no key in the command line.
+ * token), with Kubernetes the kubeconfigs, with Antigravity's endpoint its `modelProvider`, and on a
+ * per-agent VM each agent's skills link (`profileLinks`). Nothing from this daemon's environment, and
+ * no key in the command line.
  */
 export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   const env: string[] = [];
@@ -110,6 +146,7 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
     ...(record.kube && record.kubeAccess ? [`export KUBECONFIG="${GUEST_OWN_KUBECONFIG}:${GUEST_KUBECONFIG}"`] : []),
     ...(gateway ? [`ANTHROPIC_AUTH_TOKEN="$(cat "${GUEST_FRONT_KEY}")"`, "export ANTHROPIC_AUTH_TOKEN"] : []),
     ...(record.access.some((entry) => entry.id === "antigravity" && entry.mode === "endpoint") ? [ANTIGRAVITY_GEMINI] : []),
+    ...profileLinks(record),
     // Ending `sbx exec` on the host does not end B in the VM: a B left by the plugin's previous
     // process (or by a stop) still holds ~/.paseo, and a new one would exit at once. Stop it first.
     "paseo daemon stop >/dev/null 2>&1 || true",

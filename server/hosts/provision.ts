@@ -6,8 +6,9 @@ import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog"
 import type { AccessInput } from "../../shared/access";
 import { hostTitle, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { KubeSelection } from "../../shared/hosts";
-import { CANCELLING, CAPTURING_COMMITS, type HostRecord } from "../../shared/hosts";
+import { CANCELLING, CAPTURING_COMMITS, startingMix, type HostRecord } from "../../shared/hosts";
 import { MCP_NAME_PATTERN } from "../../shared/mcp";
+import { profilesOf, resolveProfiles, skillsUnion, type AgentProfile } from "../../shared/profiles";
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
 import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, guestProviders, mixOf, piFiles, servicesOf, type GuestEndpoint } from "./agents";
 import { approveCredentials } from "./bindings";
@@ -19,7 +20,7 @@ import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, installFront, removeFrontKey, writ
 import { ensureInstance, instanceReady } from "./instance";
 import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, mcpSettled, registeredHostMcp, staticMcp } from "./mcp";
-import { checkSkills, readLibrary, removeSkillsDir, skillsDir, syncSkills } from "./skills";
+import { agentSkillsDir, checkSkills, profilesDir, readLibrary, removeSkillsDir, syncSkills } from "./skills";
 import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
@@ -78,8 +79,10 @@ export interface CreateHostInput {
   access?: Record<string, AccessInput>;
   /** Its MCP servers (registered names); omitted: the repository's pre-selection, registered ones only. */
   mcp?: string[];
-  /** Its skills from the library; omitted: every skill the library has now. */
+  /** Its skills from the library, every agent's unless `profiles` says otherwise; omitted: every skill the library has now. */
   skills?: string[];
+  /** Some agents' skills (`shared/profiles.ts`); an agent left out gets `skills`. */
+  profiles?: { id: string; skills: string[] }[];
   /** The template it is made from, already applied to the rest (`templates.ts`): only recorded. */
   template?: { id: string; name: string };
 }
@@ -145,8 +148,8 @@ export interface PreparedHost {
   access: AgentAccess[];
   /** The MCP servers it is to have, resolved once (`chooseMcp`). */
   mcp: string[];
-  /** Its skills, resolved once (`chooseSkills`). */
-  skills: string[];
+  /** Each agent's skills, resolved once (`chooseSkills`, `resolveProfiles`). */
+  profiles: AgentProfile[];
 }
 
 /** The instance's global sign-ins, for the access checks (`resolveAccess`). */
@@ -193,7 +196,10 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
   await requireSbxVersion(deps.run);
   const mcp = await chooseMcp(deps, name, input.mcp ?? null, () => deps.mcpServers(repository));
   const skills = await chooseSkills(deps.run, input.skills ?? null);
-  return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, skills };
+  const profiles = resolveProfiles(mix.map((agent) => agent.id), skills, input.profiles);
+  // The given profiles' skills, checked against the library as the sandbox's are.
+  if (input.profiles?.length) await checkSkills(deps.run, skillsUnion(input.profiles));
+  return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles };
 }
 
 /**
@@ -419,11 +425,13 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
     for (const { endpoint } of viaSbx) await setCustomSecret(deps.run, name, endpoint!.url.hostname, endpoint!.placeholder!, endpoint!.token!);
   }
 
-  // Its own skills folder, mounted read-only where its agents read skills: the VM is made without
-  // sbx's store (`--skills off`). The folder must exist for the mount; the copies follow as soon as
-  // the library is free (a running `sbx skills add` may hold it for minutes), live in the VM.
-  const skills = skillsDir(deps.paths, name);
-  mkdirSync(skills, { recursive: true, mode: 0o700 });
+  // Its profiles folder, mounted read-only at `GUEST_PROFILES`, each agent's skills linked from there
+  // by B's launch: the VM is made without sbx's store (`--skills off`). The folders must exist for the
+  // mount and the links; the copies follow as soon as the library is free (a running `sbx skills add`
+  // may hold it for minutes), live in the VM.
+  const profiles = profilesDir(deps.paths, name);
+  for (const agent of mix) mkdirSync(agentSkillsDir(deps.paths, name, agent.id), { recursive: true, mode: 0o700 });
+  mkdirSync(profiles, { recursive: true, mode: 0o700 });
   void refreshHostSkills(deps, readRecord(deps.paths, name)!);
 
   step("Creating the VM");
@@ -440,14 +448,14 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   if (build.cpus) create.push("--cpus", String(build.cpus));
   for (const agent of mix) create.push("--kit", agent.ref);
   if (build.kube) create.push("--kit", ensureKubectlKit(deps.paths.root));
-  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime, skills));
+  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime, profiles));
   await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
   updateRecord(deps.paths, name, { mcpLoaded: fixed });
 
   step("Checking the VM's mounts");
   const problems = mountProblems(
     inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime, skills),
+    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime, profiles),
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
 
@@ -561,8 +569,8 @@ async function catchUp(deps: HostDeps, name: string, repository: string, rules: 
  * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
  * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
  * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
- * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, its own skills folder and its
- * MCP servers (given, or the repository's pre-selection) as its fixed set, the host front's key and network rule, B started with a fresh home and
+ * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, each agent's skills folder (its
+ * profile) and its MCP servers (given, or the repository's pre-selection) as its fixed set, the host front's key and network rule, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the workspace folder. The record
  * shows the current step. A failed or cancelled step undoes the earlier ones and drops the record;
  * if part of the undo fails, the record stays as failed so Remove can finish it. The source folder
@@ -575,7 +583,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, skills } = prepared ?? (await prepareHost(input, deps));
+  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles } = prepared ?? (await prepareHost(input, deps));
   const base = mode === "clone" ? (input.branch ?? source.branch) : null;
   if (mode === "clone" && !base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
@@ -626,7 +634,9 @@ export async function createHost(
       kubeAccess: access?.access ?? null,
       mcp,
       mcpLoaded: [],
-      skills,
+      skills: skillsUnion(profiles),
+      profiles,
+      skillsMount: "per-agent",
       template: input.template ?? null,
       ports: [],
       state: "provisioning",
@@ -831,8 +841,49 @@ export interface RecreateHostInput {
   mounts?: MountInput[];
   /** Its MCP servers from now on (registered names); omitted keeps the recorded ones. */
   mcp?: string[];
-  /** Its skills from now on; omitted keeps the recorded ones (a host from before per-sandbox skills gets every library skill). */
+  /** Every agent's skills from now on, unless `profiles` says otherwise; omitted, each keeps its own (a host from before per-sandbox skills gets every library skill). */
   skills?: string[];
+  /** Some agents' profiles from now on: their `skills`, or `like` another agent's as recorded (`recreatedProfiles`). */
+  profiles?: { id: string; skills?: string[]; like?: string }[];
+}
+
+/**
+ * Checks a Recreate's profiles before anything changes: each for one of the new agents, once, with
+ * skills or `like` one of the recorded agents.
+ */
+function checkRecreatedProfiles(given: RecreateHostInput["profiles"], agents: readonly string[], recorded: readonly string[]): void {
+  const seen = new Set<string>();
+  for (const profile of given ?? []) {
+    if (!agents.includes(profile.id)) throw new Error(`a profile was given for ${profile.id}, which is not one of the agents asked for`);
+    if (seen.has(profile.id)) throw new Error(`two profiles were given for ${profile.id}`);
+    seen.add(profile.id);
+    if (profile.skills === undefined && profile.like === undefined) throw new Error(`${profile.id}'s profile needs skills, or another agent to be like`);
+    if (profile.skills !== undefined && profile.like !== undefined) throw new Error(`${profile.id}'s profile has skills and another agent to be like: give one of them`);
+    if (profile.like !== undefined && !recorded.includes(profile.like)) throw new Error(`${profile.id} cannot be like ${profile.like}, which the sandbox does not have`);
+  }
+}
+
+/**
+ * Each agent's profile after a Recreate: the one given (its skills, else the recorded profile of the
+ * agent it is `like`), else `skills` when given for every agent, else its own recorded one, else (an
+ * agent added) every skill the sandbox has. A removed agent's profile goes with it.
+ */
+export function recreatedProfiles(
+  agents: readonly string[],
+  recorded: readonly AgentProfile[],
+  sandbox: readonly string[],
+  input: Pick<RecreateHostInput, "skills" | "profiles">,
+): AgentProfile[] {
+  return agents.map((id) => {
+    const given = input.profiles?.find((profile) => profile.id === id);
+    const own =
+      given?.skills ??
+      (given?.like !== undefined ? recorded.find((profile) => profile.id === given.like)?.skills : undefined) ??
+      input.skills ??
+      recorded.find((profile) => profile.id === id)?.skills ??
+      sandbox;
+    return { id, skills: [...new Set(own)] };
+  });
 }
 
 /**
@@ -908,6 +959,9 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
   const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
   const givenSkills = input.skills || record.skills === null ? await recreatedSkills(deps.run, record, input.skills ?? null) : null;
+  checkRecreatedProfiles(input.profiles, mix.map((agent) => agent.id), startingMix(record));
+  const givenProfileSkills = skillsUnion((input.profiles ?? []).map((profile) => ({ skills: profile.skills ?? [] })));
+  if (givenProfileSkills.length > 0) await checkSkills(deps.run, givenProfileSkills);
   // Its own secrets: kept in the copy, or given; one sbx has that is neither is refused here.
   const secrets = recreatedSecrets(name, copy, (await listHostSecrets(deps.run, name)).sandbox, input.secrets ?? []);
   checkSecrets(secrets);
@@ -924,7 +978,12 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
     // is taken from here on (they refuse a host being made).
     const kept = readRecord(deps.paths, name) ?? record;
     const mcp = givenMcp ?? kept.mcp;
-    const skills = givenSkills ?? kept.skills ?? [];
+    const profiles = recreatedProfiles(
+      mix.map((agent) => agent.id),
+      profilesOf(kept, startingMix(kept)) ?? [],
+      givenSkills ?? kept.skills ?? [],
+      { skills: givenSkills ?? undefined, profiles: input.profiles },
+    );
     deps.daemons.stop(name);
     if (listed && record.mode === "clone" && record.staging) {
       // sbx serves a VM's git only while it runs: a stopped one is started for it (`sbx exec`).
@@ -994,7 +1053,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         // Its gateway went with the old VM.
         mcp,
         mcpLoaded: [],
-        skills,
+        // Every rebuilt VM gets per-agent skills.
+        skills: skillsUnion(profiles),
+        profiles,
+        skillsMount: "per-agent",
         mounts: folders.mounts,
         extraGitDirs: folders.extraGitDirs,
       });
@@ -1223,7 +1285,7 @@ export async function stopHost(deps: HostDeps, hosts: HostsApi, name: string, to
   return stopped;
 }
 
-/** Refreshes a host's own skills folder (its VM sees it live); a failure is logged and kept for its screen. Never rejects. */
+/** Refreshes a host's skills folders, each agent's or the shared one (its VM sees them live); a failure is logged and kept for its screen. Never rejects. */
 export async function refreshHostSkills(deps: Pick<HostDeps, "paths" | "run">, record: HostRecord): Promise<void> {
   if (record.skills === null) return;
   await syncSkills(deps, record.name).catch((error: unknown) => {

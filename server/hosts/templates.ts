@@ -8,6 +8,7 @@ import {
   type TemplateAccess,
   type TemplateView,
 } from "../../shared/hosts";
+import { profilesOf, resolveProfiles, skillsUnion, type AgentProfile } from "../../shared/profiles";
 import type { MountInput, WorkspaceMode } from "../../shared/workspace";
 import { agentModes, planEndpoint } from "./access";
 import { checkSecrets, mixOf } from "./agents";
@@ -19,7 +20,7 @@ import { readRecord } from "./records";
 import type { SbxRunner } from "./sbx";
 import { listHostSecrets } from "./secrets";
 import { checkSkills, readLibrary } from "./skills";
-import { listTemplates, newTemplateId, readTemplate, readTemplateCredentials, removeTemplate, templateNamed, writeTemplate } from "./template-store";
+import { listTemplates, newTemplateId, readTemplate, readTemplateCredentials, removeTemplate, templateNamed, templateSkills, writeTemplate } from "./template-store";
 import { mountInputOf } from "./workspace";
 
 /**
@@ -70,7 +71,7 @@ export function templateView(paths: HostPaths, template: Template, library: read
         stored: keptToken(credentials, entry.id, entry.url!, entry.url) !== null,
       })),
     ],
-    missingSkills: library ? template.skills.filter((skill) => !library.includes(skill)) : null,
+    missingSkills: library ? templateSkills(template).filter((skill) => !library.includes(skill)) : null,
     missingMcp: registry ? template.mcp.filter((server) => !registry.includes(server)) : null,
   };
 }
@@ -197,13 +198,15 @@ export async function saveTemplateFromHost(deps: TemplateDeps, input: SaveFromHo
     const value = given.find((secret) => secret.service === service)?.value.trim() ?? copy.secrets[service];
     if (value) secrets[service] = value;
   }
-  let skills = record.skills;
-  if (skills === null) {
+  let profiles = profilesOf(record, agents);
+  if (profiles === null) {
+    let library: string[];
     try {
-      skills = (await readLibrary(deps.run)).skills;
+      library = (await readLibrary(deps.run)).skills;
     } catch (error) {
       throw new Error(`the skills library cannot be read, and ${record.name} sees all of it: ${message(error)}`);
     }
+    profiles = agents.map((id) => ({ id, skills: [...library] }));
   }
   const template = store(
     deps,
@@ -214,7 +217,8 @@ export async function saveTemplateFromHost(deps: TemplateDeps, input: SaveFromHo
       agents,
       access,
       secrets: services,
-      skills,
+      skills: skillsUnion(profiles),
+      profiles,
       mcp: [...record.mcp],
       memoryMiB: record.memoryMiB,
       cpus: record.cpus || null,
@@ -235,6 +239,7 @@ export interface SaveTemplateInput {
   access?: Record<string, AccessInput>;
   secrets?: { service: string; value?: string }[];
   skills?: string[];
+  profiles?: { id: string; skills: string[] }[];
   mcp?: string[];
   memoryMiB?: number | null;
   cpus?: number | null;
@@ -305,7 +310,9 @@ export async function saveTemplate(deps: TemplateDeps, input: SaveTemplateInput)
       secrets[service] = value.trim();
     } else if (base?.secrets[service]) secrets[service] = base.secrets[service];
   }
-  const skills = await checkSkills(deps.run, input.skills ?? []);
+  // Every agent's profile, written out: what a creation from it gives each agent.
+  const profiles = resolveProfiles(mix.map((agent) => agent.id), input.skills ?? [], input.profiles);
+  await checkSkills(deps.run, skillsUnion(profiles));
   const mcp = await chooseMcp(deps, "a template", input.mcp ?? [], async () => []);
   const template = store(
     deps,
@@ -316,7 +323,8 @@ export async function saveTemplate(deps: TemplateDeps, input: SaveTemplateInput)
       agents: mix.map((agent) => agent.id),
       access,
       secrets: services.sort(),
-      skills,
+      skills: skillsUnion(profiles),
+      profiles,
       mcp,
       memoryMiB: input.memoryMiB ?? null,
       cpus: input.cpus || null,
@@ -333,17 +341,33 @@ export interface EditTemplateInput {
   id: string;
   name?: string;
   skills?: string[];
+  profiles?: { id: string; skills: string[] }[];
   mcp?: string[];
   memoryMiB?: number | null;
   cpus?: number | null;
 }
 
-/** Renames a template and changes its skills, MCP servers and resources (`templates.edit`); its credentials stay as they are. */
+/**
+ * Each agent's profile in a template: its own, else (a template made before profiles) the template's
+ * skills.
+ */
+export function templateProfiles(template: Pick<Template, "agents" | "skills" | "profiles">): AgentProfile[] {
+  return template.agents.map((id) => {
+    const own = template.profiles.find((profile) => profile.id === id);
+    return { id, skills: [...(own ? own.skills : template.skills)] };
+  });
+}
+
+/**
+ * Renames a template and changes its skills (`skills` for every agent, `profiles` for some), MCP
+ * servers and resources (`templates.edit`); its credentials stay as they are.
+ */
 export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput): Promise<TemplateView> {
-  oneTemplate(deps.paths, input.id);
+  const before = oneTemplate(deps.paths, input.id);
   // sbx first; then the template is read again and written with nothing awaited in between, so a
   // save or remove meanwhile is not undone.
-  const skills = input.skills !== undefined ? await checkSkills(deps.run, input.skills) : undefined;
+  if (input.profiles) resolveProfiles(before.agents, [], input.profiles);
+  const skills = input.skills !== undefined || input.profiles !== undefined ? await checkSkills(deps.run, [...(input.skills ?? []), ...(input.profiles ?? []).flatMap((profile) => profile.skills)]) : undefined;
   const mcp = input.mcp !== undefined ? await chooseMcp(deps, "a template", input.mcp, async () => []) : undefined;
   const template = oneTemplate(deps.paths, input.id);
   const next: Template = { ...template, updatedAt: (deps.now ?? Date.now)() };
@@ -352,7 +376,17 @@ export async function editTemplate(deps: TemplateDeps, input: EditTemplateInput)
     if (taken && taken.id !== template.id) throw new Error(`There is a template named "${taken.name}": choose another name`);
     next.name = input.name.trim();
   }
-  if (skills !== undefined) next.skills = skills;
+  if (skills !== undefined) {
+    // Again on the template as read now: a save meanwhile may have changed its agents.
+    if (input.profiles) resolveProfiles(template.agents, [], input.profiles);
+    const profiles = resolveProfiles(
+      template.agents,
+      [],
+      templateProfiles(template).map((profile) => input.profiles?.find((given) => given.id === profile.id) ?? (input.skills !== undefined ? { id: profile.id, skills: input.skills } : profile)),
+    );
+    next.profiles = profiles;
+    next.skills = skillsUnion(profiles);
+  }
   if (mcp !== undefined) next.mcp = mcp;
   if (input.memoryMiB !== undefined) next.memoryMiB = input.memoryMiB;
   if (input.cpus !== undefined) next.cpus = input.cpus || null;
@@ -414,18 +448,28 @@ export async function applyTemplate(deps: TemplateDeps, input: CreateRpcInput & 
   for (const service of inherited) if (!(service in secrets)) missing.push(`the ${service} secret`);
   if (missing.length > 0) throw new Error(`${named} lacks ${missing.join(", ")}: give ${missing.length > 1 ? "them" : "it"} to create from it`);
 
-  let skills = input.skills;
-  if (skills === undefined && template.skills.length > 0) {
+  // Each agent's skills: given for it, else given for every agent, else the template's for it, else
+  // (an agent the template does not have) every skill the template has.
+  if (input.profiles) resolveProfiles(agents, [], input.profiles);
+  const own = templateProfiles(template);
+  const fromTemplate = new Set<string>();
+  const profiles = agents.map((id) => {
+    const given = input.profiles?.find((profile) => profile.id === id)?.skills ?? input.skills;
+    if (given) return { id, skills: [...given] };
+    const skills = own.find((profile) => profile.id === id)?.skills ?? templateSkills(template);
+    for (const skill of skills) fromTemplate.add(skill);
+    return { id, skills };
+  });
+  if (fromTemplate.size > 0) {
     let library: string[];
     try {
       library = (await readLibrary(deps.run)).skills;
     } catch (error) {
       throw new Error(`the skills library cannot be read, so ${named}'s skills cannot be checked: ${message(error)}`);
     }
-    const gone = template.skills.filter((skill) => !library.includes(skill));
+    const gone = [...fromTemplate].filter((skill) => !library.includes(skill));
     if (gone.length > 0) throw new Error(`${named} has skills no longer in the library: ${gone.join(", ")}: edit it, or choose the skills`);
   }
-  skills ??= template.skills;
   let mcp = input.mcp;
   if (mcp === undefined && template.mcp.length > 0) {
     const registry = await registeredHostMcp(deps.run);
@@ -443,7 +487,9 @@ export async function applyTemplate(deps: TemplateDeps, input: CreateRpcInput & 
     agents,
     access,
     secrets: Object.entries(secrets).map(([service, value]) => ({ service, value })),
-    skills,
+    // Every agent's profile, written out; the sandbox's skills are all of theirs.
+    skills: skillsUnion(profiles),
+    profiles,
     mcp,
     memoryMiB: input.memoryMiB !== undefined ? input.memoryMiB : template.memoryMiB,
     cpus: input.cpus !== undefined ? input.cpus : template.cpus,

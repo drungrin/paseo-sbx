@@ -6,7 +6,7 @@ import type { HostRecord, Template } from "../shared/hosts";
 import { removeTemplate, writeTemplate } from "../server/hosts/template-store";
 
 const TEMPLATE: Template = {
-  id: "t-0123456789ab", name: "Base", from: null, agents: ["claude"], access: [], secrets: [], skills: [], mcp: [],
+  id: "t-0123456789ab", name: "Base", from: null, agents: ["claude"], access: [], secrets: [], skills: [], profiles: [], mcp: [],
   memoryMiB: null, cpus: null, kubeAccess: null, mode: "clone", mounts: [], createdAt: 1, updatedAt: 1,
 };
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
@@ -14,10 +14,12 @@ import { readRecord, writeRecord } from "../server/hosts/records";
 import type { SbxResult, SbxRunner } from "../server/hosts/sbx";
 import {
   addSkills,
+  agentSkillsDir,
   importSkills,
   libraryView,
   readLibrary,
   removeSkill,
+  profilesDir,
   removeSkillsDir,
   setHostSkills,
   skillsDir,
@@ -96,6 +98,8 @@ function host(name: string, overrides: Partial<HostRecord> = {}): HostRecord {
     mcpLoaded: [],
     template: null,
     skills: [],
+    profiles: null,
+    skillsMount: "shared",
     ports: [],
     state: "active",
     step: null,
@@ -307,5 +311,83 @@ describe("a host's skills folder", () => {
     expect(existsSync(skillsDir(paths, B))).toBe(true);
     removeSkillsDir(paths, B);
     expect(existsSync(skillsDir(paths, B))).toBe(false);
+  });
+});
+
+describe("a per-agent host's skills folders", () => {
+  const MIX = [
+    { id: "claude", ref: "docker.io/sbx/claude-mixin:1", version: "1" },
+    { id: "codex", ref: "docker.io/sbx/codex-mixin:1", version: "1" },
+  ];
+  const perAgent = (profiles: { id: string; skills: string[] }[], overrides: Partial<HostRecord> = {}) =>
+    host(A, { workload: "docker.io/sbx/shell:1", mix: MIX, skillsMount: "per-agent", profiles, skills: [...new Set(profiles.flatMap((p) => p.skills))], ...overrides });
+  const agentCopies = (agent: string) => {
+    const dir = agentSkillsDir(paths, A, agent);
+    return existsSync(dir) ? readdirSync(dir).sort() : [];
+  };
+
+  it("copies each agent's skills into its own folder, nothing into the shared one, and drops an agent's folder with its profile", async () => {
+    skill("one");
+    skill("two");
+    perAgent([
+      { id: "claude", skills: ["one", "two"] },
+      { id: "codex", skills: [] },
+    ]);
+    // A shared folder left by the Recreate that made it per-agent goes.
+    mkdirSync(join(skillsDir(paths, A), "one"), { recursive: true });
+    expect(await syncSkills({ paths, run }, A)).toEqual({ copied: ["claude: one", "claude: two"], removed: [] });
+    expect(agentCopies("claude")).toEqual(["one", "two"]);
+    expect(agentCopies("codex")).toEqual([]);
+    expect(existsSync(agentSkillsDir(paths, A, "codex"))).toBe(true);
+    expect(existsSync(skillsDir(paths, A))).toBe(false);
+    expect(statSync(profilesDir(paths, A)).mode & 0o777).toBe(0o700);
+    perAgent([{ id: "codex", skills: ["two"] }], { mix: [MIX[1]!] });
+    expect(await syncSkills({ paths, run }, A)).toEqual({ copied: ["codex: two"], removed: ["claude/"] });
+    expect(readdirSync(profilesDir(paths, A))).toEqual(["codex"]);
+    expect(agentCopies("codex")).toEqual(["two"]);
+    removeSkillsDir(paths, A);
+    expect(existsSync(profilesDir(paths, A))).toBe(false);
+  });
+
+  it("chooses skills for every agent or for some, refusing an agent the host does not have", async () => {
+    skill("one");
+    skill("two");
+    perAgent([
+      { id: "claude", skills: ["one"] },
+      { id: "codex", skills: ["one"] },
+    ]);
+    const some = await setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [] }] });
+    expect(some).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"] }, { id: "codex", skills: [] }] });
+    expect(agentCopies("codex")).toEqual([]);
+    const every = await setHostSkills({ paths, run }, A, { skills: ["two"], profiles: [{ id: "claude", skills: ["one", "two"] }] });
+    expect(every).toMatchObject({ skills: ["one", "two"], profiles: [{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["two"] }] });
+    expect(agentCopies("claude")).toEqual(["one", "two"]);
+    expect(agentCopies("codex")).toEqual(["two"]);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "pi", skills: [] }] })).rejects.toThrow(/pi is not one of/);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["nope"] }] })).rejects.toThrow(/not in the skills library: nope/);
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: [] }, { id: "codex", skills: ["one"] }] })).rejects.toThrow(/two profiles/);
+    expect(readRecord(paths, A)?.profiles).toEqual([{ id: "claude", skills: ["one", "two"] }, { id: "codex", skills: ["two"] }]);
+  });
+
+  it("gives a shared VM the same skills for every agent, and refuses one agent's own there", async () => {
+    skill("one");
+    host(A, { workload: "docker.io/sbx/shell:1", mix: MIX, skills: [] });
+    await expect(setHostSkills({ paths, run }, A, { profiles: [{ id: "codex", skills: ["one"] }] })).rejects.toThrow(/Recreate it to choose per agent/);
+    expect(await setHostSkills({ paths, run }, A, { skills: ["one"] })).toMatchObject({ skills: ["one"], profiles: null, skillsMount: "shared" });
+    expect(copies(A)).toEqual(["one"]);
+    expect(existsSync(profilesDir(paths, A))).toBe(false);
+  });
+
+  it("counts a skill in an agent's profile or a template's as used", async () => {
+    skill("one");
+    perAgent([
+      { id: "claude", skills: [] },
+      { id: "codex", skills: ["one"] },
+    ]);
+    await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/one is chosen for a\/main/);
+    perAgent([{ id: "claude", skills: [] }, { id: "codex", skills: [] }]);
+    const template = writeTemplate(paths, { ...TEMPLATE, profiles: [{ id: "claude", skills: ["one"] }] });
+    await expect(removeSkill({ paths, run }, "one")).rejects.toThrow(/the template "Base"/);
+    expect((await libraryView({ paths, run })).skills).toEqual([{ name: "one", hosts: [], templates: [{ id: template.id, name: "Base" }] }]);
   });
 });

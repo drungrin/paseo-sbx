@@ -1178,6 +1178,8 @@ describe("a host's front", () => {
       mcpLoaded: [],
       template: null,
       skills: null,
+      profiles: null,
+      skillsMount: "shared",
       ports: [],
       state: "active",
       step: null,

@@ -48,8 +48,10 @@ import {
   editTemplateRpc,
   removeTemplateRpc,
   type DockerSignInView,
+  startingMix,
 } from "../../shared/hosts";
 import { getOperationRpc } from "../../shared/operations";
+import { profilesOf } from "../../shared/profiles";
 import { CATALOG } from "../../shared/catalog";
 import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
@@ -230,10 +232,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts, mcp, skills }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts, mcp, skills });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });
@@ -306,11 +308,14 @@ export function registerHostHandlers(
     await removeSkill(deps, skill);
     return { removed: true };
   });
-  server.handle(hostSkillsRpc, async ({ name }) => ({ skills: existingRecord(deps, name).skills, syncError: skillsSyncError(name) }));
-  server.handle(setHostSkillsRpc, async ({ name, skills }) => {
+  server.handle(hostSkillsRpc, async ({ name }) => {
+    const record = existingRecord(deps, name);
+    return { skills: record.skills, profiles: profilesOf(record, startingMix(record)), skillsMount: record.skillsMount, syncError: skillsSyncError(name) };
+  });
+  server.handle(setHostSkillsRpc, async ({ name, skills, profiles }) => {
     existingRecord(deps, name);
-    const record = await setHostSkills(deps, name, skills);
-    return { skills: record.skills ?? [], syncError: skillsSyncError(name) };
+    const record = await setHostSkills(deps, name, { skills, profiles });
+    return { skills: record.skills ?? [], profiles: profilesOf(record, startingMix(record)), syncError: skillsSyncError(name) };
   });
   server.handle(hostSecretsRpc, async ({ name }) => {
     existingRecord(deps, name);

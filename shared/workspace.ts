@@ -45,11 +45,34 @@ export const GUEST_PASEO_HOME = `${GUEST_HOME}/.paseo`;
 /** Where sbx mounts the source of a clone-mode sandbox, read-only. */
 export const CLONE_SOURCE = "/run/sandbox/source";
 /**
- * The agents' skills folders, where the plugin mounts a sandbox's chosen skills read-only
- * (`server/hosts/skills.ts`): Claude Code reads `.claude/skills`; Codex, Pi and Antigravity read
- * `.agents/skills`.
+ * The agents' shared skills folders, where the plugin mounted a sandbox's chosen skills read-only
+ * before per-agent profiles (`skillsMount: "shared"`, `server/hosts/skills.ts`): Claude Code reads
+ * `.claude/skills`; Codex, Pi and Antigravity all read `.agents/skills`, so whatever is there reaches
+ * the three of them. A per-agent VM mounts nothing at either.
  */
 export const GUEST_SKILL_DIRS = [`${GUEST_HOME}/.claude/skills`, `${GUEST_HOME}/.agents/skills`] as const;
+
+/**
+ * Where a per-agent VM (`skillsMount: "per-agent"`) gets its profiles folder, read-only: one
+ * subfolder per agent (`<agent>/skills`), which B's launch links where that agent reads skills.
+ */
+export const GUEST_PROFILES = `${GUEST_HOME}/.paseo-sbx/profiles`;
+
+/**
+ * Where each agent reads its own skills, measured with sbx 0.55 (spike S8): B's launch makes each a
+ * symlink to `GUEST_PROFILES/<agent>/skills`. Codex keeps `.system` in `~/.codex/skills`, which it
+ * scans recursively, so it gets a folder inside it; Antigravity ignores a nested link, so its whole
+ * folder is the link. An agent missing here gets no skills in a per-agent VM.
+ */
+export const AGENT_SKILL_LINKS: Readonly<Record<string, string>> = {
+  claude: `${GUEST_HOME}/.claude/skills`,
+  codex: `${GUEST_HOME}/.codex/skills/paseo-sbx`,
+  antigravity: `${GUEST_HOME}/.gemini/config/skills`,
+  pi: `${GUEST_HOME}/.pi/agent/skills`,
+};
+
+/** Paths in the VM the plugin keeps for skills: an extra folder there would hide them. */
+export const GUEST_SKILL_PATHS: readonly string[] = [...new Set([...GUEST_SKILL_DIRS, GUEST_PROFILES, ...Object.values(AGENT_SKILL_LINKS)])];
 
 /** `path` is `parent` or inside it (both normalised absolute POSIX paths). */
 export function isInside(path: string, parent: string): boolean {
@@ -78,8 +101,8 @@ export function checkTarget(raw: string): { target: string } | { error: string }
   if (isInside(GUEST_HOME, target)) return { error: `cannot be ${GUEST_HOME} or a folder above it: the agents are installed there` };
   if (isInside(target, GUEST_PASEO_HOME)) return { error: `cannot be inside ${GUEST_PASEO_HOME}: Paseo's setup in the VM empties it` };
   if (overlaps(target, CLONE_SOURCE)) return { error: `cannot overlap ${CLONE_SOURCE}, where sbx mounts a clone's source` };
-  const skills = GUEST_SKILL_DIRS.find((dir) => overlaps(target, dir));
-  if (skills) return { error: `cannot overlap ${skills}, where the sandbox's skills are mounted` };
+  const skills = GUEST_SKILL_PATHS.find((dir) => overlaps(target, dir));
+  if (skills) return { error: `cannot overlap ${skills}, where the sandbox's skills are mounted or linked` };
   return { target };
 }
 

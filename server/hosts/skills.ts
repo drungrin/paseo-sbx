@@ -2,22 +2,30 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import type { HostRecord } from "../../shared/hosts";
+import { startingMix, type HostRecord } from "../../shared/hosts";
+import { profilesOf, skillsUnion, type AgentProfile } from "../../shared/profiles";
 import { SKILL_NAME_PATTERN } from "../../shared/skills";
 import { hostTitle } from "../../shared/workspace";
 import type { HostPaths } from "./paths";
 import { listRecords, readRecord, updateRecord } from "./records";
 import { sbxOk, type SbxRunner } from "./sbx";
-import { listTemplates, templatesWithSkill } from "./template-store";
+import { listTemplates, templateSkills, templatesWithSkill } from "./template-store";
 
 /**
  * Skills of sandbox hosts. The library is sbx's skills store of the sandbox-host instance, which sbx
  * fills and refreshes (`sbx skills add`, `import`, `update`, `rm`; an EXPERIMENTAL command, so its
- * output is checked like the MCP JSON). sbx would mount that whole store in every VM: the plugin
- * creates VMs with `--skills off` instead and gives each its own folder, `skills/<sandbox>`, with
- * copies of the skills chosen for it, mounted read-only where its agents read skills
- * (`GUEST_SKILL_DIRS`). A change there reaches a running VM at once, so choosing, dropping and
- * refreshing a skill needs no Recreate.
+ * output is checked like the MCP JSON). sbx would mount that whole store in every VM, for every
+ * agent: the plugin creates VMs with `--skills off` instead and gives each agent its own copies.
+ *
+ * - A per-agent VM (`skillsMount: "per-agent"`, every VM made or Recreated since profiles) mounts
+ *   `profiles/<sandbox>` read-only at `GUEST_PROFILES`; `<agent>/skills` there holds the copies of the
+ *   skills of that agent's profile, and B's launch links it where that agent alone reads skills
+ *   (`AGENT_SKILL_LINKS`, `profileLinks`).
+ * - A shared VM (made before profiles) mounts `skills/<sandbox>` where every agent reads skills
+ *   (`GUEST_SKILL_DIRS`), with the copies of the sandbox's skills, until a Recreate.
+ *
+ * A change in those folders reaches a running VM at once (an agent reads skills when a session
+ * starts), so choosing, dropping and refreshing a skill needs no Recreate and no `sbx exec`.
  */
 
 /** sbx printed something the plugin cannot read: its output format changed. */
@@ -49,9 +57,19 @@ export async function readLibrary(run: SbxRunner): Promise<SkillsLibrary> {
   return parsed.data;
 }
 
-/** A sandbox's own skills folder, mounted read-only in its VM. */
+/** A shared VM's skills folder, mounted read-only where every agent reads skills. */
 export function skillsDir(paths: HostPaths, name: string): string {
   return join(paths.root, "skills", name);
+}
+
+/** A per-agent VM's profiles folder, mounted read-only at `GUEST_PROFILES`. */
+export function profilesDir(paths: HostPaths, name: string): string {
+  return join(paths.root, "profiles", name);
+}
+
+/** The folder of an agent's skills in a per-agent VM's profiles folder. */
+export function agentSkillsDir(paths: HostPaths, name: string, agent: string): string {
+  return join(profilesDir(paths, name), agent, "skills");
 }
 
 /** Where copies are made and old ones put aside: on the same filesystem as the folders, but never in one a VM mounts. */
@@ -112,15 +130,15 @@ function scratch(paths: HostPaths, name: string, skill: string, suffix: string):
 }
 
 /**
- * Puts a fresh copy of `src` in place of a sandbox's copy of `skill`. The copy is made outside the
- * mounted folder, then two renames swap it in (the old one out, the new one in), so the VM never sees
- * a partial skill: at most, for an instant, none.
+ * Puts a fresh copy of `src` in place of the copy of `skill` in `dir` (a folder a VM mounts). The copy
+ * is made outside it, then two renames swap it in (the old one out, the new one in), so the VM never
+ * sees a partial skill: at most, for an instant, none.
  */
-function placeCopy(paths: HostPaths, name: string, skill: string, src: string): void {
+function placeCopy(paths: HostPaths, name: string, dir: string, skill: string, src: string): void {
   const fresh = scratch(paths, name, skill, "");
   try {
     copyTree(src, fresh);
-    const dst = join(skillsDir(paths, name), skill);
+    const dst = join(dir, skill);
     let old: string | null = null;
     if (existsSync(dst)) {
       old = scratch(paths, name, skill, ".old");
@@ -139,11 +157,17 @@ function placeCopy(paths: HostPaths, name: string, skill: string, src: string): 
   }
 }
 
-/** Takes a copy out of the mounted folder at once (one rename), then deletes it. */
-function removeCopy(paths: HostPaths, name: string, entry: string): void {
+/** Takes an entry out of a mounted folder at once (one rename), then deletes it. */
+function removeCopy(paths: HostPaths, name: string, dir: string, entry: string): void {
   const old = scratch(paths, name, entry.replace(/[^A-Za-z0-9._-]/g, "_"), ".old");
-  renameSync(join(skillsDir(paths, name), entry), old);
+  renameSync(join(dir, entry), old);
   rmSync(old, { recursive: true, force: true });
+}
+
+/** A folder a VM mounts (or one inside it), made if missing, readable by this user alone. */
+function ownDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
 }
 
 /**
@@ -181,49 +205,77 @@ export function skillsSyncError(name: string): string | null {
 }
 
 /**
- * Brings a sandbox's skills folder to its record: a copy of each chosen skill as the library has it
- * now (only those that changed are copied again), nothing else. A chosen skill the library no longer
- * has keeps its last copy, and the failure is kept for the host's screen. Nothing for a host made
- * before per-sandbox skills (`skills: null`).
+ * Brings a sandbox's skills folders to its record: a copy of each chosen skill as the library has it
+ * now (only those that changed are copied again), nothing else. A per-agent VM gets one folder per
+ * agent of its profiles (an agent no longer in them loses its folder); a shared VM, one folder with
+ * the sandbox's skills. A chosen skill the library no longer has keeps its last copies, and the
+ * failure is kept for the host's screen. Nothing for a host made before per-sandbox skills
+ * (`skills: null`).
  */
 export function syncSkills(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ copied: string[]; removed: string[] }> {
   return queued(name, () => libraryTurn(() => syncNow(deps, name)));
+}
+
+/** Copies `skills` from the library into `dir` and takes out every other entry; adds what it did to the lists. */
+function syncFolder(
+  deps: { paths: HostPaths },
+  name: string,
+  dir: string,
+  skills: readonly string[],
+  lib: SkillsLibrary | null,
+  done: { copied: string[]; removed: string[]; missing: Set<string> },
+  label: string,
+): void {
+  ownDir(dir);
+  for (const skill of new Set(skills)) {
+    checkSkillName(skill);
+    if (!lib || !lib.skills.includes(skill)) {
+      done.missing.add(skill);
+      continue;
+    }
+    const src = join(lib.store, skill);
+    if (treeDigest(src) !== treeDigest(join(dir, skill))) {
+      placeCopy(deps.paths, name, dir, skill, src);
+      done.copied.push(`${label}${skill}`);
+    }
+  }
+  for (const entry of readdirSync(dir)) {
+    if (!skills.includes(entry)) {
+      removeCopy(deps.paths, name, dir, entry);
+      done.removed.push(`${label}${entry}`);
+    }
+  }
 }
 
 async function syncNow(deps: { paths: HostPaths; run: SbxRunner }, name: string): Promise<{ copied: string[]; removed: string[] }> {
   const record = readRecord(deps.paths, name);
   if (!record || record.skills === null) return { copied: [], removed: [] };
   try {
-    const dir = skillsDir(deps.paths, name);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
-    const copied: string[] = [];
-    const removed: string[] = [];
-    const missing: string[] = [];
-    if (record.skills.length > 0) {
-      const lib = await readLibrary(deps.run);
-      for (const skill of new Set(record.skills)) {
-        checkSkillName(skill);
-        if (!lib.skills.includes(skill)) {
-          missing.push(skill);
-          continue;
-        }
-        const src = join(lib.store, skill);
-        if (treeDigest(src) !== treeDigest(join(dir, skill))) {
-          placeCopy(deps.paths, name, skill, src);
-          copied.push(skill);
+    const done = { copied: [] as string[], removed: [] as string[], missing: new Set<string>() };
+    if (record.skillsMount === "per-agent") {
+      const profiles = profilesOf(record, startingMix(record)) ?? [];
+      const lib = skillsUnion(profiles).length > 0 ? await readLibrary(deps.run) : null;
+      const root = profilesDir(deps.paths, name);
+      ownDir(root);
+      for (const profile of profiles) {
+        ownDir(join(root, profile.id));
+        syncFolder(deps, name, agentSkillsDir(deps.paths, name, profile.id), profile.skills, lib, done, `${profile.id}: `);
+      }
+      for (const entry of readdirSync(root)) {
+        if (!profiles.some((profile) => profile.id === entry)) {
+          removeCopy(deps.paths, name, root, entry);
+          done.removed.push(`${entry}/`);
         }
       }
+      // A shared VM's folder, left by the Recreate that made this one per-agent.
+      rmSync(skillsDir(deps.paths, name), { recursive: true, force: true });
+    } else {
+      const lib = record.skills.length > 0 ? await readLibrary(deps.run) : null;
+      syncFolder(deps, name, skillsDir(deps.paths, name), record.skills, lib, done, "");
     }
-    for (const entry of readdirSync(dir)) {
-      if (!record.skills.includes(entry)) {
-        removeCopy(deps.paths, name, entry);
-        removed.push(entry);
-      }
-    }
-    if (missing.length > 0) throw new Error(`not in the skills library any more (their last copies stay): ${missing.join(", ")}`);
+    if (done.missing.size > 0) throw new Error(`not in the skills library any more (their last copies stay): ${[...done.missing].join(", ")}`);
     syncErrors.delete(name);
-    return { copied, removed };
+    return { copied: done.copied, removed: done.removed };
   } catch (error) {
     syncErrors.set(name, error instanceof Error ? error.message : String(error));
     throw error;
@@ -259,28 +311,58 @@ export async function checkSkills(run: SbxRunner, skills: readonly string[]): Pr
   return unique;
 }
 
-/** Chooses a host's skills from the library: recorded, then its folder follows (live in a running VM). */
+/** `skills` for every agent, `profiles` (each an agent's skills) for some. */
+export interface SkillsChoice {
+  skills?: readonly string[];
+  profiles?: readonly { id: string; skills: readonly string[] }[];
+}
+
+/**
+ * Chooses a host's skills from the library: `skills` for every agent, `profiles` for some (a per-agent
+ * VM only). Recorded, then its folders follow (live in a running VM).
+ */
 export async function setHostSkills(
   deps: { paths: HostPaths; run: SbxRunner },
   name: string,
-  skills: readonly string[],
+  input: readonly string[] | SkillsChoice,
 ): Promise<HostRecord> {
+  const { skills, profiles }: SkillsChoice = Array.isArray(input) ? { skills: input as readonly string[] } : (input as SkillsChoice);
+  if (skills === undefined && profiles === undefined) throw new Error("give skills, profiles or both");
   const record = readRecord(deps.paths, name);
   if (!record) throw new Error(`no sandbox host ${name}`);
   if (record.state !== "active" && record.state !== "stopped" && record.state !== "archived") {
     throw new Error(`sandbox host ${name} is ${record.state}: its skills change once it is made`);
   }
   if (record.skills === null) throw new Error(`${name} was made before per-sandbox skills and sees the whole library: Recreate it to choose its skills`);
+  if (profiles?.length && record.skillsMount !== "per-agent") {
+    throw new Error(`${name}'s VM gives every agent the same skills (it was made before per-agent skills): choose skills for all of them, or Recreate it to choose per agent`);
+  }
   // Checked and recorded between library changes: a skill removed meanwhile is not recorded.
   const updated = await libraryTurn(async () => {
-    const chosen = await checkSkills(deps.run, skills);
+    await checkSkills(deps.run, [...(skills ?? []), ...(profiles ?? []).flatMap((profile) => profile.skills)]);
     // Checked again with nothing awaited before the write: a Recreate that started meanwhile has read
     // the choice already, so a later one is refused rather than lost.
     const current = readRecord(deps.paths, name);
     if (!current || (current.state !== "active" && current.state !== "stopped" && current.state !== "archived")) {
       throw new Error(`sandbox host ${name} is ${current?.state ?? "gone"}: its skills change once it is made`);
     }
-    return updateRecord(deps.paths, name, { skills: chosen });
+    const agents = startingMix(current);
+    const seen = new Set<string>();
+    for (const given of profiles ?? []) {
+      if (!agents.includes(given.id)) throw new Error(`${given.id} is not one of ${name}'s agents`);
+      if (seen.has(given.id)) throw new Error(`two profiles were given for ${given.id}`);
+      seen.add(given.id);
+    }
+    // A shared VM from before profiles keeps none: every agent has the sandbox's skills.
+    if (current.profiles === null && current.skillsMount === "shared") {
+      return skills === undefined ? current : updateRecord(deps.paths, name, { skills: [...new Set(skills)] });
+    }
+    const recorded = profilesOf(current, agents) ?? [];
+    const chosen: AgentProfile[] = agents.map((id) => {
+      const own = profiles?.find((given) => given.id === id)?.skills ?? skills ?? recorded.find((profile) => profile.id === id)?.skills ?? [];
+      return { id, skills: [...new Set(own)] };
+    });
+    return updateRecord(deps.paths, name, { profiles: chosen, skills: skillsUnion(chosen) });
   });
   // The choice is recorded: a copy that fails is kept for its screen (`skillsSyncError`) and retried at Start.
   await syncSkills(deps, name).catch(() => undefined);
@@ -310,7 +392,7 @@ export async function libraryView(deps: { paths: HostPaths; run: SbxRunner }): P
       skills: lib.skills.map((skill) => ({
         name: skill,
         hosts: usersOf(deps.paths, skill).map(({ name, title }) => ({ name, title })),
-        templates: templates.filter((template) => template.skills.includes(skill)).map(({ id, name }) => ({ id, name })),
+        templates: templates.filter((template) => templateSkills(template).includes(skill)).map(({ id, name }) => ({ id, name })),
       })),
       error: null,
     };
@@ -389,7 +471,8 @@ export async function removeSkill(deps: { paths: HostPaths; run: SbxRunner }, sk
   });
 }
 
-/** Removes a host's skills folder (Remove, a failed creation). */
+/** Removes a host's skills folders, shared and per-agent (Remove, a failed creation). */
 export function removeSkillsDir(paths: HostPaths, name: string): void {
   rmSync(skillsDir(paths, name), { recursive: true, force: true });
+  rmSync(profilesDir(paths, name), { recursive: true, force: true });
 }

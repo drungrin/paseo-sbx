@@ -42,6 +42,7 @@ function template(extra: Partial<TemplateView> = {}): TemplateView {
     access: [],
     secrets: [],
     skills: [],
+    profiles: [],
     mcp: [],
     memoryMiB: null,
     cpus: null,
