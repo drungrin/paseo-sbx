@@ -193,6 +193,15 @@ describe("B's launch with rules and MCP", () => {
     expect(readFileSync(codex, "utf8")).toContain("[mcp_servers.mcp-gateway]\nurl = ");
     expect(statSync(claude).mode & 0o777).toBe(mode);
     expect(readdirSync(home(GUEST_MCP_KEPT))).toEqual([]);
+    // sbx appends the table after a blank line at every start: taking it out leaves no blank line behind.
+    const sbxStart = () => writeFileSync(codex, `${readFileSync(codex, "utf8").replace(/\[mcp_servers\.mcp-gateway\][^[]*/, "")}\n[mcp_servers.mcp-gateway]\nurl = "u"\n`);
+    sbxStart();
+    expect(run(agentMcpLines({ mix, profiles: off(["codex"]) })).code).toBe(0);
+    const dropped = readFileSync(codex, "utf8");
+    expect(dropped).toBe('model = "m"\n\n[mcp_servers.mine]\ncommand = "x"\n');
+    sbxStart();
+    expect(run(agentMcpLines({ mix, profiles: off(["codex"]) })).code).toBe(0);
+    expect(readFileSync(codex, "utf8")).toBe(dropped);
     // Only the agents named, for a change in a running VM.
     expect(agentMcpLines({ mix, profiles: off(["pi"]) }, ["pi"]).filter((line) => line.startsWith("psbx_mcp_json \""))).toHaveLength(1);
   });

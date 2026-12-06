@@ -203,13 +203,15 @@ export function agentMcpLines(record: Pick<HostRecord, "mix" | "profiles">, only
     `elif [ -s "${kept}.json" ] && ! { [ -s "$f" ] && jq -e '.mcpServers["${e}"] != null' "$f" >/dev/null 2>&1; }; then ` +
     `{ { [ -s "$f" ] || { mkdir -p "$(dirname "$f")" && echo '{}' > "$f"; }; } && jq --slurpfile k "${kept}.json" '.mcpServers["${e}"] = $k[0]' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f" && rm -f "${kept}.json"; } || { rm -f "$f.psbx"; ${fail("could not put the MCP gateway back in $f: $a may not get the sandbox's MCP servers until the VM starts again")}; }; ` +
     "fi; }";
-  // psbx_mcp_toml FILE AGENT on|off: the `[mcp_servers.mcp-gateway]` table and its subtables.
+  // psbx_mcp_toml FILE AGENT on|off: the `[mcp_servers.mcp-gateway]` table and its subtables. Taking
+  // it out also drops the blank lines it leaves at the end of the file: sbx appends the table after a
+  // blank line at every start, and the file would grow by a line each time.
   const table = `^\\[mcp_servers\\.${e}[].]`;
   const toml =
     'psbx_mcp_toml() { f="$1"; a="$2"; ' +
     `if [ "$3" = off ]; then ` +
     `if [ -s "$f" ] && grep -q '${table}' "$f"; then ` +
-    `{ mkdir -p "${GUEST_MCP_KEPT}" && awk '/^\\[/{k=($0 ~ /${table}/)} k' "$f" > "${kept}.toml" && awk '/^\\[/{k=($0 ~ /${table}/)} !k' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f"; } || rm -f "$f.psbx"; fi; ` +
+    `{ mkdir -p "${GUEST_MCP_KEPT}" && awk '/^\\[/{k=($0 ~ /${table}/)} k' "$f" > "${kept}.toml" && awk '/^\\[/{k=($0 ~ /${table}/)} k{next} /^[[:space:]]*$/{b=b $0 "\\n";next} {printf "%s",b;b="";print}' "$f" > "$f.psbx" && chmod --reference="$f" "$f.psbx" && mv "$f.psbx" "$f"; } || rm -f "$f.psbx"; fi; ` +
     `{ [ ! -s "$f" ] || ! grep -q '${table}' "$f"; } || ${fail("could not take the MCP gateway out of $f: $a still gets the sandbox's MCP servers")}; ` +
     `elif [ -s "${kept}.toml" ] && ! { [ -s "$f" ] && grep -q '${table}' "$f"; }; then ` +
     `{ mkdir -p "$(dirname "$f")" && touch "$f" && { [ -z "$(tail -c1 "$f")" ] || echo >> "$f"; } && cat "${kept}.toml" >> "$f" && rm -f "${kept}.toml"; } || ${fail("could not put the MCP gateway back in $f: $a may not get the sandbox's MCP servers until the VM starts again")}; ` +
