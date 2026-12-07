@@ -383,6 +383,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   async function submit() {
     if (!ready || source === null || mix === null || downloads.busy) return;
     if (effectiveMode === "clone" && base === null) return;
+    create.reset();
     // Before anything runs: what sbx would download for it, asked first. Declined, nothing happens.
     const confirmedDownloads = await downloads.confirm({ agents: mix, kubernetes: Boolean(kubernetes.grant) }, "create");
     if (confirmedDownloads === null) return;

@@ -81,7 +81,7 @@ function DownloadDialog({ pending, onDecline, onConfirm }: { pending: Pending; o
     >
       <View accessibilityLabel="Images to download" style={{ gap: 12 }}>
         <HelperText>
-          {`To ${verb} the VM, Docker Sandboxes needs these images, which are not on this machine yet. They are downloaded now, pinned by digest. Not now ${verb === "recreate" ? "changes" : "creates"} nothing.`}
+          {`To ${verb} the VM, Docker Sandboxes needs these images, which may not be on this machine yet. The shell workload and the kits are pinned by digest; with Kubernetes, sbx's kit builder comes by its tag. Not now ${verb === "recreate" ? "changes" : "creates"} nothing.`}
         </HelperText>
         {cacheError ? (
           <Alert tone="warning" title="Could not check which images this machine has" description={`${cacheError}. Every image is listed.`} />

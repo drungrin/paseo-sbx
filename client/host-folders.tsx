@@ -66,6 +66,7 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
     if (!ready) return;
     const input = foldersRecreateInput(record, extras, known, kubernetes.grant);
     if (!input) return;
+    recreate.reset();
     // A Recreate takes this release's kits: what sbx would download for them, asked first.
     const confirmedDownloads = await downloads.confirm({ agents: input.agents, kubernetes: kubernetes.grant !== null }, "recreate");
     if (confirmedDownloads === null) return;

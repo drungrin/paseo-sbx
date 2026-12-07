@@ -112,9 +112,10 @@ export async function requireConfirmedDownloads(
   confirmed: readonly string[] | undefined,
   nothing: string,
 ): Promise<void> {
-  const { downloads } = await pendingDownloads(run, mix, kubernetes);
+  const { downloads, cacheError } = await pendingDownloads(run, mix, kubernetes);
   const missing = downloads.filter((image) => !confirmed?.includes(image.ref));
   if (missing.length === 0) return;
   const list = missing.map((image) => `${image.what}: ${image.ref} from ${image.source}`).join("; ");
-  throw new Error(`${nothing}: sbx would download images that were not confirmed (${list}). Confirm the download to go on.`);
+  const why = cacheError ? ` The image store could not be read (${cacheError}), so every image counts as a download.` : "";
+  throw new Error(`${nothing}: sbx would download images that were not confirmed (${list}).${why} Confirm the download to go on.`);
 }

@@ -12,6 +12,56 @@ const pi = catalogAgent("pi")!;
 const listed = (ref: string) => ({ id: ref.slice(ref.indexOf("@") + 1), names: [ref.replace(/:[^/:@]+@/, "@")], size: 1 });
 const df = (refs: string[]): SbxRunner => async (args) => (args[0] === "df" ? ok(JSON.stringify({ images: refs.map(listed), containers: [] })) : ok());
 
+/** `sbx df --json` as sbx 0.55.0 printed it (isolation instance, 2026-12-07), cut to two images: the format the gate relies on. */
+const SBX_055_DF = `{
+  "containers": [],
+  "images": [
+    {
+      "containers": 0,
+      "created_at": "2026-12-07T18:36:10.801877669Z",
+      "id": "sha256:3e9ed180c84cd199bc7c80d0351a27cc9ef4d249fee63bb017c21fba7ababf1a",
+      "names": [
+        "docker.io/library/sandbox-kit-assembled:474f5996f2035fd9-kit-0",
+        "docker.io/library/sandbox-kit-assembled:474f5996f2035fd9-template",
+        "docker.io/library/sandbox-kit-assembled:5942a4682fdd296a-kit-0",
+        "docker.io/library/sandbox-kit-assembled:5942a4682fdd296a-template",
+        "docker.io/library/sandbox-kit-assembled:81c18464bf21dcf1-kit-0",
+        "docker.io/library/sandbox-kit-assembled:81c18464bf21dcf1-template",
+        "docker.io/library/sandbox-kit-assembled:84496d7886af0110-kit-0",
+        "docker.io/library/sandbox-kit-assembled:84496d7886af0110-template",
+        "docker.io/sbx/shell@sha256:3e9ed180c84cd199bc7c80d0351a27cc9ef4d249fee63bb017c21fba7ababf1a"
+      ],
+      "shared_size": 1022747295,
+      "size": 1022782090,
+      "unique_size": 34795
+    },
+    {
+      "containers": 0,
+      "created_at": "2026-12-07T18:36:10.803599246Z",
+      "id": "sha256:45088c9ee84beb55f607a942521e19e8bc236048fa9323910e29e474e3ccba52",
+      "names": [
+        "docker.io/library/sandbox-kit-assembled:474f5996f2035fd9-kit-1",
+        "docker.io/library/sandbox-kit-assembled:5942a4682fdd296a-kit-1",
+        "docker.io/library/sandbox-kit-assembled:81c18464bf21dcf1-kit-1",
+        "docker.io/sbx/codex-mixin@sha256:45088c9ee84beb55f607a942521e19e8bc236048fa9323910e29e474e3ccba52"
+      ],
+      "shared_size": 161719226,
+      "size": 161753348,
+      "unique_size": 34122
+    }
+  ],
+  "summaries": [
+    {
+      "active": 0,
+      "reclaimable": 8934775947,
+      "size": 8934775947,
+      "total_count": 16,
+      "type": "Images"
+    }
+  ],
+  "volumes": []
+}`;
+
 describe("image downloads", () => {
   it("needs the workload and each agent's kit, and the kubectl kit only with Kubernetes", () => {
     expect(neededImages([claude, pi], false).map((image) => image.ref)).toEqual([WORKLOAD.ref, claude.ref, pi.ref]);
@@ -47,6 +97,12 @@ describe("image downloads", () => {
     expect(unreadable.cacheError).toMatch(/sandboxd is not running/);
   });
 
+  it("reads sbx 0.55's own df output: its shell and Codex kit are stored, Pi's is not", async () => {
+    const run: SbxRunner = async () => ok(SBX_055_DF);
+    expect(await pendingDownloads(run, [catalogAgent("codex")!], false)).toEqual({ downloads: [], cacheError: null });
+    expect((await pendingDownloads(run, [catalogAgent("codex")!, pi], false)).downloads.map((image) => image.ref)).toEqual([pi.ref]);
+  });
+
   it("refuses a VM that would download an image the request did not confirm, naming it and its source", async () => {
     const run = df([WORKLOAD.ref, claude.ref]);
     await expect(requireConfirmedDownloads(run, [claude], false, undefined, "Nothing was created")).resolves.toBeUndefined();
@@ -55,5 +111,10 @@ describe("image downloads", () => {
     );
     await expect(requireConfirmedDownloads(run, [claude, pi], false, [claude.ref], "Nothing was changed")).rejects.toThrow(/^Nothing was changed: .*pi-mixin/);
     await expect(requireConfirmedDownloads(run, [claude, pi], true, [pi.ref, KUBECTL.image], "Nothing was created")).resolves.toBeUndefined();
+    // A store the server cannot read: refused, saying why every image counts.
+    const unreadable: SbxRunner = async () => ({ code: 1, stdout: "", stderr: "sandboxd is not running" });
+    await expect(requireConfirmedDownloads(unreadable, [claude], false, undefined, "Nothing was created")).rejects.toThrow(
+      /The image store could not be read \(sbx df failed .*sandboxd is not running\), so every image counts as a download/,
+    );
   });
 });

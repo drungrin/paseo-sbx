@@ -67,6 +67,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
     const typed = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts, record.access);
     setConfirmOpen(false);
+    recreate.reset();
     // What sbx would download for the new VM, asked first. Declined, nothing changes.
     const confirmedDownloads = await downloads.confirm({ agents: mix, kubernetes: kubernetes.grant !== null }, "recreate");
     if (confirmedDownloads === null) return;
