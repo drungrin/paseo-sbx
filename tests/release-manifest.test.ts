@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -21,5 +21,16 @@ describe("release manifest", () => {
     const kit = lock.packages["node_modules/@drungrin/paseo-ui-kit"];
     expect(kit?.link).toBeUndefined();
     expect(kit?.resolved).toMatch(/^https:\/\/registry\.npmjs\.org\//);
+  });
+
+  // The plugin listing shows the manifest's media from the installed package: each one must ship in it.
+  it("ships every image the plugin manifest lists as media", () => {
+    const { media } = read("paseo-plugin.json") as { media?: string[] };
+    const { files } = read("package.json") as { files: string[] };
+    expect(media?.length).toBeGreaterThan(0);
+    for (const image of media ?? []) {
+      expect(files, image).toContain(image);
+      expect(existsSync(join(root, image)), image).toBe(true);
+    }
   });
 });
