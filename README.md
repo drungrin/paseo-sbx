@@ -26,6 +26,10 @@ A Paseo plugin that gives each sandboxed workspace its own [Docker Sandboxes](ht
 > The fix needs Paseo to treat a host as untrusted; until it does, this warning stands. Tracked in
 > [#2](https://github.com/drungrin/paseo-sbx/issues/2).
 
+![A sandbox host's Skills tab: the skills library in rows and the sandbox's agents in columns, Claude Code with every skill and Codex and Google Antigravity with none](docs/screenshots/sandbox-skills.png)
+
+Screenshots show made-up projects, agents and paths.
+
 ## What it shows
 
 ### New sandbox workspace
@@ -46,6 +50,8 @@ A sidebar item beside Paseo's own New workspace.
 - **Save as template**: the form's choices, each agent's profile written out, with the keys and tokens typed, as a template (a name already taken needs **Replace**). Started from a template, a secret or token not typed comes from it.
 - **Create sandbox workspace** waits, with the reason under it, while an endpoint is incomplete or invalid (no URL, no token for an HTTPS endpoint, a token shorter than 8 characters there, Pi without its API type or model id), while Claude's settings cannot be read and Claude has no other access chosen, while a skill or rule chosen is gone from its library or a library cannot be read, or, from a template, while a value it lacks is not given, an MCP server of it is gone, or its Kubernetes context is not chosen again. It shows each step as it runs (cloning, storing the sandbox's keys and endpoint tokens, creating the VM, checking its mounts, its endpoints' network rules, the host front for the Host gateway, endpoints or Kubernetes, the network rules, starting Paseo in the VM, connecting it, opening the workspace) and then opens the new workspace on its sandbox host. Leaving the screen loses nothing: the creation goes on, and **Cancel** undoes it.
 - **Sign the sandbox instance in to Docker**, shown while the plugin's own sbx instance is not signed in (see [Requirements](#requirements)).
+
+![New sandbox workspace started from a template: the template's agents, mode and extra folder filled in, and the summary with each agent's skills, rules and MCP](docs/screenshots/new-sandbox-template.png)
 
 ### Sandbox hosts
 
@@ -73,6 +79,16 @@ A second sidebar item, for every sandbox host of this daemon, in five tabs: **Sa
 **Rules:** the rules library, each rule with the sandboxes and templates that use it, its size and whether it is conditional; **Add rule** (a name, folders kept, and its Markdown), **Edit**, **Import from this host** (`~/.claude/rules`, optionally replacing same-name rules; what was added, replaced, unchanged or skipped is said after) and **Remove** (refused while a sandbox or template uses it, naming them). See [Rules](#rules).
 
 **MCP servers:** the registry, each server with its status, auth and who uses it; **Register server**, the `sbx mcp auth` command a sign-in needs, and **Remove** (refused while a sandbox or template uses it).
+
+| Sandboxes | Agents |
+| --- | --- |
+| ![Sandboxes tab: one running and one stopped sandbox host, each with its mode, agents, extra folders, skills, rules and MCP servers](docs/screenshots/sandbox-hosts.png) | ![A sandbox host's Agents tab: Claude Code, Codex and Google Antigravity on, with their access, and Pi greyed out because it cannot share a sandbox with Claude Code](docs/screenshots/sandbox-agents.png) |
+| **Rules** | **MCP** |
+| ![A sandbox host's Rules tab: the rules in rows and the agents in columns, with a conditional rule that only Claude Code keeps as such](docs/screenshots/sandbox-rules.png) | ![A sandbox host's MCP tab: an MCP server on for the sandbox, then MCP on for Claude Code and off for Codex and Google Antigravity](docs/screenshots/sandbox-mcp.png) |
+| **Folders** | **Templates** |
+| ![A sandbox host's Folders tab: the cloned workspace with its branch and staging clone, and a read-only additional folder](docs/screenshots/sandbox-folders.png) | ![Templates tab: a template with its agents, skills, rules and MCP server, and each agent's profile in counts](docs/screenshots/templates.png) |
+| **Rules library** | **On a phone, dark theme** |
+| ![Rules tab of the library: three rules with the sandboxes and templates using them, one conditional](docs/screenshots/rules-library.png) | ![The Sandboxes tab on a phone in the Parchment dark theme](docs/screenshots/phone-dark.png) |
 
 ### Settings
 
