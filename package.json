@@ -17,7 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@drungrin/paseo-ui-kit": "file:../../workspaces/paseo-sdd/workbench/paseo-ui-kit"
+    "@drungrin/paseo-ui-kit": "^0.1.0"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.18.2",
