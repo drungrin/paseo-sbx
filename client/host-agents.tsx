@@ -9,6 +9,7 @@ import { AgentPicker } from "./agent-picker";
 import { errorMessage, recreatable, startingMix } from "./format";
 import { Actions, Divider, HelperText } from "./frame";
 import { KubernetesPicker, useSandboxKubernetes } from "./host-kubernetes";
+import { useDownloadConfirmation } from "./download-confirmation";
 import { useAgentCredentials, useHostSecrets, useRecreateHost } from "./host-queries";
 import { mountLine } from "../shared/workspace";
 import { MODE_TEXT } from "./workspace-folders";
@@ -32,6 +33,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
   const known = credentials.isError ? "failed" : credentials.data;
   const secrets = useHostSecrets(record.name);
   const recreate = useRecreateHost();
+  const downloads = useDownloadConfirmation();
   const kubernetes = useSandboxKubernetes(record.name, record.kubeAccess);
   const [mix, setMix] = useState<string[]>(() => startingMix(record));
   const [keys, setKeys] = useState<Record<string, string>>({});
@@ -60,16 +62,21 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
   const ready = blocker === null;
   const own = secrets.data?.sandbox ?? [];
 
-  function submit() {
-    if (!ready || recreate.isPending) return;
+  async function submit() {
+    if (!ready || recreate.isPending || downloads.busy) return;
     const typed = typedSecrets(mix, keys, modes);
     const access = accessPayload(mix, known, drafts, record.access);
     setConfirmOpen(false);
+    recreate.reset();
+    // What sbx would download for the new VM, asked first. Declined, nothing changes.
+    const confirmedDownloads = await downloads.confirm({ agents: mix, kubernetes: kubernetes.grant !== null }, "recreate");
+    if (confirmedDownloads === null) return;
     recreate.mutate(
       {
         name: record.name,
         agents: mix,
         kubeAccess: kubernetes.grant,
+        ...(confirmedDownloads.length > 0 ? { confirmedDownloads } : {}),
         ...(typed.length > 0 ? { secrets: typed } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
         ...(profiles.length > 0 ? { profiles } : {}),
@@ -177,6 +184,8 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
       {recreate.error ? (
         <Alert tone="destructive" title="Recreate failed" description={errorMessage(recreate.error)} />
       ) : null}
+      {downloads.error ? <Alert tone="destructive" title="Nothing was changed" description={downloads.error} /> : null}
+      {downloads.dialog}
 
       <Divider />
       {blocker && !recreate.isPending ? <HelperText>{blocker}</HelperText> : null}
@@ -185,8 +194,8 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
           label="Recreate VM…"
           busyLabel="Recreating…"
           variant="primary"
-          disabled={!ready}
-          busy={recreate.isPending}
+          disabled={!ready || downloads.busy}
+          busy={recreate.isPending || downloads.checking}
           onPress={() => setConfirmOpen(true)}
         />
       </Actions>
@@ -198,7 +207,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
         actions={
           <>
             <Button label="Cancel" variant="secondary" onPress={() => setConfirmOpen(false)} />
-            <Button label="Recreate VM" variant="danger" disabled={!ready} onPress={submit} />
+            <Button label="Recreate VM" variant="danger" disabled={!ready} onPress={() => void submit()} />
           </>
         }
       >

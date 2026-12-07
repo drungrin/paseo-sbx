@@ -32,7 +32,7 @@ import {
 } from "../server/hosts/instance";
 import { mountProblems } from "../server/hosts/mounts";
 import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
-import { ensureKubectlKit } from "../server/hosts/kube-kit";
+import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
 import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
@@ -55,7 +55,7 @@ import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner 
 import { HostFronts } from "../server/hosts/kubernetes";
 import type { KubernetesSettings } from "../shared/settings";
 import { bindingsFile } from "../server/hosts/bindings";
-import { catalogAgent, WORKLOAD } from "../shared/catalog";
+import { CATALOG, catalogAgent, WORKLOAD } from "../shared/catalog";
 import { checkBranchName, cloneStaging, inspectSource, isNetworkUrl, listBranches, remoteUrlForVm, saveSandboxCommits } from "../server/hosts/staging";
 
 let root: string;
@@ -1517,6 +1517,8 @@ describe("provisioning", () => {
   let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean; notices: (name: string) => string[] };
   let deps: HostDeps;
   let kubeSettings: KubernetesSettings;
+  /** The image references `sbx df --json` lists as stored: every catalog image unless a test takes one out. */
+  let storedRefs: string[];
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
@@ -1538,6 +1540,7 @@ describe("provisioning", () => {
     guestConfig = null;
     frontKeys = [];
     kubeSettings = { enabled: false, kubeconfig: "/fixture" };
+    storedRefs = [WORKLOAD.ref, ...CATALOG.map((agent) => agent.ref)];
     let nextPort = 41234;
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
@@ -1554,6 +1557,8 @@ describe("provisioning", () => {
         return ok(JSON.stringify({ rules: [{ id: "d", scope: "global", resource_type: "network", decision: "deny", resources: ["**"] }] }));
       }
       if (args[0] === "settings") return ok("false");
+      // As sbx 0.55 names an image pulled by digest: `<repository>@sha256:<digest>`.
+      if (args[0] === "df") return ok(JSON.stringify({ images: storedRefs.map((ref) => ({ id: ref.slice(ref.indexOf("@") + 1), names: [ref.replace(/:[^/:@]+@/, "@")] })) }));
       if (args[0] === "mcp" && args[1] === "ls") return ok(JSON.stringify(["deepwiki", "exa"].map((name) => ({ name, status: "ready" }))));
       if (args[0] === "inspect") {
         const profiles = join(paths.root, "profiles", args[1]);
@@ -1902,7 +1907,7 @@ describe("provisioning", () => {
     });
 
     it("gives only an opted-in sandbox the kubectl kit, its front's key, rule and port", async () => {
-      const created = await createHost(deps, hostsApi, { source: repo, kubeAccess });
+      const created = await createHost(deps, hostsApi, { source: repo, kubeAccess, confirmedDownloads: [KUBECTL.image] });
       const { name, port } = created.record;
       const create = calls.find((args) => args[0] === "create")!;
       expect(create.filter((_, index) => create[index - 1] === "--kit")).toEqual([catalogAgent("claude")!.ref, ensureKubectlKit(paths.root)]);
@@ -1930,7 +1935,9 @@ describe("provisioning", () => {
         if (args[0] === "create") heldAtCreate = reservedPorts(listRecords(paths)).has(41235);
         return args[0] === "ls" ? ok("[]") : base(args, options);
       };
-      const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"] });
+      // Kubernetes kept from the record: its kubectl kit is confirmed again, as sbx may build it again.
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(/Nothing was changed: .*registry\.k8s\.io\/kubectl/);
+      const after = await recreateHost(deps, hostsApi, name, { agents: ["claude"], confirmedDownloads: [KUBECTL.image] });
       expect(after.front).toEqual(front);
       expect(after.kube).toBe(true);
       // While the VM is made again, no other host can take the front's port.
@@ -1948,14 +1955,14 @@ describe("provisioning", () => {
       expect([bare.front, bare.routes]).toEqual([null, []]);
       expect(existsSync(token)).toBe(false);
       kubeSettings = { ...kubeSettings, enabled: true };
-      await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess });
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"], kubeAccess, confirmedDownloads: [KUBECTL.image] });
       expect(existsSync(token)).toBe(true);
       await removeHost(deps, hostsApi, name);
       expect(existsSync(token)).toBe(false);
     });
 
     it("does not grant access to another sandbox of the same repository without opt-in", async () => {
-      await createHost(deps, hostsApi, { source: repo, kubeAccess });
+      await createHost(deps, hostsApi, { source: repo, kubeAccess, confirmedDownloads: [KUBECTL.image] });
       calls.length = 0;
       const created = await createHost(deps, hostsApi, { source: repo });
       expect(created.record.kube).toBe(false);
@@ -1983,6 +1990,29 @@ describe("provisioning", () => {
 
     beforeEach(() => {
       inspectMounts = [{ host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true }];
+    });
+
+    it("makes or recreates no VM that would download a kit not confirmed, and goes on once it is", async () => {
+      storedRefs = storedRefs.filter((ref) => ref !== codex().ref);
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"] })).rejects.toThrow(/^Nothing was created: .*codex-mixin/);
+      // Refused before the record, the staging clone or the VM.
+      expect(listRecords(paths)).toEqual([]);
+      expect(existsSync(paths.stagingDir) ? readdirSync(paths.stagingDir) : []).toEqual([]);
+      expect(calls.some((args) => args[0] === "create")).toBe(false);
+      await createHost(deps, hostsApi, { source: repo, agents: ["claude", "codex"], confirmedDownloads: [codex().ref] });
+      expect(kits()).toEqual([catalogAgent("claude")!.ref, codex().ref]);
+      storedRefs.push(codex().ref);
+
+      // A Recreate that adds an agent whose kit is not stored: refused before anything changes.
+      const name = nameOf();
+      storedRefs = storedRefs.filter((ref) => ref !== catalogAgent("pi")!.ref);
+      deps.run = ((base) => async (args: string[], options?: RunOptions) => (args[0] === "ls" ? ok("[]") : base(args, options)))(deps.run);
+      calls.length = 0;
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["codex", "pi"] })).rejects.toThrow(/^Nothing was changed: .*pi-mixin/);
+      expect(readRecord(paths, name)).toMatchObject({ state: "active", mix: [{ id: "claude" }, { id: "codex" }] });
+      expect(calls.filter((args) => !["version", "settings", "policy", "secret", "skills", "mcp", "df"].includes(args[0]))).toEqual([]);
+      const recreated = await recreateHost(deps, hostsApi, name, { agents: ["codex", "pi"], confirmedDownloads: [catalogAgent("pi")!.ref] });
+      expect(recreated.mix.map((entry) => entry.id)).toEqual(["codex", "pi"]);
     });
 
     it("gives a Codex-only host no gateway, binds the OpenAI key and ChatGPT sign-in, and leaves Codex off without either", async () => {
@@ -2261,7 +2291,7 @@ exec "${realGit}" "$@"
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(existsSync(join(paths.stagingDir, name))).toBe(false);
       expect(readRecord(paths, name)).toBeNull();
-      expect(calls.filter((args) => args[0] !== "policy" && args[0] !== "settings" && args[0] !== "version" && args[0] !== "skills")).toEqual([]);
+      expect(calls.filter((args) => !["policy", "settings", "version", "skills", "df"].includes(args[0]))).toEqual([]);
     } finally {
       process.env.PATH = path;
     }
@@ -2707,7 +2737,7 @@ exec "${realGit}" "$@"
       deps.run = async (args, options) =>
         args[0] === "skills" ? (calls.push(args), ok("skills: experimental output\n")) : run(args, options);
       await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude"] })).rejects.toThrow(/skills library cannot be read.*nothing was changed/);
-      expect(calls.filter((args) => !["version", "skills", "settings", "policy"].includes(args[0]))).toEqual([]);
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "df"].includes(args[0]))).toEqual([]);
       expect(daemons.stop).not.toHaveBeenCalled();
       expect(readRecord(paths, before.name)).toEqual(old);
       deps.run = run;
@@ -2736,7 +2766,7 @@ exec "${realGit}" "$@"
       for (const [profiles, why] of refused) {
         await expect(recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets, profiles })).rejects.toThrow(why);
       }
-      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret", "mcp"].includes(args[0]))).toEqual([]);
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret", "mcp", "df"].includes(args[0]))).toEqual([]);
       // An agent added and not given gets every skill the sandbox has.
       await recreateHost(deps, hostsApi, before.name, { agents: ["claude", "codex"], secrets });
       expect(readRecord(paths, before.name)).toMatchObject({ skills: ["one"], profiles: [{ id: "claude", skills: ["one"], rules: [], mcp: true }, { id: "codex", skills: ["one"], rules: [], mcp: true }], skillsMount: "per-agent" });
@@ -3001,7 +3031,7 @@ exec "${realGit}" "$@"
       await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(
         /own openai secret is not kept on this host \(set before the plugin kept a copy\): give it again, or remove it in its Secrets tab first/,
       );
-      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret"].includes(args[0]))).toEqual([]);
+      expect(calls.filter((args) => !["version", "skills", "settings", "policy", "secret", "df"].includes(args[0]))).toEqual([]);
       expect(daemons.stop).not.toHaveBeenCalled();
       expect(readRecord(paths, name)).toEqual(before);
       mkdirSync(dirname(hostCredentialsFile(paths, name)), { recursive: true });
@@ -3265,7 +3295,7 @@ exec "${realGit}" "$@"
     expect(readRecord(paths, prepared.name)).toBeNull();
     expect(cancelCreation(prepared.name)).toBe(true);
     await expect(creation).rejects.toThrow(/Cancelled/);
-    expect(calls.filter((args) => args[0] !== "settings" && args[0] !== "version" && args[0] !== "skills")).toEqual([]);
+    expect(calls.filter((args) => !["settings", "version", "skills", "df"].includes(args[0]))).toEqual([]);
     secure();
     await starting;
     expect(started).toBe(true);
@@ -3797,6 +3827,7 @@ exec "${realGit}" "$@"
       "hosts.cancel",
       "hosts.branches",
       "hosts.agent-credentials",
+      "hosts.downloads",
       "hosts.list",
       "hosts.reconcile",
       "hosts.start",

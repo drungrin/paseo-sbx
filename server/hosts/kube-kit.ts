@@ -13,6 +13,9 @@ export const KUBECTL = {
   image: "registry.k8s.io/kubectl:v1.36.7@sha256:3f2cf571aa96e47b5df0c4770aef92322e9c6542ca8c3c412a5cb6c108a24ecc",
 } as const;
 
+/** The kit builder sbx 0.55 builds a source kit with (`sbx kit builder status`): it is pulled from Docker Hub on first use. */
+export const KIT_BUILDER = "docker.io/docker/sbx-kit-builder:1";
+
 const NAME = "paseo-sbx-kubectl";
 
 export function kubectlKitFiles(): Record<string, string> {

@@ -6,6 +6,7 @@ import { errorMessage, newerVersions } from "./format";
 import { foldersBlocker, foldersRecreateInput, NO_CHANGE } from "./folders-apply";
 import { Actions, Divider, HelperText, MonoText } from "./frame";
 import { useSandboxKubernetes } from "./host-kubernetes";
+import { useDownloadConfirmation } from "./download-confirmation";
 import { useAgentCredentials, useRecreateHost } from "./host-queries";
 import { mountDrafts, type MountDraft } from "./mount-drafts";
 import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
@@ -30,6 +31,7 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
   const known = credentials.isError ? "failed" : credentials.data;
   const kubernetes = useSandboxKubernetes(record.name, record.kubeAccess);
   const recreate = useRecreateHost();
+  const downloads = useDownloadConfirmation();
   const [extras, setExtras] = useState<MountDraft[]>(() => mountDrafts(record.mounts));
   const [confirmOpen, setConfirmOpen] = useState(false);
   const direct = record.mode === "direct";
@@ -57,14 +59,18 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
     record.workload ? null : "• This old-base host moves to the current base, with Claude.",
     record.skills === null ? "• Skills: the VM gets the library's skills as they are now, as its own (it mounted the whole store)." : null,
   ].filter((line) => line !== null);
-  const ready = blocker === null && !recreate.isPending;
+  const ready = blocker === null && !recreate.isPending && !downloads.busy;
 
-  function apply() {
+  async function apply() {
     setConfirmOpen(false);
     if (!ready) return;
     const input = foldersRecreateInput(record, extras, known, kubernetes.grant);
     if (!input) return;
-    recreate.mutate(input, {
+    recreate.reset();
+    // A Recreate takes this release's kits: what sbx would download for them, asked first.
+    const confirmedDownloads = await downloads.confirm({ agents: input.agents, kubernetes: kubernetes.grant !== null }, "recreate");
+    if (confirmedDownloads === null) return;
+    recreate.mutate({ ...input, ...(confirmedDownloads.length > 0 ? { confirmedDownloads } : {}) }, {
       onSuccess: () => setEdited(false),
     });
   }
@@ -102,6 +108,8 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
       {direct ? <HelperText tone="warning">{DIRECT_RISK}</HelperText> : null}
 
       {recreate.error ? <Alert tone="destructive" title="Applying the folders failed" description={errorMessage(recreate.error)} /> : null}
+      {downloads.error ? <Alert tone="destructive" title="Nothing was changed" description={downloads.error} /> : null}
+      {downloads.dialog}
 
       <Divider />
       <HelperText>
@@ -110,7 +118,7 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
       {blocker && blocker !== NO_CHANGE && !recreate.isPending ? <HelperText tone="warning">{blocker}</HelperText> : null}
       <Actions>
         <Button label="Discard changes" variant="secondary" disabled={recreate.isPending || blocker === NO_CHANGE} onPress={discard} />
-        <Button label="Apply…" busyLabel="Applying…" variant="primary" disabled={!ready} busy={recreate.isPending} onPress={() => setConfirmOpen(true)} />
+        <Button label="Apply…" busyLabel="Applying…" variant="primary" disabled={!ready} busy={recreate.isPending || downloads.checking} onPress={() => setConfirmOpen(true)} />
       </Actions>
 
       <Dialog
@@ -120,7 +128,7 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
         actions={
           <>
             <Button label="Cancel" variant="secondary" onPress={() => setConfirmOpen(false)} />
-            <Button label="Recreate VM" variant="danger" disabled={!ready} onPress={apply} />
+            <Button label="Recreate VM" variant="danger" disabled={!ready} onPress={() => void apply()} />
           </>
         }
       >
