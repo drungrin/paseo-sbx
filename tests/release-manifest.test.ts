@@ -13,7 +13,7 @@ describe("release manifest", () => {
     for (const spec of Object.values(manifest.dependencies ?? {})) expect(spec).toMatch(/^[\^~]?\d+\.\d+\.\d+$/);
   });
 
-  // Fails until package-lock.json is regenerated with the kit from npm: that is the step before merging.
+  // A lockfile that links the kit to a local path, or records another range, cannot be reproduced by `npm ci` in a clone.
   it("the lockfile takes the kit from the registry, with the manifest's range", () => {
     const manifest = read("package.json") as { dependencies: Record<string, string> };
     const lock = read("package-lock.json") as { packages: Record<string, { dependencies?: Record<string, string>; link?: boolean; resolved?: string }> };
