@@ -1,6 +1,6 @@
 {
   "name": "@drungrin/paseo-sbx",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -10,7 +10,14 @@
     "index.server.tsx",
     "client/",
     "server/",
-    "shared/"
+    "shared/",
+    "docs/screenshots/sandbox-skills.png",
+    "docs/screenshots/sandbox-hosts.png",
+    "docs/screenshots/new-sandbox-template.png",
+    "docs/screenshots/sandbox-agents.png",
+    "docs/screenshots/sandbox-mcp.png",
+    "docs/screenshots/templates.png",
+    "docs/screenshots/phone-dark.png"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
