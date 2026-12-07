@@ -117,7 +117,7 @@ export function HostFoldersSection({ record, compact = false }: { record: HostRe
       {blocker && blocker !== NO_CHANGE && !recreate.isPending ? <HelperText tone="warning">{blocker}</HelperText> : null}
       <Actions>
         <Button label="Discard changes" variant="secondary" disabled={recreate.isPending || blocker === NO_CHANGE} onPress={discard} />
-        <Button label="Apply…" busyLabel="Applying…" variant="primary" disabled={!ready} busy={recreate.isPending || downloads.busy} onPress={() => setConfirmOpen(true)} />
+        <Button label="Apply…" busyLabel="Applying…" variant="primary" disabled={!ready} busy={recreate.isPending || downloads.checking} onPress={() => setConfirmOpen(true)} />
       </Actions>
 
       <Dialog

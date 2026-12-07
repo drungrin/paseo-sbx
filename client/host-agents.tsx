@@ -193,8 +193,8 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
           label="Recreate VM…"
           busyLabel="Recreating…"
           variant="primary"
-          disabled={!ready}
-          busy={recreate.isPending || downloads.busy}
+          disabled={!ready || downloads.busy}
+          busy={recreate.isPending || downloads.checking}
           onPress={() => setConfirmOpen(true)}
         />
       </Actions>
