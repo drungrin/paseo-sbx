@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { accessEntrySchema, accessMapSchema, accessModeSchema } from "./access";
 import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
+import { confirmedDownloadsSchema } from "./downloads";
 import { MCP_NAME_PATTERN } from "./mcp";
 import { agentProfileSchema, skillsMountSchema } from "./profiles";
 import { RULE_MAX_BYTES, RULE_NAME_PATTERN } from "./rules";
@@ -293,6 +294,11 @@ export const createHostRpc = defineRpc({
      * is gone refuses the creation, named. Kubernetes: see `kubeAccess`.
      */
     template: z.string().regex(TEMPLATE_ID).optional(),
+    /**
+     * The images the user agreed to download (`hosts.downloads`). The creation is refused, before
+     * anything is made, if it would download one that is not here.
+     */
+    confirmedDownloads: confirmedDownloadsSchema,
   }),
   output: operationViewSchema,
 });
@@ -426,6 +432,8 @@ export const recreateHostRpc = defineRpc({
         }),
       )
       .optional(),
+    /** As in `hosts.create`: refused, before anything changes, if it would download an image not here. */
+    confirmedDownloads: confirmedDownloadsSchema,
   }),
   output: operationViewSchema,
 });

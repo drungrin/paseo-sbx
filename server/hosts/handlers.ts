@@ -62,7 +62,9 @@ import { getOperationRpc } from "../../shared/operations";
 import { profilesOf } from "../../shared/profiles";
 import { agentMcpError, setAgentMcp } from "./agent-mcp";
 import { importRules, readRule, removeRule, rulesLibraryView, rulesSyncError, saveRule, setHostRules } from "./rules";
-import { CATALOG } from "../../shared/catalog";
+import { CATALOG, catalogAgent } from "../../shared/catalog";
+import { hostDownloadsRpc } from "../../shared/downloads";
+import { pendingDownloads } from "./downloads";
 import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
@@ -208,6 +210,10 @@ export function registerHostHandlers(
     }
     return { gateway, gatewayError, global, signIns, globalError, agents: accessAvailability(CATALOG, { present: gateway, error: gatewayError }, signIns) };
   });
+  // What a creation or Recreate with these agents would download, for its confirmation.
+  server.handle(hostDownloadsRpc, async ({ agents, kubernetes }) =>
+    pendingDownloads(deps.run, agents.flatMap((id) => catalogAgent(id) ?? []), kubernetes),
+  );
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
     const records = listRecords(deps.paths);
@@ -242,10 +248,10 @@ export function registerHostHandlers(
     });
   });
   // An operation on the host like Start and Stop: never alongside one of them, or the observer's.
-  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles }, { paseo }) => {
+  server.handle(recreateHostRpc, async ({ name, agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles, confirmedDownloads }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("recreate-host", checkedName(name), async () => {
-      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles });
+      const record = await recreateHost(deps, paseo.hosts, name, { agents, secrets, kubeAccess, access, mounts, mcp, skills, profiles, confirmedDownloads });
       return { name: record.name, serverId: record.serverId, workspaceId: record.workspaceId };
     });
   });

@@ -91,6 +91,7 @@ import { PickList } from "./library-screens";
 import { SaveAsTemplateDialog } from "./template-dialogs";
 import { mountDrafts, mountPayload, mountsInvalid, type MountDraft } from "./mount-drafts";
 import { DIRECT_RISK, ExtraFolders, MODE_TEXT } from "./workspace-folders";
+import { useDownloadConfirmation } from "./download-confirmation";
 
 interface ProjectInfo {
   id: string;
@@ -159,6 +160,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const credentials = useAgentCredentials();
   const known = credentials.isError ? "failed" : credentials.data;
   const create = useCreateHost();
+  const downloads = useDownloadConfirmation();
   const kubernetes = useSandboxKubernetes();
   const records = useHostRecords(create.isPending);
   const branches = useHostBranches(source, true);
@@ -378,9 +380,12 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   /** Every agent's profile as `hosts.create` and `templates.save` take it: explicit, so nothing comes from elsewhere. */
   const profilesPayload = () => shownProfiles.map((profile) => ({ id: profile.id, skills: profile.skills, rules: profile.rules, mcp: profile.mcp }));
 
-  function submit() {
-    if (!ready || source === null || mix === null) return;
+  async function submit() {
+    if (!ready || source === null || mix === null || downloads.busy) return;
     if (effectiveMode === "clone" && base === null) return;
+    // Before anything runs: what sbx would download for it, asked first. Declined, nothing happens.
+    const confirmedDownloads = await downloads.confirm({ agents: mix, kubernetes: Boolean(kubernetes.grant) }, "create");
+    if (confirmedDownloads === null) return;
     const secrets = template ? templateSecrets(typed, missingValues, lacking) : typed;
     const access = accessPayload(mix, known, drafts, recorded);
     const mounts = mountPayload(extras);
@@ -399,6 +404,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         ...(secrets.length > 0 ? { secrets } : {}),
         ...(Object.keys(access).length > 0 ? { access } : {}),
         ...(effectiveMode === "clone" && newBranch.trim() ? { newBranch: newBranch.trim() } : {}),
+        ...(confirmedDownloads.length > 0 ? { confirmedDownloads } : {}),
         ...(template
           ? {
               // From a template, a field left out is the template's: the form says each one. Its
@@ -541,9 +547,9 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       mcpSummary={mcpSummary}
       ready={ready}
       reason={blocker}
-      pending={create.isPending}
+      pending={create.isPending || downloads.checking}
       onConfigureAgent={setConfiguringAgentId}
-      onSubmit={submit}
+      onSubmit={() => void submit()}
     />
   );
 
@@ -1003,6 +1009,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             description={errorMessage(create.error)}
           />
         ) : null}
+        {downloads.error ? <Alert tone="destructive" title="Nothing was created" description={downloads.error} /> : null}
+        {downloads.dialog}
         {remembered ? <Alert tone="warning" title="Choices not saved" description={remembered} /> : null}
         {create.data && create.data.uncommitted > 0 ? (
           <Alert
@@ -1045,8 +1053,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             advancedSummary={advancedSummary}
             ready={ready}
             reason={blocker}
-            pending={create.isPending}
-            onSubmit={submit}
+            pending={create.isPending || downloads.checking}
+            onSubmit={() => void submit()}
           />
           <AgentConfigDrawer
             agent={configuringAgent}

@@ -14,6 +14,7 @@ import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, gue
 import { approveCredentials } from "./bindings";
 import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
 import { pluginRulesOf, type Gateway } from "./gateway";
+import { requireConfirmedDownloads } from "./downloads";
 import { ensureKubectlKit } from "./kube-kit";
 import { CredentialsUnreadable, keptToken, readHostCredentials, removeHostCredentials, writeHostCredentials, type Credentials } from "./credentials";
 import { CLAUDE_GATEWAY_ROUTE, frontRouteUrl, installFront, removeFrontKey, writeFrontKey, type HostFronts, type PreparedKubeAccess } from "./kubernetes";
@@ -86,6 +87,8 @@ export interface CreateHostInput {
   profiles?: ProfileInput[];
   /** The template it is made from, already applied to the rest (`templates.ts`): only recorded. */
   template?: { id: string; name: string };
+  /** The images the user agreed to download (`downloads.ts`); one it would download and is not here refuses the creation. */
+  confirmedDownloads?: string[];
 }
 
 /** Creations running in this process, by sandbox name; Cancel aborts one. */
@@ -597,6 +600,7 @@ export async function createHost(
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
   const access = input.kubeAccess ? await deps.fronts.validateAccess(input.kubeAccess) : null;
   await requireSbxVersion(deps.run);
+  await requireConfirmedDownloads(deps.run, mix, access !== null, input.confirmedDownloads, "Nothing was created");
   // Each creation gets a new name (random suffix): two of the same repository, on the same branch
   // or not, are two sandboxes, by design.
   const controller = new AbortController();
@@ -853,6 +857,8 @@ export interface RecreateHostInput {
   skills?: string[];
   /** Some agents' profiles from now on: their `skills`, `rules` and `mcp`, or `like` another agent's as recorded (`recreatedProfiles`). */
   profiles?: { id: string; skills?: string[]; rules?: string[]; mcp?: boolean; like?: string }[];
+  /** As at creation: refused before anything changes if it would download an image not here. */
+  confirmedDownloads?: string[];
 }
 
 /**
@@ -960,6 +966,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
   const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
   await requireSbxVersion(deps.run);
+  await requireConfirmedDownloads(deps.run, mix, access !== null, input.confirmedDownloads, "Nothing was changed");
   await instanceReady();
   await ensureInstance(deps.run);
   const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
