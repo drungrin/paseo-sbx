@@ -91,7 +91,9 @@ A second sidebar item, for every sandbox host of this daemon, in five tabs: **Sa
 paseo plugin install npm:@drungrin/paseo-sbx
 ```
 
-Releases are published on npm. To follow `main`, install from GitHub with `paseo plugin install github:drungrin/paseo-sbx`; Paseo supplies the modules the plugin imports, so it needs no build step. To run a checkout you change, install its directory: `paseo plugin install /path/to/paseo-sbx`.
+Releases are published on npm. Paseo installs the plugin's one dependency, [`@drungrin/paseo-ui-kit`](https://www.npmjs.com/package/@drungrin/paseo-ui-kit), and supplies the other modules it imports, so it needs no build step. To follow `main` or run a checkout you change, clone it, run `npm ci` in it, and install its directory: `paseo plugin install /path/to/paseo-sbx`.
+
+The plugin's screens follow whatever theme Paseo shows. The Parchment Light and Parchment Dark themes, which earlier releases registered, are now their own plugin: `paseo plugin install npm:@drungrin/paseo-theme-parchment` (optional).
 
 Then:
 
