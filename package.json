@@ -1,8 +1,9 @@
 {
   "name": "@drungrin/paseo-sbx",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "files": [
     "paseo-plugin.json",
+    "npm-shrinkwrap.json",
     "OVERVIEW.md",
     "index.client.ts",
     "index.client.tsx",

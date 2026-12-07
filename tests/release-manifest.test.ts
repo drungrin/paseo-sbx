@@ -13,14 +13,31 @@ describe("release manifest", () => {
     for (const spec of Object.values(manifest.dependencies ?? {})) expect(spec).toMatch(/^[\^~]?\d+\.\d+\.\d+$/);
   });
 
-  // A lockfile that links the kit to a local path, or records another range, cannot be reproduced by `npm ci` in a clone.
-  it("the lockfile takes the kit from the registry, with the manifest's range", () => {
+  // The directory requires a published lock of the runtime tree (paseo.sh/docs/plugins/publishing):
+  // npm installs a package's own `npm-shrinkwrap.json`, never its `package-lock.json`.
+  it("ships an npm-shrinkwrap.json, the only lockfile, matching the manifest", () => {
+    const manifest = read("package.json") as { version: string; files: string[] };
+    const lock = read("npm-shrinkwrap.json") as { version: string; packages: Record<string, { version?: string }> };
+    expect(existsSync(join(root, "package-lock.json"))).toBe(false);
+    expect(manifest.files).toContain("npm-shrinkwrap.json");
+    expect(lock.version).toBe(manifest.version);
+    expect(lock.packages[""]?.version).toBe(manifest.version);
+  });
+
+  // A lock that links the kit (or its theme) to a local path, or records another range, cannot be reproduced by an install from npm.
+  it("the shrinkwrap takes the kit and its theme from the registry, with integrity and the manifest's range", () => {
     const manifest = read("package.json") as { dependencies: Record<string, string> };
-    const lock = read("package-lock.json") as { packages: Record<string, { dependencies?: Record<string, string>; link?: boolean; resolved?: string }> };
+    const lock = read("npm-shrinkwrap.json") as {
+      packages: Record<string, { dependencies?: Record<string, string>; link?: boolean; resolved?: string; integrity?: string; dev?: boolean }>;
+    };
     expect(lock.packages[""]?.dependencies?.["@drungrin/paseo-ui-kit"]).toBe(manifest.dependencies["@drungrin/paseo-ui-kit"]);
-    const kit = lock.packages["node_modules/@drungrin/paseo-ui-kit"];
-    expect(kit?.link).toBeUndefined();
-    expect(kit?.resolved).toMatch(/^https:\/\/registry\.npmjs\.org\//);
+    for (const name of ["@drungrin/paseo-ui-kit", "@drungrin/paseo-theme-parchment"]) {
+      const entry = lock.packages[`node_modules/${name}`];
+      expect(entry?.link, name).toBeUndefined();
+      expect(entry?.dev, name).toBeUndefined();
+      expect(entry?.resolved?.startsWith(`https://registry.npmjs.org/${name}/-/`), `${name}: ${entry?.resolved}`).toBe(true);
+      expect(entry?.integrity, name).toMatch(/^sha512-/);
+    }
   });
 
   // The plugin listing shows the manifest's media from the installed package: each one must ship in it.
