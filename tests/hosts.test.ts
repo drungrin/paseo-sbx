@@ -33,7 +33,7 @@ import {
 import { mountProblems } from "../server/hosts/mounts";
 import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
-import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
+import { findPaseoInstall, syncPaseoRuntime, type PaseoInstall } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import {
@@ -1429,27 +1429,50 @@ describe("B", () => {
 });
 
 describe("Paseo install", () => {
-  function fakeInstall(dir: string, version: string): string {
+  /** A node prefix at `dir`, with the CLI in it or, given `prefix`, in that separate npm prefix. */
+  function fakeInstall(dir: string, version: string, prefix: string = dir): PaseoInstall {
     mkdirSync(join(dir, "bin"), { recursive: true });
     writeFileSync(join(dir, "bin", "node"), `node for ${version}`, { mode: 0o755 });
-    const cli = join(dir, "lib", "node_modules", "@getpaseo", "cli");
+    const cli = join(prefix, "lib", "node_modules", "@getpaseo", "cli");
     mkdirSync(join(cli, "bin"), { recursive: true });
     writeFileSync(join(cli, "bin", "paseo"), version, { mode: 0o755 });
-    writeFileSync(join(cli, "package.json"), JSON.stringify({ version }));
+    writeFileSync(join(cli, "package.json"), JSON.stringify({ name: "@getpaseo/cli", version }));
     writeFileSync(join(cli, `only-in-${version}`), "");
-    return dir;
+    return { node: join(dir, "bin", "node"), cli };
   }
 
-  it("finds the install next to node", () => {
+  it("finds the CLI next to node", () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    expect(findPaseoInstall(join(install, "bin", "node"))).toBe(install);
-    expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
+    expect(findPaseoInstall(install.node, undefined)).toEqual(install);
+    // A node with no CLI beside it, such as the desktop app's bundled runtime.
+    mkdirSync(join(root, "bundled", "bin"), { recursive: true });
+    writeFileSync(join(root, "bundled", "bin", "node"), "");
+    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), undefined)).toThrow(/no Paseo CLI install/);
+  });
+
+  it("finds the CLI the daemon runs from in an npm prefix apart from node's", () => {
+    // A system node with `npm config prefix ~/.npm-global`: the plugin process runs a script inside the CLI.
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    const server = join(install.cli, "node_modules", "@getpaseo", "server");
+    mkdirSync(join(server, "dist"), { recursive: true });
+    writeFileSync(join(server, "package.json"), JSON.stringify({ name: "@getpaseo/server" }));
+    writeFileSync(join(server, "dist", "plugin-process.js"), "");
+    expect(findPaseoInstall(install.node, join(server, "dist", "plugin-process.js"))).toEqual(install);
+    // A script outside any CLI falls back to node's prefix, which has none here.
+    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"))).toThrow(/no Paseo CLI install/);
+  });
+
+  it("copies a CLI from an npm prefix apart from node's", async () => {
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("node for 0.19.0");
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
   });
 
   it("refreshes the copy when only the node binary changed", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     await syncPaseoRuntime(paths, install);
-    writeFileSync(join(install, "bin", "node"), "a rebuilt node, longer than before", { mode: 0o755 });
+    writeFileSync(install.node, "a rebuilt node, longer than before", { mode: 0o755 });
     expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
   });
@@ -1484,7 +1507,7 @@ describe("Paseo install", () => {
 
     // A node switch: the old prefix is gone, the copy follows the new one.
     const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
-    rmSync(first, { recursive: true });
+    rmSync(join(root, "node", "24.20.0"), { recursive: true });
     expect((await syncPaseoRuntime(paths, second)).changed).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
     const cli = join(paths.paseoRuntime, "lib", "node_modules", "@getpaseo", "cli");
@@ -1522,11 +1545,12 @@ describe("provisioning", () => {
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
-    const install = join(root, "install");
-    mkdirSync(join(install, "bin"), { recursive: true });
-    writeFileSync(join(install, "bin", "node"), "");
-    mkdirSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
-    writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
+    const prefix = join(root, "install");
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+    writeFileSync(join(prefix, "bin", "node"), "");
+    mkdirSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
+    writeFileSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
+    const install: PaseoInstall = { node: join(prefix, "bin", "node"), cli: join(prefix, "lib", "node_modules", "@getpaseo", "cli") };
     calls = [];
     inspectMounts = [];
     skillsMounted = true;

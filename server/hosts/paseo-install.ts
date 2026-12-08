@@ -15,23 +15,59 @@ import {
 import { dirname, join } from "node:path";
 import type { HostPaths } from "./paths";
 
-/** Relative to the install root: what B runs. */
+/** Relative to the copy: what B runs. */
 export const PASEO_CLI = join("lib", "node_modules", "@getpaseo", "cli", "bin", "paseo");
 
+/** This daemon's Paseo install: the node binary that runs it and the `@getpaseo/cli` package it runs from. */
+export interface PaseoInstall {
+  node: string;
+  cli: string;
+}
+
 /**
- * This daemon's Paseo install: the node prefix whose `bin/node` runs it and that holds
- * `@getpaseo/cli`, copied into `paths.paseoRuntime` (`syncPaseoRuntime`), which every VM mounts
- * read-only. A daemon run by the desktop app's bundled runtime has no such prefix; it needs
- * `npm install -g @getpaseo/cli`.
+ * This daemon's Paseo install, copied into `paths.paseoRuntime` (`syncPaseoRuntime`), which every VM
+ * mounts read-only. The node binary is the one running this process. The CLI is the `@getpaseo/cli`
+ * package that holds the script this process runs (the daemon's plugin process lives inside it), so
+ * an npm prefix apart from node's (a system `/usr/bin/node` with `npm config prefix ~/.npm-global`)
+ * works too; failing that, the CLI next to node. A daemon run by the desktop app's bundled runtime
+ * has neither; it needs `npm install -g @getpaseo/cli`.
  */
-export function findPaseoInstall(execPath: string = process.execPath): string {
-  const root = dirname(dirname(realpathSync(execPath)));
-  if (!existsSync(join(root, "bin", "node")) || !existsSync(join(root, PASEO_CLI))) {
+export function findPaseoInstall(execPath: string = process.execPath, entry: string | undefined = process.argv[1]): PaseoInstall {
+  const node = realpathSync(execPath);
+  const cli = (entry && cliAbove(entry)) ?? cliPackage(join(dirname(dirname(node)), "lib", "node_modules", "@getpaseo", "cli"));
+  if (!cli) {
     throw new Error(
-      `no Paseo CLI install next to ${execPath}: sandbox hosts run the daemon's own install, which needs @getpaseo/cli installed with npm for this node`,
+      `no Paseo CLI install found for ${execPath}: sandbox hosts run the daemon's own install, which needs the daemon started from @getpaseo/cli installed with npm`,
     );
   }
-  return root;
+  return { node, cli };
+}
+
+/** The `@getpaseo/cli` package folder holding `path`, if any. */
+function cliAbove(path: string): string | null {
+  let dir: string;
+  try {
+    dir = dirname(realpathSync(path));
+  } catch {
+    return null;
+  }
+  for (;;) {
+    const found = cliPackage(dir);
+    if (found) return found;
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/** `dir` when it is the `@getpaseo/cli` package with its `bin/paseo`. */
+function cliPackage(dir: string): string | null {
+  try {
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: string };
+    return pkg.name === "@getpaseo/cli" && existsSync(join(dir, "bin", "paseo")) ? dir : null;
+  } catch {
+    return null;
+  }
 }
 
 interface RuntimeStamp {
@@ -40,12 +76,10 @@ interface RuntimeStamp {
   node: string;
 }
 
-function stampOf(installRoot: string): RuntimeStamp {
-  const pkg = JSON.parse(readFileSync(join(installRoot, "lib", "node_modules", "@getpaseo", "cli", "package.json"), "utf8")) as {
-    version?: string;
-  };
-  const node = statSync(join(installRoot, "bin", "node"));
-  return { source: installRoot, cli: pkg.version ?? "unknown", node: `${node.size}:${Math.round(node.mtimeMs)}` };
+function stampOf(install: PaseoInstall): RuntimeStamp {
+  const pkg = JSON.parse(readFileSync(join(install.cli, "package.json"), "utf8")) as { version?: string };
+  const node = statSync(install.node);
+  return { source: `${install.node}:${install.cli}`, cli: pkg.version ?? "unknown", node: `${node.size}:${Math.round(node.mtimeMs)}` };
 }
 
 /**
@@ -56,9 +90,9 @@ function stampOf(installRoot: string): RuntimeStamp {
  * install changes (path, Paseo version or node binary), by swapping its folders inside the
  * directory, so every VM sees the new version the next time B starts. Returns the directory.
  */
-export function syncPaseoRuntime(paths: HostPaths, installRoot: string): Promise<{ dir: string; changed: boolean }> {
+export function syncPaseoRuntime(paths: HostPaths, install: PaseoInstall): Promise<{ dir: string; changed: boolean }> {
   // One sync at a time: plugin start and a creation may both find the copy out of date.
-  const run = syncing.then(() => syncNow(paths, installRoot));
+  const run = syncing.then(() => syncNow(paths, install));
   syncing = run.then(
     () => undefined,
     () => undefined,
@@ -68,13 +102,13 @@ export function syncPaseoRuntime(paths: HostPaths, installRoot: string): Promise
 
 let syncing: Promise<void> = Promise.resolve();
 
-async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: string; changed: boolean }> {
+async function syncNow(paths: HostPaths, install: PaseoInstall): Promise<{ dir: string; changed: boolean }> {
   const dir = paths.paseoRuntime;
   mkdirSync(dirname(dir), { recursive: true });
   // The first layout was a link to the install.
   if (lstatExists(dir) && lstatSync(dir).isSymbolicLink()) unlinkSync(dir);
   mkdirSync(dir, { recursive: true });
-  const stamp = stampOf(installRoot);
+  const stamp = stampOf(install);
   const stampFile = join(dir, ".stamp.json");
   const current = existsSync(stampFile) ? readFileSync(stampFile, "utf8") : null;
   if (current === JSON.stringify(stamp)) return { dir, changed: false };
@@ -85,7 +119,7 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
   }
   const next = join(dir, `.next-${process.pid}`);
   try {
-    await copyInto(installRoot, next, dir);
+    await copyInto(install, next, dir);
   } finally {
     await rm(next, { recursive: true, force: true });
   }
@@ -96,11 +130,11 @@ async function syncNow(paths: HostPaths, installRoot: string): Promise<{ dir: st
 }
 
 /** Copies the install into `next`, then swaps its folders into `dir`. */
-async function copyInto(installRoot: string, next: string, dir: string): Promise<void> {
+async function copyInto(install: PaseoInstall, next: string, dir: string): Promise<void> {
   mkdirSync(join(next, "bin"), { recursive: true });
-  await cp(join(installRoot, "bin", "node"), join(next, "bin", "node"), { preserveTimestamps: true });
+  await cp(install.node, join(next, "bin", "node"), { preserveTimestamps: true });
   symlinkSync(join("..", PASEO_CLI), join(next, "bin", "paseo"));
-  await cp(join(installRoot, "lib", "node_modules", "@getpaseo", "cli"), join(next, "lib", "node_modules", "@getpaseo", "cli"), {
+  await cp(install.cli, join(next, "lib", "node_modules", "@getpaseo", "cli"), {
     recursive: true,
     verbatimSymlinks: true,
     preserveTimestamps: true,

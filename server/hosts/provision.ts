@@ -27,7 +27,7 @@ import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
-import { syncPaseoRuntime } from "./paseo-install";
+import { syncPaseoRuntime, type PaseoInstall } from "./paseo-install";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
@@ -42,7 +42,7 @@ export interface HostDeps {
   run: SbxRunner;
   daemons: HostDaemons;
   /** Root of this daemon's Paseo install (throws when there is none to mount). */
-  paseoInstall: () => string;
+  paseoInstall: () => PaseoInstall;
   readGateway: () => Gateway | null;
   freePort: () => Promise<number>;
   waitHealthy: (port: number) => Promise<void>;
