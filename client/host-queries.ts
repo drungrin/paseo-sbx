@@ -19,6 +19,7 @@ import {
   hostBranchesRpc,
   hostDetailsRpc,
   editTemplateRpc,
+  fetchWorkCommitsRpc,
   hostMcpRpc,
   hostNetworkRpc,
   hostSecretsRpc,
@@ -55,6 +56,7 @@ import {
   updateSkillsRpc,
 } from "../shared/hosts";
 import { getOperationRpc, type OperationView } from "../shared/operations";
+import { listProjectsRpc, removeProjectRpc, saveProjectRpc } from "../shared/projects";
 import { sandboxSettings, type SandboxSettings } from "../shared/settings";
 
 /** Waits for an operation that came back as running, polling `operation.get`. */
@@ -217,6 +219,50 @@ export function useRemoveHost() {
   return useMutation({
     mutationFn: async (name: string) => awaitOperation(await remove({ name })),
     onSettled: () => invalidateHost(client),
+  });
+}
+
+/** One repository's result of Fetch commits: the VM's branches now in its mirror, and the command that brings them into the user's repository. */
+export interface FetchedWorkRepo {
+  name: string;
+  mirror: string;
+  branches: string[];
+  command: string;
+}
+
+/** Work mode: Fetch commits (every repository's VM branches into its mirror); waits for it. */
+export function useFetchWorkCommits() {
+  const fetchCommits = useRpc(fetchWorkCommitsRpc);
+  const awaitOperation = useAwaitOperation();
+  return useMutation({
+    mutationFn: async (name: string) => {
+      const result = (await awaitOperation(await fetchCommits({ name }))) as { repos?: FetchedWorkRepo[] } | null;
+      return result?.repos ?? [];
+    },
+  });
+}
+
+/** The projects (`projects.list`), with the project files that cannot be read. */
+export function useWorkProjects() {
+  const list = useRpc(listProjectsRpc);
+  return useQuery({ queryKey: ["work-projects"], queryFn: () => list({}) });
+}
+
+export function useSaveWorkProject() {
+  const save = useRpc(saveProjectRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof save>[0]) => save(input),
+    onSettled: () => client.invalidateQueries({ queryKey: ["work-projects"] }),
+  });
+}
+
+export function useRemoveWorkProject() {
+  const remove = useRpc(removeProjectRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => remove({ id }),
+    onSettled: () => client.invalidateQueries({ queryKey: ["work-projects"] }),
   });
 }
 

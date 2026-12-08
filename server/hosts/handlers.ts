@@ -69,7 +69,7 @@ import { pendingDownloads } from "./downloads";
 import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
 import { listProjectsRpc, removeProjectRpc, saveProjectRpc } from "../../shared/projects";
-import { listProjects, removeProject, saveProject } from "./projects";
+import { readProjects, removeProject, saveProject } from "./projects";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
 import { pluginRulesOf } from "./gateway";
 import { applyRepositoryRules, blockedDestinations, hostRules, checkAccess, listSandboxRules, rulesApplyError } from "./network";
@@ -388,7 +388,7 @@ export function registerHostHandlers(
   server.handle(saveTemplateRpc, async (input) => ({ template: await saveTemplate(deps, input) }));
   server.handle(editTemplateRpc, async (input) => ({ template: await editTemplate(deps, input) }));
   server.handle(removeTemplateRpc, async ({ id }) => ({ removed: deleteTemplate(deps.paths, id) }));
-  server.handle(listProjectsRpc, async () => ({ projects: listProjects(deps.paths) }));
+  server.handle(listProjectsRpc, async () => readProjects(deps.paths));
   server.handle(saveProjectRpc, async (input) => ({ project: await saveProject(deps.paths, input) }));
   server.handle(removeProjectRpc, async ({ id }) => ({ removed: removeProject(deps.paths, id) }));
   // In the host's operation queue: never alongside its Start, Stop, Recreate or Remove.

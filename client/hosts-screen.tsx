@@ -18,7 +18,7 @@ import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { CANCELLING, CAPTURING_COMMITS, type HostDetails, type HostRecord, type ListedHost } from "../shared/hosts";
-import { hostTitle, mountLine } from "../shared/workspace";
+import { GUEST_WORKSPACES, hostTitle, mountLine } from "../shared/workspace";
 import { lostSignIns } from "./agent-credentials";
 import { DockerSignInSection } from "./docker-signin";
 import { errorMessage, formatMiB, formatSize, frontRoutesLine, hostAgentsLine, newerVersions, sandboxStatus } from "./format";
@@ -40,13 +40,16 @@ import {
   useStopHost,
   useTemplates,
   useUnpublishHostPort,
+  useWorkProjects,
 } from "./host-queries";
 import { HostSecretsSection } from "./host-secrets";
 import { HostRulesSection } from "./host-rules";
 import { rulesUnion } from "../shared/profiles";
 import { HostSkillsSection } from "./host-skills";
+import { WorkRepositories } from "./host-work";
 import { hostRowLine } from "./library";
 import { RulesLibrarySection, SkillsLibrarySection, TemplatesSection } from "./library-screens";
+import { ProjectsSection } from "./projects-section";
 import { TurnIntoTemplateDialog } from "./template-dialogs";
 import { MODE_TEXT } from "./workspace-folders";
 
@@ -159,7 +162,9 @@ export function InProgressSection({
         <HelperText>
           {removing?.mode === "direct"
             ? "This deletes the VM and its agents. Your folder and the additional folders stay on this host, untouched."
-            : removing?.recreating
+            : removing?.mode === "work"
+              ? "This deletes the VM, its agents, its work folder and the plugin's copies of its repositories: commits not fetched into your repositories are lost. Your repositories and the additional folders stay on this host, untouched."
+              : removing?.recreating
               ? removing.step === CAPTURING_COMMITS
                 ? "This deletes the VM and its captured commits in the staging clone."
                 : "This deletes the VM, its agents, and its commits in the staging clone."
@@ -173,7 +178,7 @@ export function InProgressSection({
 type DetailTab = "ports" | "agents" | "folders" | "network" | "kubernetes" | "skills" | "rules" | "mcp" | "secrets";
 
 /** Sandbox hosts' top-level tabs: the sandboxes, and what new ones start from and choose. */
-type ScreenTab = "sandboxes" | "templates" | "skills" | "rules" | "mcp";
+type ScreenTab = "sandboxes" | "templates" | "projects" | "skills" | "rules" | "mcp";
 
 const LOOPBACK = new Set(["", "127.0.0.1"]);
 
@@ -509,7 +514,11 @@ function HostDetailView({
             Workspace
           </Text>
           <Text selectable style={{ color: tokens.foreground, fontSize: 13, lineHeight: 19 }}>
-            {record.mode === "direct" ? `${MODE_TEXT.direct.short} · ${record.source}` : `${MODE_TEXT.clone.short} · staging clone at ${record.staging ?? "—"}`}
+            {record.mode === "direct"
+              ? `${MODE_TEXT.direct.short} · ${record.source}`
+              : record.mode === "work"
+                ? `${MODE_TEXT.work.short}${record.project ? ` · ${record.project.name}` : ""} · opens ${GUEST_WORKSPACES}/${record.openRepo ?? "—"}`
+                : `${MODE_TEXT.clone.short} · staging clone at ${record.staging ?? "—"}`}
           </Text>
           {record.mounts.length > 0 ? (
             <View accessibilityLabel="Additional folders" style={{ gap: 2 }}>
@@ -604,7 +613,8 @@ function HostDetailView({
             <MonoText muted>{`Sandbox: ${record.name}`}</MonoText>
             <MonoText muted>{`Image: ${data?.image ?? "—"}`}</MonoText>
             <MonoText muted>{`Paseo daemon: 127.0.0.1:${record.port}`}</MonoText>
-            <MonoText muted>{`${record.mode === "direct" ? "Folder" : "Repository"}: ${record.source}`}</MonoText>
+            <MonoText muted>{`${record.mode === "direct" ? "Folder" : record.mode === "work" ? "Repository opened" : "Repository"}: ${record.source}`}</MonoText>
+            {record.workFolder ? <MonoText muted>{`Work folder: ${record.workFolder}`}</MonoText> : null}
             {record.staging ? <MonoText muted>{`Staging clone: ${record.staging}`}</MonoText> : null}
             {record.gitDir ? <MonoText muted>{`Git folder (mounted): ${record.gitDir}`}</MonoText> : null}
           </View>
@@ -618,7 +628,7 @@ function HostDetailView({
         tabs={[
           { value: "ports", label: "Ports", badge: publishedCount > 0 ? String(publishedCount) : undefined },
           { value: "agents", label: "Agents", badge: newerVersions(record) ? "Update" : undefined },
-          { value: "folders", label: "Folders", badge: String(record.mounts.length) },
+          { value: "folders", label: "Folders", badge: String(record.mounts.length + (record.project?.repos.length ?? 0)) },
           { value: "network", label: "Network", badge: blockedCount > 0 ? `${blockedCount} blocked` : undefined },
           { value: "kubernetes", label: "Kubernetes", badge: record.kubeAccess ? "On" : undefined },
           { value: "skills", label: "Skills", badge: record.skills === null ? "All" : String(record.skills.length) },
@@ -659,6 +669,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
   const [removing, setRemoving] = useState<ListedHost | null>(null);
   const [section, setSection] = useState<ScreenTab>("sandboxes");
   const templateCount = templates.data?.templates.length;
+  const projectCount = useWorkProjects().data?.projects.length;
 
   const hosts = records.data?.hosts ?? [];
   const listed = hosts
@@ -684,7 +695,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
       description="Manage isolated Docker Sandboxes VMs (ports, agents, network rules, skills, rules, MCP servers, secrets), the templates new ones start from, the skills and rules libraries and the MCP servers."
       notes={[
         "Stop preserves everything and frees the VM's memory; an idle host without agents stops automatically after the keep-alive timeout in plugin settings.",
-        "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there). A direct host's folder and every host's additional folders stay untouched.",
+        "Remove deletes the VM, its agents and history; in clone mode also the staging clone (fetch its commits first with `git fetch sandbox-<sandbox>` there), in work-folder mode its work folder and repository copies (Fetch commits first, under its Folders tab). A direct host's folder, a project's repositories and every host's additional folders stay untouched.",
         "Published ports expose VM web apps on 127.0.0.1 only and are remembered across restarts.",
         "Recreate (under a host's Agents tab) rebuilds the VM with updated agents, keeping its name, port, workspace mode and folders; in clone mode also its branch and the commits in the staging clone. A host's Folders tab changes its additional folders the same way (Apply recreates the VM, keeping everything else).",
         "Templates, the skills and rules libraries and the MCP servers belong to every sandbox host; each sandbox chooses, live in its Details, its MCP servers and each agent's skills, rules and MCP on or off.",
@@ -701,6 +712,7 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         tabs={[
           { value: "sandboxes", label: "Sandboxes", badge: listed.length > 0 ? String(listed.length) : undefined },
           { value: "templates", label: "Templates", badge: templateCount ? String(templateCount) : undefined },
+          { value: "projects", label: "Projects", badge: projectCount ? String(projectCount) : undefined },
           { value: "skills", label: "Skills" },
           { value: "rules", label: "Rules" },
           { value: "mcp", label: "MCP servers" },
@@ -709,6 +721,8 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
 
       {section === "templates" ? (
         <TemplatesSection hosts={listed} />
+      ) : section === "projects" ? (
+        <ProjectsSection hosts={listed} />
       ) : section === "skills" ? (
         <SkillsLibrarySection />
       ) : section === "rules" ? (
@@ -864,8 +878,12 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
         <HelperText>
           {removing?.mode === "direct"
             ? "This permanently deletes the VM, its agents and chat history. Your folder and the additional folders stay on this host, untouched."
-            : "This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first. The additional folders stay on this host, untouched."}
+            : removing?.mode === "work"
+              ? "This permanently deletes the VM, its agents and chat history, its work folder and the plugin's copies of its repositories: commits not pushed or fetched into your repositories are lost. Fetch commits first and run each command in its repository. Your repositories and the additional folders stay on this host, untouched."
+              : "This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first. The additional folders stay on this host, untouched."}
         </HelperText>
+        {/* The live record (a Start in the dialog shows), the one clicked once it has left the list. */}
+        {removing?.mode === "work" ? <WorkRepositories record={hosts.find((host) => host.name === removing.name) ?? removing} compact /> : null}
       </Dialog>
     </Frame>
   );

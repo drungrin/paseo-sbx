@@ -43,6 +43,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
   /** How each agent added here starts (its skills, rules and MCP); absent: everything the sandbox has. */
   const [starting, setStarting] = useState<Record<string, StartingChoice>>({});
   const direct = record.mode === "direct";
+  const work = record.mode === "work";
   const recordedMix = startingMix(record);
   const added = mix.filter((id) => !recordedMix.includes(id));
   const removed = recordedMix.filter((id) => !mix.includes(id));
@@ -96,7 +97,9 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
       <HelperText>
         {direct
           ? "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions, over the same folder, keeping this host's name, port and additional folders."
-          : "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions while keeping this host's name, port, branch, staging clone and additional folders."}
+          : work
+            ? "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions, over the same work folder (its repositories, fixed for this sandbox, as they are), keeping this host's name, port and additional folders."
+            : "Agents are baked into the VM at creation. Recreate rebuilds the VM with the agents selected below at the current release versions while keeping this host's name, port, branch, staging clone and additional folders."}
       </HelperText>
       <HelperText>{`Workspace mode: ${MODE_TEXT[record.mode].short} (fixed for this sandbox; create a new one to change it).`}</HelperText>
 
@@ -219,7 +222,9 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
               {[
                 direct
                   ? "• Anything inside the VM outside your folder and the additional folders (installed packages, files in the VM's home)."
-                  : "• Uncommitted changes inside the VM (existing commits are captured into the staging clone first).",
+                  : work
+                    ? "• Anything inside the VM outside /workspaces and the additional folders (installed packages, files in the VM's home)."
+                    : "• Uncommitted changes inside the VM (existing commits are captured into the staging clone first).",
                 "• Agents and chat history inside this sandbox.",
                 own.length > 0
                   ? `• Sandbox-only secrets: ${own.join(", ")}.${ownAdvice(own, mix, modes)}`
@@ -233,7 +238,7 @@ export function HostAgentsSection({ record, onFolders }: { record: HostRecord; o
           <View style={{ gap: 4 }}>
             <Text style={{ color: tokens.tones.success.text, fontSize: 13, fontWeight: "600" }}>What is kept & restored</Text>
             <HelperText>
-              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, its own MCP servers, each agent's skills, rules and MCP${record.skillsMount === "shared" ? " (each agent then gets its own skills folder, starting from the shared skills)" : ""}, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
+              {`${direct ? "Your folder and the additional folders (on this host, mounted again)" : work ? "The work folder with its repositories, commits and uncommitted changes, the additional folders (on this host, mounted again)" : "Committed work in the staging clone, the additional folders (on this host, mounted again)"}, published loopback ports, its own MCP servers, each agent's skills, rules and MCP${record.skillsMount === "shared" ? " (each agent then gets its own skills folder, starting from the shared skills)" : ""}, network rules, the Host gateway (when Claude is selected), and endpoint tokens kept on this host for an unchanged URL.`}
             </HelperText>
           </View>
         </View>

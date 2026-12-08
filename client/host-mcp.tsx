@@ -28,13 +28,14 @@ import { mcpUsers, usersLine } from "./library";
 
 /**
  * A sandbox host's MCP servers: what it is to have against what its gateway has loaded, changed live
- * with a switch per registered server (its repository's next sandboxes start with the same choice);
+ * with a switch per registered server (its repository's next sandboxes start with the same choice; not a work-folder sandbox's);
  * and, per agent, whether it gets them at all (`AgentMcpSection`).
  * The registry itself (register, sign-in commands, remove) is the MCP servers tab of Sandbox hosts.
  */
 export function HostMcpSection({ record, onManage }: { record: ListedHost; onManage?(): void }) {
   const mcp = useHostMcp(record.name);
-  const set = useSetHostMcp(record.name, mcp.data?.wanted, record.repository);
+  // A work-folder sandbox is no one repository's: its choice is not kept as a repository's next one.
+  const set = useSetHostMcp(record.name, mcp.data?.wanted, record.mode === "work" ? null : record.repository);
 
   const on = mcp.data?.wanted ?? [];
   const pending = set.isPending || !mcp.data;
@@ -87,8 +88,9 @@ export function HostMcpSection({ record, onManage }: { record: ListedHost; onMan
         <Card>
           <HelperText>
             Agents reach MCP servers through sbx's host gateway so credentials stay out of the VM. A switch applies to this sandbox at once,
-            running or stopped; new sandboxes of {record.repository ? repositoryRoot(record.repository) : record.source} start with the same
-            choice. Wanted is the switch; loaded is what its gateway has now.
+            running or stopped
+            {record.mode === "work" ? "" : `; new sandboxes of ${record.repository ? repositoryRoot(record.repository) : record.source} start with the same choice`}. Wanted
+            is the switch; loaded is what its gateway has now.
           </HelperText>
 
           {mcp.data?.listed && servers.length === 0 && missing.length === 0 ? (

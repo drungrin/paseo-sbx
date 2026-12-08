@@ -27,14 +27,20 @@ export function agentNames(record: Pick<HostRecord, "workload" | "mix">): string
 }
 
 /**
- * A host's row in the Sandboxes list, after its state: mode, agents, the template it came from, and
+ * A host's row in the Sandboxes list, after its state: mode (a work-folder host's with its project), agents, the template it came from, and
  * how many extra folders, skills, rules (when any) and MCP servers it has ("all library skills" for a host from before
  * per-sandbox skills).
  */
-export function hostRowLine(record: Pick<HostRecord, "mode" | "workload" | "mix" | "template" | "mounts" | "skills" | "mcp"> & { profiles?: HostRecord["profiles"] }): string {
+export function hostRowLine(
+  record: Pick<HostRecord, "mode" | "workload" | "mix" | "template" | "mounts" | "skills" | "mcp"> & { profiles?: HostRecord["profiles"]; project?: HostRecord["project"] },
+): string {
   const rules = rulesUnion(record.profiles ?? []).length;
   return [
-    record.mode === "direct" ? "Direct" : "Clone",
+    record.mode === "direct"
+      ? "Direct"
+      : record.mode === "work"
+        ? `Work folder${record.project ? ` · ${record.project.name} (${count(record.project.repos.length, "repository", "repositories")})` : ""}`
+        : "Clone",
     agentNames(record).join(", "),
     record.template ? `from ${record.template.name}` : null,
     record.mounts.length > 0 ? count(record.mounts.length, "extra folder") : null,

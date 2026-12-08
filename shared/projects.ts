@@ -96,10 +96,17 @@ export function workFetchCommand(mirror: string, vm: string): string {
   return `git fetch ${shellQuote(mirror)} ${shellQuote(`+${MIRROR_SANDBOX_REFS}/*:refs/remotes/${vm}/*`)}`;
 }
 
+/**
+ * The projects, by name, and the project files that cannot be read (each with why): left out of
+ * `projects`, they are named so a project does not vanish without a word.
+ */
 export const listProjectsRpc = defineRpc({
   name: "projects.list",
   input: z.object({}),
-  output: z.object({ projects: z.array(projectSchema) }),
+  output: z.object({
+    projects: z.array(projectSchema),
+    unreadable: z.array(z.object({ id: z.string(), error: z.string() })).default([]),
+  }),
 });
 
 /**

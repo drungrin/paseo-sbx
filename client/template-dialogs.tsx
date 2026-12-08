@@ -181,7 +181,7 @@ export function TurnIntoTemplateDialog({ record, visible, onClose }: { record: L
           <>
             <HelperText>
               The template takes this sandbox's agents with their access and credentials, its sandbox-only secrets, each agent's skills, rules and MCP, its MCP servers, memory, CPUs,
-              Kubernetes context (to select again at creation), workspace mode and extra folders.
+              Kubernetes context (to select again at creation), workspace mode (a work folder's as clone: a template holds no project) and extra folders.
             </HelperText>
             <NameField name={name} onName={setName} replace={replace} onReplace={setReplace} templates={list} />
           </>
