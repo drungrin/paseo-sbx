@@ -10,6 +10,7 @@ import {
   checkHostAccessRpc,
   hostNetworkRpc,
   createHostRpc,
+  fetchWorkCommitsRpc,
   chatGptSignInCancelRpc,
   chatGptSignInFinishRpc,
   chatGptSignInRpc,
@@ -67,9 +68,11 @@ import { hostDownloadsRpc } from "../../shared/downloads";
 import { pendingDownloads } from "./downloads";
 import { accessAvailability } from "./access";
 import { getOperation, runOperation } from "../operations";
+import { listProjectsRpc, removeProjectRpc, saveProjectRpc } from "../../shared/projects";
+import { listProjects, removeProject, saveProject } from "./projects";
 import { hostDetails, publishHostPort, reservedPorts, unpublishHostPort, withPort } from "./dashboard";
 import { pluginRulesOf } from "./gateway";
-import { applyRepositoryRules, blockedDestinations, checkAccess, listSandboxRules, rulesApplyError } from "./network";
+import { applyRepositoryRules, blockedDestinations, hostRules, checkAccess, listSandboxRules, rulesApplyError } from "./network";
 import { addHostMcp, instanceEnv, listHostMcp, mcpApplyError, removeHostMcp, setHostMcp } from "./mcp";
 import { addSkills, importSkills, libraryView, removeSkill, setHostSkills, skillsSyncError, updateSkills } from "./skills";
 import type { HostObserver } from "./observer";
@@ -97,6 +100,7 @@ import {
   prepareHost,
   recreateHost,
   refreshHostSkills,
+  fetchHostCommits,
   removeHost,
   resumeHosts,
   startHost,
@@ -104,7 +108,7 @@ import {
   type HostDeps,
 } from "./provision";
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
-import { repositoryKey, repositoryOf } from "./repository";
+import { repositoriesOf, repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
 import { inspectFolder, missingFolders, missingMessage } from "./workspace";
 
@@ -382,6 +386,13 @@ export function registerHostHandlers(
   server.handle(saveTemplateRpc, async (input) => ({ template: await saveTemplate(deps, input) }));
   server.handle(editTemplateRpc, async (input) => ({ template: await editTemplate(deps, input) }));
   server.handle(removeTemplateRpc, async ({ id }) => ({ removed: deleteTemplate(deps.paths, id) }));
+  server.handle(listProjectsRpc, async () => ({ projects: listProjects(deps.paths) }));
+  server.handle(saveProjectRpc, async (input) => ({ project: await saveProject(deps.paths, input) }));
+  server.handle(removeProjectRpc, async ({ id }) => ({ removed: removeProject(deps.paths, id) }));
+  // In the host's operation queue: never alongside its Start, Stop, Recreate or Remove.
+  server.handle(fetchWorkCommitsRpc, async ({ name }) =>
+    runOperation("fetch-commits", checkedName(name), async () => ({ repos: await fetchHostCommits(deps, name) })),
+  );
   server.handle(removeHostRpc, async ({ name }, { paseo }) => {
     observer.attach(paseo.hosts);
     return runOperation("remove-host", checkedName(name), async () => {
@@ -413,8 +424,10 @@ const WITH_SANDBOX = new Set(["active", "stopped", "archived"]);
 /**
  * Brings the sandbox hosts of the given repositories (repository keys; all when `repositories` is
  * omitted), and every host whose last attempt failed, to their repository's rules
- * (`rules(repository)`). One host's failure is logged and kept for the next round; the others go
- * on. A creation still running is left to `createHost`, which catches up once its record is active.
+ * (`rules(repository)`; a work-folder host's are every one of its project's, `hostRules`, and a
+ * change to any of them selects it). One host's failure is logged and kept for the next round; the
+ * others go on. A creation still running is left to `createHost`, which catches up once its record
+ * is active.
  */
 export async function reconcileNetwork(
   deps: Pick<HostDeps, "paths" | "run">,
@@ -424,9 +437,9 @@ export async function reconcileNetwork(
   for (const record of listRecords(deps.paths)) {
     if (!WITH_SANDBOX.has(record.state)) continue;
     try {
-      const repository = await repositoryOf(deps.paths, record);
-      if (repositories && !repositories.has(repository) && !rulesApplyError(record.name)) continue;
-      const changed = await applyRepositoryRules(deps.run, record.name, rules(repository), pluginRulesOf(record));
+      const own = await repositoriesOf(deps.paths, record);
+      if (repositories && !own.some((repository) => repositories.has(repository)) && !rulesApplyError(record.name)) continue;
+      const changed = await applyRepositoryRules(deps.run, record.name, await hostRules(own, rules), pluginRulesOf(record));
       if (changed.added.length + changed.removed.length > 0) {
         console.warn(`[paseo-sbx] ${record.name}: network rules +[${changed.added.join(", ")}] -[${changed.removed.join(", ")}]`);
       }
@@ -453,6 +466,8 @@ export async function startHostRuntime(deps: HostDeps): Promise<void> {
             ? "the plugin stopped while recreating it, before the VM went: the VM was not removed and still has its commits and uncommitted work; Recreate again"
             : record.mode === "direct"
               ? "the plugin stopped while recreating it: the work is in the folder, Recreate again or Remove"
+              : record.mode === "work"
+                ? "the plugin stopped while recreating it: the work is in the work folder, Recreate again or Remove"
               : "the plugin stopped while recreating it: the VM's commits are in the staging clone, Recreate again or Remove",
       });
     } catch (error) {

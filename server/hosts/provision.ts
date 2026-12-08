@@ -1,10 +1,11 @@
 import { createServer } from "node:net";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { catalogAgent, WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import type { AccessInput } from "../../shared/access";
 import { hostTitle, type MountInput, type WorkspaceMode } from "../../shared/workspace";
+import type { WorkProject, WorkRepo } from "../../shared/projects";
 import type { KubeSelection } from "../../shared/hosts";
 import { CANCELLING, CAPTURING_COMMITS, startingMix, type HostRecord } from "../../shared/hosts";
 import { MCP_NAME_PATTERN } from "../../shared/mcp";
@@ -23,18 +24,21 @@ import { requireSbxVersion } from "./sbx-version";
 import { applyHostMcp, mcpSettled, registeredHostMcp, staticMcp } from "./mcp";
 import { agentSkillsDir, checkSkills, profilesDir, readLibrary, removeSkillsDir, syncSkills } from "./skills";
 import { checkRules, syncRules, syncRulesStarted } from "./rules";
-import { applyRepositoryRules } from "./network";
+import { applyRepositoryRules, hostRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
+import { canonicalPath, checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, projectFolders, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
+import { makeMirror, mirrorPath, removeMirrors } from "./mirrors";
+import { hasBranch, readProject } from "./projects";
+import { cloneWorkRepos, fetchWorkCommits, guestRepo, makeWorkFolder, removeWorkFolder, workFolderOf, type FetchedRepo } from "./work-folder";
 import { syncPaseoRuntime } from "./paseo-install";
 import type { NodeRuntime } from "./node-runtime";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
-import { repositoryKey, repositoryOf } from "./repository";
+import { repositoriesOf, repositoryKey, repositoryOf } from "./repository";
 import { HostSbxError, hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
 import { listHostSecrets, removeCustomSecret, removeHostSecret, setCustomSecret, setHostSecret } from "./secrets";
-import { checkBranchName, cloneStaging, inspectSource, saveSandboxCommits, startBranch, type SourceInfo } from "./staging";
+import { checkBranchName, cloneStaging, git, inspectSource, saveSandboxCommits, startBranch, type SourceInfo } from "./staging";
 
 export type HostsApi = PluginHandlerContext["paseo"]["hosts"];
 
@@ -61,13 +65,20 @@ export interface HostDeps {
 }
 
 export interface CreateHostInput {
-  source: string;
-  /** Clone when omitted. */
+  /** Clone and direct modes. */
+  source?: string;
+  /** Clone when omitted (work with a `project`). */
   mode?: WorkspaceMode;
   /** Clone mode only. */
   branch?: string;
-  /** Clone mode only. */
+  /** Clone and work modes (work: cut in every repository). */
   newBranch?: string;
+  /** Work mode: the project's id (`projects.list`). */
+  project?: string;
+  /** Work mode: base branches by repository name; one left out gets the project's. */
+  branches?: Record<string, string>;
+  /** Work mode: the repository B opens; the project's first when omitted. */
+  openRepo?: string;
   /** Extra folders mounted directly in the VM. */
   mounts?: MountInput[];
   /** Null or omitted: sbx's default. */
@@ -132,7 +143,7 @@ function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 
 export interface CreatedHost {
   record: HostRecord;
-  /** Tracked files with uncommitted changes in the source, left out of the sandbox (0 in direct mode, which has them). */
+  /** Tracked files with uncommitted changes in the source (work mode: in all of them), left out of the sandbox (0 in direct mode, which has them). */
   uncommitted: number;
 }
 
@@ -157,6 +168,75 @@ export interface PreparedHost {
   mcp: string[];
   /** Each agent's skills, resolved once (`chooseSkills`, `resolveProfiles`). */
   profiles: AgentProfile[];
+  /** Work mode: its project as the record is to keep it, the repository B opens and its work folder; null in the other modes. */
+  work: PreparedWork | null;
+}
+
+export interface PreparedWork {
+  project: WorkProject;
+  openRepo: string;
+  /** Its work folder on this host, canonical (made with the mirrors). */
+  folder: string;
+}
+
+/** A repository's git folder (a worktree's common one), canonical. */
+async function commonGitDir(root: string): Promise<string> {
+  const common = await git(["-C", root, "rev-parse", "--git-common-dir"]);
+  if (!common) throw new Error(`cannot find the git folder of ${root}`);
+  return canonicalPath(resolve(root, common));
+}
+
+/**
+ * Work mode, before anything is made: the project, every repository (a git repository or worktree
+ * still), its base branch (the one given, else the project's; a local branch there) and the new
+ * branch (a valid name, not a base, free in every repository), and the repository B opens. Each
+ * repository as the record keeps it, with its mirror's path.
+ */
+async function prepareWork(input: CreateHostInput, paths: HostPaths): Promise<{ name: string; work: PreparedWork; source: SourceInfo }> {
+  if (input.source) throw new Error("a work-folder sandbox takes a project, not a source folder");
+  if (input.branch) throw new Error("a work-folder sandbox takes each repository's base branch in branches, not branch");
+  if (!input.project) throw new Error("a work-folder sandbox needs a project");
+  const project = readProject(paths, input.project);
+  if (!project) throw new Error(`no project ${input.project}`);
+  const unknown = Object.keys(input.branches ?? {}).filter((repo) => !project.repos.some((own) => own.name === repo));
+  if (unknown.length > 0) throw new Error(`${project.name} has no repository ${unknown.join(", ")}`);
+  const openRepo = input.openRepo ?? project.repos[0].name;
+  if (!project.repos.some((repo) => repo.name === openRepo)) throw new Error(`${project.name} has no repository ${openRepo} to open`);
+  if (input.newBranch) await checkBranchName(input.newBranch);
+  const name = hostName(project.name);
+  const repos: WorkRepo[] = [];
+  let uncommitted = 0;
+  for (const repo of project.repos) {
+    const failed = (error: unknown) => new Error(`${repo.name}: ${message(error)}`);
+    const info = await inspectSource(repo.path).catch((error: unknown) => {
+      throw failed(error);
+    });
+    const base = input.branches?.[repo.name] ?? repo.branch;
+    await checkBranchName(base).catch((error: unknown) => {
+      throw failed(error);
+    });
+    if (!(await hasBranch(info.root, base))) throw new Error(`${repo.name}: ${info.root} has no branch ${base}`);
+    if (input.newBranch === base) throw new Error(`${repo.name}: ${base} is its base branch: give the new branch another name`);
+    if (input.newBranch && (await hasBranch(info.root, input.newBranch))) {
+      throw new Error(`${repo.name}: ${info.root} already has a branch ${input.newBranch}: give the new branch another name`);
+    }
+    repos.push({
+      name: repo.name,
+      source: info.root,
+      gitDir: await commonGitDir(info.root),
+      repository: await repositoryKey(info.root),
+      base,
+      newBranch: input.newBranch ?? null,
+      mirror: canonicalPath(mirrorPath(paths, name, repo.name)),
+    });
+    uncommitted += info.uncommitted;
+  }
+  const open = repos.find((repo) => repo.name === openRepo)!;
+  return {
+    name,
+    work: { project: { id: project.id, name: project.name, repos }, openRepo, folder: canonicalPath(workFolderOf(paths, name)) },
+    source: { root: open.source, branch: open.newBranch ?? open.base, uncommitted },
+  };
 }
 
 /** The instance's global sign-ins, for the access checks (`resolveAccess`). */
@@ -172,15 +252,24 @@ function signInsOf(run: SbxRunner): () => Promise<readonly string[]> {
  */
 export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "readGateway" | "run" | "paths" | "mcpServers">): Promise<PreparedHost> {
   const mix = mixOf(input.agents);
-  const mode = input.mode ?? "clone";
+  const mode = input.mode ?? (input.project ? "work" : "clone");
   if (mode === "direct" && (input.branch || input.newBranch)) {
     throw new Error("a direct-mode sandbox works on whatever is checked out in the folder: choose no branch");
+  }
+  if (mode !== "work" && (input.project || input.branches || input.openRepo)) {
+    throw new Error("a project, its branches and the repository to open are for a work-folder sandbox: choose the work mode");
   }
   const { plan, gateway } = await resolveAccess(mix, input.access, { readGateway: deps.readGateway, signIns: signInsOf(deps.run) });
   checkSecrets(input.secrets ?? []);
   let source: SourceInfo;
   let gitDir: string | null = null;
-  if (mode === "direct") {
+  let work: PreparedWork | null = null;
+  let named: string | null = null;
+  if (mode === "work") {
+    ({ source, work, name: named } = await prepareWork(input, deps.paths));
+  } else if (!input.source) {
+    throw new Error("choose the repository or folder the sandbox works on");
+  } else if (mode === "direct") {
     const folder = await inspectFolder(input.source);
     checkFolder(folder.root, deps.paths);
     source = { root: folder.root, branch: folder.branch, uncommitted: 0 };
@@ -189,16 +278,24 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
     source = await inspectSource(input.source);
   }
   const mounts = input.mounts ?? [];
-  const folders = planMounts({ mode, primary: source.root, gitDir, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
-  if (input.newBranch) {
+  const folders = planMounts({
+    mode,
+    primary: work ? work.folder : source.root,
+    gitDir,
+    mounts,
+    paths: deps.paths,
+    worktrees: await worktreeGitDirs(mounts),
+    ...(work ? { reserved: projectFolders(work.project) } : {}),
+  });
+  if (input.newBranch && mode === "clone") {
     await checkBranchName(input.newBranch);
     // The clone has the base as its only local branch: a new branch of the same name cannot be cut.
     if (input.newBranch === (input.branch ?? source.branch)) {
       throw new Error(`${input.newBranch} is the base branch: give the new branch another name`);
     }
   }
-  const repository = await repositoryKey(source.root);
-  const name = hostName(source.root);
+  const repository = work ? work.project.repos.find((repo) => repo.name === work!.openRepo)!.repository : await repositoryKey(source.root);
+  const name = named ?? hostName(source.root);
   // Its MCP servers and skills are read from sbx: not from one older than the plugin's minimum.
   await requireSbxVersion(deps.run);
   const mcp = await chooseMcp(deps, name, input.mcp ?? null, () => deps.mcpServers(repository));
@@ -207,7 +304,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
   // The given profiles' skills, checked against the library as the sandbox's are.
   if (input.profiles?.length) await checkSkills(deps.run, skillsUnion(input.profiles));
   checkRules(deps.paths, rulesUnion(profiles));
-  return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles };
+  return { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles, work };
 }
 
 /**
@@ -373,11 +470,13 @@ async function fixedMcpSet(deps: HostDeps, name: string, wanted: readonly string
 /** What `buildSandbox` needs: the record is written, its staging clone (clone mode) is ready. */
 interface SandboxBuild {
   name: string;
-  /** Its repository's key: its network rules. */
-  repository: string;
+  /** Its repositories' keys (`repositoriesOf`): their network rules. */
+  repositories: readonly string[];
   mode: WorkspaceMode;
-  /** The workspace folder sbx gets: the staging clone in clone mode, the source folder in direct mode. */
+  /** The workspace folder sbx gets: the staging clone in clone mode, the source folder in direct mode, the work folder in work mode. */
   primary: string;
+  /** Work mode: the repositories to clone in the VM from their mirrors, and the one B opens. */
+  work: { repos: readonly WorkRepo[]; openRepo: string } | null;
   /** The extra folders and the git folder (`planMounts`). */
   folders: PlannedMounts;
   port: number;
@@ -407,10 +506,13 @@ interface SandboxBuild {
  * with its extra folders, and brings it up: its own secrets, the bindings, the VM with its agents'
  * kits, the gateway (with Claude), the repository's network rules, B with its agents on or off, B
  * registered here, and the workspace opened on B. Returns the workspace and the rules applied, for
- * `catchUp`.
+ * `catchUp`. Work mode: the VM is made over the work folder (again at `/workspaces`) with the mirrors,
+ * each repository missing there is cloned before B starts (`cloneWorkRepos`), the network rules are
+ * every repository's, and B opens `/workspaces/<openRepo>`.
  */
 async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild): Promise<{ workspaceId: string; rules: string[] }> {
   const { name, primary, port, mix, gateway, signal, undo, step } = build;
+  const mirrors = build.work?.repos.map((repo) => ({ name: repo.name, path: repo.mirror }));
   const modes = modesOf(build.access);
   const viaSbx = build.access.filter((entry) => entry.endpoint?.path === "sbx");
   const viaFront = build.access.filter((entry) => entry.endpoint?.path === "host");
@@ -462,16 +564,21 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   if (build.cpus) create.push("--cpus", String(build.cpus));
   for (const agent of mix) create.push("--kit", agent.ref);
   if (build.kube) create.push("--kit", ensureKubectlKit(deps.paths.root));
-  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime, profiles));
+  create.push("-p", `127.0.0.1:${port}:${GUEST_PORT}`, WORKLOAD.ref, ...workspaceArgs(primary, build.folders, build.paseoRuntime, profiles, mirrors));
   await sbxOk(deps.run, create, "sbx create", { timeoutMs: 1_200_000, signal });
   updateRecord(deps.paths, name, { mcpLoaded: fixed });
 
   step("Checking the VM's mounts");
   const problems = mountProblems(
     inspectedMounts(await sbxOk(deps.run, ["inspect", name, "--json"], "sbx inspect")),
-    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime, profiles),
+    requestedMounts(build.mode, primary, build.folders, build.paseoRuntime, profiles, mirrors),
   );
   if (problems.length > 0) throw new Error(`sbx mounted the sandbox differently than asked: ${problems.join("; ")}`);
+
+  if (build.work) {
+    step("Cloning the repositories in the VM");
+    await cloneWorkRepos(deps.run, name, build.work.repos, signal);
+  }
 
   if (viaSbx.length > 0) {
     step("Letting the VM reach its agents' endpoints");
@@ -504,9 +611,9 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   }
   // A rule sbx refuses does not cost the creation: it stays with the host's network screen and
   // is tried again with the next change, as on any host.
-  const rules = await deps.networkRules(build.repository);
+  const rules = await hostRules(build.repositories, deps.networkRules);
   if (rules.length > 0) {
-    step("Opening the repository's network rules");
+    step(build.repositories.length > 1 ? "Opening the repositories' network rules" : "Opening the repository's network rules");
     await applyRepositoryRules(deps.run, name, rules, pluginRulesOf(readRecord(deps.paths, name)!)).catch((error: unknown) => {
       console.warn(`[paseo-sbx] ${name}: applying its repository's network rules: ${message(error)}`);
     });
@@ -550,7 +657,8 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   step("Opening the workspace");
   const b = await hosts.client(serverId);
   try {
-    const workspace = await abortable(signal, b.workspaces.create({ source: { kind: "directory", path: primary }, title: build.title }));
+    const path = build.work ? guestRepo(build.work.openRepo) : primary;
+    const workspace = await abortable(signal, b.workspaces.create({ source: { kind: "directory", path }, title: build.title }));
     return { workspaceId: workspace.id, rules };
   } finally {
     await b.dispose().catch(() => undefined);
@@ -563,9 +671,9 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
  * fixed set (sbx did not know them then) are loaded now. A failure stays with the host's screens and
  * is retried; the host is done.
  */
-async function catchUp(deps: HostDeps, name: string, repository: string, rules: readonly string[]): Promise<void> {
+async function catchUp(deps: HostDeps, name: string, repositories: readonly string[], rules: readonly string[]): Promise<void> {
   try {
-    const latest = await deps.networkRules(repository);
+    const latest = await hostRules(repositories, deps.networkRules);
     if (latest.join("\n") !== rules.join("\n")) {
       const record = readRecord(deps.paths, name);
       if (record) await applyRepositoryRules(deps.run, name, latest, pluginRulesOf(record));
@@ -609,7 +717,7 @@ export async function createHost(
   prepared?: PreparedHost,
 ): Promise<CreatedHost> {
   const now = deps.now ?? Date.now;
-  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles } = prepared ?? (await prepareHost(input, deps));
+  const { source, mode, gitDir, folders, repository, name, mix, gateway, access: plan, mcp, profiles, work } = prepared ?? (await prepareHost(input, deps));
   const base = mode === "clone" ? (input.branch ?? source.branch) : null;
   if (mode === "clone" && !base) throw new Error(`${source.root} is on a detached HEAD: choose a branch`);
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
@@ -640,6 +748,9 @@ export async function createHost(
       branch,
       mode,
       staging,
+      project: work?.project ?? null,
+      workFolder: work?.folder ?? null,
+      openRepo: work?.openRepo ?? null,
       mounts: folders.mounts,
       gitDir,
       extraGitDirs: folders.extraGitDirs,
@@ -667,7 +778,7 @@ export async function createHost(
       template: input.template ?? null,
       ports: [],
       state: "provisioning",
-      step: mode === "clone" ? "Cloning the repository" : "Preparing the sandbox",
+      step: mode === "clone" ? "Cloning the repository" : mode === "work" ? "Copying the repositories" : "Preparing the sandbox",
       recreating: false,
       workspaceId: null,
       error: null,
@@ -694,12 +805,28 @@ export async function createHost(
         await abortable(signal, clone);
         if (input.newBranch) await startBranch(staging, input.newBranch);
       }
+      if (work) {
+        // Its work folder and mirrors go the way Remove takes them, once git has let go of them.
+        makeWorkFolder(deps.paths, name);
+        let copying: Promise<unknown> = Promise.resolve();
+        undo.push(async () => {
+          await copying.catch(() => undefined);
+          removeWorkFolder(deps.paths, name);
+          removeMirrors(deps.paths, name);
+        });
+        copying = (async () => {
+          for (const repo of work.project.repos) await makeMirror(repo.name, repo.source, repo.gitDir, repo.mirror, signal);
+        })();
+        await abortable(signal, copying);
+      }
 
+      const repositories = work ? [...new Set(work.project.repos.map((repo) => repo.repository))] : [repository];
       const built = await buildSandbox(deps, hosts, {
         name,
-        repository,
+        repositories,
         mode,
-        primary: staging ?? source.root,
+        primary: work ? work.folder : (staging ?? source.root),
+        work: work ? { repos: work.project.repos, openRepo: work.openRepo } : null,
         folders,
         port,
         label: hostLabel(source.root, branch),
@@ -719,8 +846,8 @@ export async function createHost(
       });
       if (signal.aborted) throw new Cancelled();
       record = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null });
-      await catchUp(deps, name, repository, built.rules);
-      return { record: readRecord(deps.paths, name) ?? record, uncommitted: mode === "clone" ? source.uncommitted : 0 };
+      await catchUp(deps, name, repositories, built.rules);
+      return { record: readRecord(deps.paths, name) ?? record, uncommitted: mode === "direct" ? 0 : source.uncommitted };
     } catch (caught) {
       if (signal.aborted) {
         // The screen shows this while the undo runs (removing the VM can take a while).
@@ -762,7 +889,9 @@ export async function createHost(
 
 /**
  * Removes a sandbox host: B, its registration, the VM (with its network rules and secrets), its
- * front key and the endpoint tokens kept here, the staging clone. A VM never made leaves its own and
+ * front key and the endpoint tokens kept here, the staging clone, and in work mode (once the VM is
+ * gone) its work folder (`removeTree`: no link in it followed) and its mirrors. Nothing is fetched
+ * first: commits neither pushed nor fetched (`hosts.fetch-commits`) go with it. A VM never made leaves its own and
  * its endpoints' secrets in sbx: removed by service and by placeholder. If the VM cannot be removed, the record stays as failed and Remove can run again.
  */
 export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string): Promise<void> {
@@ -789,6 +918,8 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
+    removeWorkFolder(deps.paths, name);
+    removeMirrors(deps.paths, name);
     removeFrontKey(deps.paths, name);
     removeHostCredentials(deps.paths, name);
     removeSkillsDir(deps.paths, name);
@@ -925,7 +1056,8 @@ export function recreatedProfiles(
  *
  * 1. B stops, and in clone mode the VM's commits come into the staging clone (`saveSandboxCommits`).
  *    If that fails, B is started again as it was and nothing has changed. A direct-mode VM has
- *    nothing to save: its work is in the folder.
+ *    nothing to save: its work is in the folder; nor has a work-folder one, whose work (commits,
+ *    uncommitted changes, untracked files) is in its work folder, never touched here.
  * 2. B's registration and the VM go (with the VM: uncommitted work, B's agents and their history,
  *    the host's own secrets and its sandbox-scoped rules).
  * 3. The VM is made again from the staging clone (clone mode) or over the folder (direct mode)
@@ -955,13 +1087,30 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       checkFolder(path, deps.paths);
     }
     folders = planMounts({ mode: "direct", primary: record.source, gitDir: record.gitDir, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
+  } else if (record.mode === "work") {
+    // Its work folder and mirrors as they are: the new VM is made over them, and the clones there
+    // are kept. Its repositories are the ones it was made with.
+    if (!record.project || !record.workFolder || !record.openRepo) throw new Error(`${name} has no project recorded: nothing to build from, remove the host`);
+    for (const [path, what] of [[record.workFolder, "its work folder"], ...record.project.repos.map((repo) => [repo.mirror, `its copy of ${repo.name}`])]) {
+      const problem = folderProblem(path);
+      if (problem) throw new Error(`${what} ${path} ${problem}: nothing to build from, remove the host`);
+    }
+    folders = planMounts({
+      mode: "work",
+      primary: record.workFolder,
+      gitDir: null,
+      mounts,
+      paths: deps.paths,
+      worktrees: await worktreeGitDirs(mounts),
+      reserved: projectFolders(record.project),
+    });
   } else {
     if (!record.staging || !existsSync(record.staging)) {
       throw new Error(`the staging clone ${record.staging ?? ""} is gone: nothing to build from, remove the host`);
     }
     folders = planMounts({ mode: "clone", primary: record.source, gitDir: null, mounts, paths: deps.paths, worktrees: await worktreeGitDirs(mounts) });
   }
-  const primary = record.mode === "direct" ? record.source : record.staging!;
+  const primary = record.mode === "direct" ? record.source : record.mode === "work" ? record.workFolder! : record.staging!;
   const mix = mixOf(input.agents);
   // Before anything changes: what the build needs from the host's credentials copy, or given again.
   let copy: Credentials;
@@ -986,6 +1135,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   await ensureInstance(deps.run);
   const paseoRuntime = (await runtimeWithNode(deps)).dir;
   const repository = await repositoryOf(deps.paths, record);
+  const repositories = await repositoriesOf(deps.paths, record);
   // New servers or skills given are checked as at creation; a host from before per-sandbox skills
   // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
   const givenMcp = input.mcp ? await chooseMcp(deps, name, input.mcp, async () => []) : null;
@@ -1094,9 +1244,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
       });
       const built = await buildSandbox(deps, hosts, {
         name,
-        repository,
+        repositories,
         mode: record.mode,
         primary,
+        work: record.mode === "work" ? { repos: record.project!.repos, openRepo: record.openRepo! } : null,
         folders,
         port: record.port,
         label: hostLabel(record.source, record.branch),
@@ -1138,7 +1289,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         error = `ports not published again: ${message(caught)}`;
       }
       current = updateRecord(deps.paths, name, { workspaceId: built.workspaceId, state: "active", step: null, error, recreating: false });
-      await catchUp(deps, name, repository, built.rules);
+      await catchUp(deps, name, repositories, built.rules);
       return readRecord(deps.paths, name) ?? current;
     } catch (caught) {
       if (signal.aborted) {
@@ -1156,7 +1307,7 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
         });
       }
       const why = signal.aborted ? "Recreate was cancelled" : `Recreate failed: ${message(caught)}`;
-      const kept = record.mode === "clone" ? "The VM's commits are in the staging clone" : "The work is in the folder";
+      const kept = record.mode === "clone" ? "The VM's commits are in the staging clone" : record.mode === "work" ? "The work is in the work folder" : "The work is in the folder";
       const error = `${why}${left.length > 0 ? `; not undone: ${left.join("; ")}` : ""}. ${kept}: Recreate again, or Remove.`;
       try {
         updateRecord(deps.paths, name, { state: "failed", step: null, error });
@@ -1202,6 +1353,8 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   const registrationId = record.registrationId;
   let workspaceId = record.workspaceId;
   try {
+    // Work mode: a clone missing in the VM is made again from its mirror before B opens it (`sbx exec` starts the VM).
+    if (record.mode === "work" && record.project) await cloneWorkRepos(deps.run, name, record.project.repos);
     deps.daemons.start(record);
     await deps.waitHealthy(record.port).catch((error: unknown) => {
       throw withLastExit(error, deps.daemons.lastExit(name));
@@ -1211,7 +1364,7 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
       await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);
       const b = await hosts.client(record.serverId);
       try {
-        workspaceId = (await b.workspaces.open({ cwd: record.staging ?? record.source })).id;
+        workspaceId = (await b.workspaces.open({ cwd: workspaceCwd(record) })).id;
       } finally {
         await b.dispose().catch(() => undefined);
       }
@@ -1250,6 +1403,27 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   // A change of Codex's rules while B was coming up (after its launch wrote the block) reaches it now.
   void syncRulesStarted(deps, name).catch(() => undefined);
   return active;
+}
+
+/** The folder B opens as a host's workspace: in work mode `/workspaces/<openRepo>`, else the staging clone or the folder. */
+export function workspaceCwd(record: Pick<HostRecord, "mode" | "openRepo" | "staging" | "source">): string {
+  if (record.mode === "work" && record.openRepo) return guestRepo(record.openRepo);
+  return record.staging ?? record.source;
+}
+
+/**
+ * Work mode: brings the VM's branches of every repository into its mirrors (`fetchWorkCommits`). Only
+ * on an active host whose VM runs: a fetch never starts a VM the plugin does not watch, so a stopped
+ * one is started first. The caller runs it in the host's operation queue.
+ */
+export async function fetchHostCommits(deps: Pick<HostDeps, "paths" | "run">, name: string, signal?: AbortSignal): Promise<FetchedRepo[]> {
+  const record = readRecord(deps.paths, name);
+  if (!record) throw new Error(`no sandbox host ${name}`);
+  if (record.mode !== "work" || !record.project) throw new Error(`${name} is not a work-folder sandbox: only those have commits to fetch into their copies`);
+  if (isCreating(name) || record.state !== "active") throw new Error(`sandbox host ${name} is ${record.state}: start it first`);
+  const listed = await listedSandbox(deps.run, name);
+  if (listed?.status !== "running") throw new Error(`${name}'s VM is not running: start it first`);
+  return fetchWorkCommits(deps.paths, name, record.project.repos, signal);
 }
 
 /**

@@ -51,3 +51,12 @@ export async function repositoryOf(paths: HostPaths, record: Pick<HostRecord, "n
   resolved.set(record.source, key);
   return key;
 }
+
+/**
+ * Every repository key whose network rules a host gets: each repository of a work-folder host's
+ * project (recorded at creation), else its one (`repositoryOf`).
+ */
+export async function repositoriesOf(paths: HostPaths, record: Pick<HostRecord, "name" | "repository" | "source" | "project">): Promise<string[]> {
+  if (record.project) return [...new Set(record.project.repos.map((repo) => repo.repository))];
+  return [await repositoryOf(paths, record)];
+}

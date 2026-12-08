@@ -20,6 +20,12 @@ export const MODE_TEXT: Record<WorkspaceMode, { title: string; short: string; de
     short: "Direct · your folder, read-write",
     description: "The VM mounts this folder itself: the agents see every file in it and change it in place, on this host, at once.",
   },
+  work: {
+    title: "Work folder (projects)",
+    short: "Work folder · a project's repositories",
+    description:
+      "Each repository of a project is cloned in the VM at /workspaces/<name> from a clean copy on this host. Your repositories are not mounted; the work folder keeps everything across Recreate, and Fetch commits brings the VM's branches back.",
+  },
 };
 
 /** Direct mode's risks, under its choice in New sandbox and on the Folders tab. */

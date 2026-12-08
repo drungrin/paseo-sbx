@@ -5,9 +5,10 @@ import { AGENT_ID, DEFAULT_MIX, knownMix } from "./catalog";
 import { confirmedDownloadsSchema } from "./downloads";
 import { MCP_NAME_PATTERN } from "./mcp";
 import { agentProfileSchema, skillsMountSchema } from "./profiles";
+import { PROJECT_ID, REPO_NAME_PATTERN, workProjectSchema } from "./projects";
 import { RULE_MAX_BYTES, RULE_NAME_PATTERN } from "./rules";
 import { SKILL_NAME_PATTERN } from "./skills";
-import { gitDirMountSchema, hostMountSchema, mountInputSchema, workspaceModeSchema } from "./workspace";
+import { gitDirMountSchema, hostMountSchema, mountInputSchema, sourceModeSchema, workspaceModeSchema } from "./workspace";
 
 /**
  * A sandbox host: one Docker Sandboxes microVM running its own Paseo daemon (host B), registered on
@@ -34,21 +35,31 @@ export const hostRecordSchema = z.object({
   name: z.string(),
   /**
    * The repository or worktree the user picked, on the host (its top folder); in direct mode, the
-   * folder the VM mounts, which need not be a repository.
+   * folder the VM mounts, which need not be a repository; in work mode, the source of the repository
+   * B opens (`openRepo`).
    */
   source: z.string(),
   /**
    * The settings key of its repository (`repositoryKey`), shared by every worktree of it: its
    * network rules and MCP servers live under it. Null on hosts created before it was recorded,
-   * worked out from `source` then.
+   * worked out from `source` then. Work mode: `openRepo`'s (each repository's is in `project`).
    */
   repository: z.string().nullable().default(null),
   /**
    * Clone mode: the branch the clone is on (the new branch when one was asked for, else the base
    * branch). Direct mode: the branch checked out in the folder at creation, null outside git or
-   * on a detached HEAD.
+   * on a detached HEAD. Work mode: `openRepo`'s clone's.
    */
   branch: z.string().nullable(),
+  /**
+   * Work mode: its project's repositories as created (`shared/projects.ts`), each cloned in the VM at
+   * `/workspaces/<name>` from its mirror. The set is fixed for the host's life. Null in the other modes.
+   */
+  project: workProjectSchema.nullable().default(null),
+  /** Work mode: its work folder on this host (`hosts/work/<vm>`), mounted at its own path and at `/workspaces`. */
+  workFolder: z.string().nullable().default(null),
+  /** Work mode: the repository B opens, at `/workspaces/<openRepo>` (creation, Recreate, Start of an archived host). */
+  openRepo: z.string().nullable().default(null),
   /** How the VM gets the workspace (`shared/workspace.ts`); fixed for the host's life. */
   mode: workspaceModeSchema.default("clone"),
   /** Clone mode: the host-side staging clone given to `sbx create --clone` (tracked files and history). Null in direct mode. */
@@ -230,14 +241,23 @@ export const profileInputSchema = z.object({
 export const createHostRpc = defineRpc({
   name: "hosts.create",
   input: z.object({
-    /** Absolute path of a git repository or worktree on the host; in direct mode, any folder. */
-    source: z.string().min(1),
-    /** Clone (the default, as before) or direct (`shared/workspace.ts`). */
+    /** Absolute path of a git repository or worktree on the host; in direct mode, any folder. Not in work mode, which takes `project`. */
+    source: z.string().min(1).optional(),
+    /** Clone (the default, as before), direct or work (`shared/workspace.ts`); work when omitted with a `project`. */
     mode: workspaceModeSchema.optional(),
     /** Clone mode only: the branch to start from; the source's current branch when omitted. */
     branch: z.string().min(1).optional(),
-    /** Clone mode only: a new branch cut from `branch` in the sandbox's clone; the source repository is not touched. */
+    /**
+     * Clone and work modes: a new branch cut from the base in the sandbox's clone (work mode: in every
+     * repository's); the source repositories are not touched.
+     */
     newBranch: z.string().min(1).optional(),
+    /** Work mode: the project (`projects.list`) whose repositories the sandbox gets. */
+    project: z.string().regex(PROJECT_ID).optional(),
+    /** Work mode: each repository's base branch by its name; one left out starts from the project's. */
+    branches: z.record(z.string().regex(REPO_NAME_PATTERN), z.string().min(1)).optional(),
+    /** Work mode: the repository B opens (`/workspaces/<name>`); the project's first when omitted. */
+    openRepo: z.string().regex(REPO_NAME_PATTERN).optional(),
     /** Extra folders mounted directly in the VM, in both modes; none when omitted. */
     mounts: z.array(mountInputSchema).optional(),
     /** Null: sbx's default (with a template: rather than the template's). */
@@ -498,6 +518,19 @@ export const checkHostAccessRpc = defineRpc({
   name: "hosts.check-access",
   input: z.object({ name: z.string(), target: z.string().min(1) }),
   output: z.object({ target: z.string(), allowed: z.boolean(), reason: z.string() }),
+});
+
+/**
+ * Work mode: brings the VM's branches of every repository into its mirror on this host, under
+ * `refs/remotes/sandbox/` (forced: amend and rebase in the VM are followed; a branch deleted there
+ * goes). Only on a running host, in its operation queue: a stopped one is started first. The
+ * result has, per repository, the command that brings them into the user's repository
+ * (`workFetchCommand`).
+ */
+export const fetchWorkCommitsRpc = defineRpc({
+  name: "hosts.fetch-commits",
+  input: z.object({ name: z.string() }),
+  output: operationViewSchema,
 });
 
 export const removeHostRpc = defineRpc({
@@ -1081,8 +1114,8 @@ export const templateSchema = z.object({
   cpus: z.number().int().min(1).nullable().default(null),
   /** A context it pre-selects: creation still needs it selected again, with a fresh ticket. */
   kubeAccess: kubeAccessSchema.nullable().default(null),
-  /** Editable defaults for New sandbox. */
-  mode: workspaceModeSchema.default("clone"),
+  /** Editable defaults for New sandbox. Never the work mode: a template holds no project. */
+  mode: sourceModeSchema.default("clone"),
   mounts: z.array(mountInputSchema).default([]),
   createdAt: z.number(),
   updatedAt: z.number(),
@@ -1168,7 +1201,8 @@ export const saveTemplateRpc = defineRpc({
     memoryMiB: z.number().int().min(512).nullable().optional(),
     cpus: z.number().int().min(0).nullable().optional(),
     kubeAccess: kubeAccessSchema.nullable().optional(),
-    mode: workspaceModeSchema.optional(),
+    /** Clone or direct: a template never stores the work mode (New sandbox keeps it when one is picked). */
+    mode: sourceModeSchema.optional(),
     mounts: z.array(mountInputSchema).optional(),
   }),
   output: z.object({ template: templateViewSchema }),

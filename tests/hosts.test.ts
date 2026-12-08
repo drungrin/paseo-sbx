@@ -40,6 +40,7 @@ import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } f
 import {
   cancelCreation,
   createHost,
+  fetchHostCommits,
   prepareHost,
   hostConnection,
   hostLabel,
@@ -48,9 +49,13 @@ import {
   removeSandbox,
   startHost,
   stopHost,
+  type CreateHostInput,
   type HostDeps,
   type HostsApi,
 } from "../server/hosts/provision";
+import { saveProject } from "../server/hosts/projects";
+import { applyTemplate, saveTemplateFromHost } from "../server/hosts/templates";
+import { CHECK_SCRIPT, CLONE_SCRIPT, removeTree } from "../server/hosts/work-folder";
 import { hostName, isHostName, listRecords, readRecord, updateRecord, writeRecord } from "../server/hosts/records";
 import { hostSbxEnv, sbxRunner, type RunOptions, type SbxResult, type SbxRunner } from "../server/hosts/sbx";
 import { HostFronts } from "../server/hosts/kubernetes";
@@ -101,6 +106,9 @@ function record(overrides: Partial<HostRecord> = {}): HostRecord {
     branch: "main",
     mode: "clone",
     staging: join(paths.stagingDir, "paseo-host-app-0123abcd"),
+    project: null,
+    workFolder: null,
+    openRepo: null,
     mounts: [],
     gitDir: null,
     extraGitDirs: [],
@@ -1609,6 +1617,10 @@ describe("provisioning", () => {
   let nodeHere: boolean;
   let nodeDownloads: number;
   let node: NodeRuntime;
+  /** Work mode: each clone script's stdin, what the check prints (the names not cloned), and what a clone does. */
+  let cloneRuns: string[];
+  let cloneCheck: string;
+  let onClone: (vm: string, input: string) => Promise<SbxResult> = async () => ok();
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
@@ -1650,8 +1662,16 @@ describe("provisioning", () => {
     kubeSettings = { enabled: false, kubeconfig: "/fixture" };
     storedRefs = [WORKLOAD.ref, ...CATALOG.map((agent) => agent.ref)];
     let nextPort = 41234;
+    cloneRuns = [];
+    cloneCheck = "";
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
+      // Work mode: the clone script and its check, with their values on stdin.
+      if (args[0] === "exec" && args.at(-1) === CLONE_SCRIPT) {
+        cloneRuns.push(options!.input!);
+        return onClone(args[2], options!.input!);
+      }
+      if (args[0] === "exec" && args.at(-1) === CHECK_SCRIPT) return ok(cloneCheck);
       if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
       if (args[0] === "exec" && args[1] === "-i" && args.at(-1)?.includes(".paseo-sbx-front-key")) frontKeys.push(options!.input!);
       else if (args[0] === "exec" && args[1] === "-i") guestConfig = JSON.parse(options!.input!);
@@ -4018,6 +4038,10 @@ exec "${realGit}" "$@"
       "templates.save",
       "templates.edit",
       "templates.remove",
+      "projects.list",
+      "projects.save",
+      "projects.remove",
+      "hosts.fetch-commits",
       "hosts.remove",
     ]);
   });
@@ -4295,6 +4319,280 @@ exec "${realGit}" "$@"
       // Without `folders` (the UI before direct mode) nothing more is asked of git.
       expect(await branches({ source: join(root, "lone-wt") }, {})).toMatchObject({ git: true, gitDirOutside: false, current: "wt" });
       expect(await branches({ source: repo }, {})).toMatchObject({ git: true, gitDirOutside: false, branches: ["main"], current: "main" });
+    });
+  });
+
+  describe("work folder", () => {
+    let beta: string;
+    let betaWt: string;
+    let projectId: string;
+    const keyOf = (dir: string) => `git:${realpathSync(join(dir, ".git"))}`;
+    const folderOf = (name: string) => join(paths.workDir, name);
+    const mirrorOf = (name: string, repoName: string) => join(paths.mirrorsDir, name, `${repoName}.git`);
+    /** Whether the work folder was still there each time `sbx rm` ran. */
+    let atRm: boolean[];
+    /** What `sbx ls --json` lists. */
+    let listed: object[];
+
+    beforeEach(async () => {
+      onClone = async () => ok();
+      atRm = [];
+      listed = [];
+      gitRun(repo, "remote", "add", "origin", "https://user:tok3n@github.com/acme/app.git");
+      beta = makeRepo(join(root, "beta"));
+      betaWt = join(root, "beta-wt");
+      gitRun(beta, "worktree", "add", "-q", "-b", "feat", betaWt);
+      projectId = (await saveProject(paths, { name: "Shop", repos: [{ name: "a", path: repo }, { name: "b", path: betaWt }] })).id;
+      const base = deps.run;
+      deps.run = async (args, options) => {
+        // sbx mounts what a work-folder VM asks for.
+        if (args[0] === "inspect") {
+          const folder = folderOf(args[1]);
+          inspectMounts = [
+            { host_path: paths.paseoRuntime, container_target: paths.paseoRuntime, read_only: true },
+            { host_path: folder, container_target: folder, read_only: false },
+            { host_path: folder, container_target: "/workspaces", read_only: false },
+            ...["a", "b"].map((name) => ({ host_path: mirrorOf(args[1], name), container_target: `/run/paseo-sbx/sources/${name}.git`, read_only: true })),
+          ];
+        }
+        if (args[0] === "rm") atRm.push(existsSync(folderOf(args[2])));
+        if (args[0] === "ls" && args[1] === "--json") {
+          calls.push(args);
+          return ok(JSON.stringify(listed));
+        }
+        return base(args, options);
+      };
+    });
+
+    it("copies each repository, makes the VM over the work folder, clones them there before B and opens the first", async () => {
+      deps.networkRules = async (key) => (key === keyOf(repo) ? ["github.com"] : key === keyOf(beta) ? ["pypi.org", "github.com"] : []);
+      const created = await createHost(deps, hostsApi, { project: projectId, newBranch: "task-1" });
+      const name = created.record.name;
+      expect(name).toMatch(/^paseo-host-shop-[0-9a-f]{8}$/);
+      const folder = folderOf(name);
+      const create = calls.find((args) => args[0] === "create")!;
+      expect(create).not.toContain("--clone");
+      expect(beforeSkills(create).slice(-6)).toEqual([
+        WORKLOAD.ref,
+        folder,
+        `${folder}:/workspaces`,
+        `${mirrorOf(name, "a")}:/run/paseo-sbx/sources/a.git:ro`,
+        `${mirrorOf(name, "b")}:/run/paseo-sbx/sources/b.git:ro`,
+        `${paths.paseoRuntime}:ro`,
+      ]);
+      // Clean bare copies: the worktree's branch from its repository, no credentials, the source untouched.
+      expect(gitRun(mirrorOf(name, "a"), "rev-parse", "--is-bare-repository")).toBe("true");
+      expect(gitRun(mirrorOf(name, "b"), "rev-parse", "refs/heads/feat")).toBe(gitRun(betaWt, "rev-parse", "HEAD"));
+      expect(readFileSync(join(mirrorOf(name, "a"), "config"), "utf8")).not.toContain("tok3n");
+      expect(gitRun(repo, "branch", "--list", "task-1")).toBe("");
+      // One clone script per repository, then the check, all before B's setup.
+      expect(cloneRuns).toEqual(["a\nmain\ntask-1\norigin\nurl origin https://github.com/acme/app.git\n", "b\nfeat\ntask-1\n\n"]);
+      const at = (match: (args: string[]) => boolean) => calls.findIndex(match);
+      const cloned = at((args) => args.at(-1) === CLONE_SCRIPT);
+      const checked = at((args) => args.at(-1) === CHECK_SCRIPT);
+      const guest = at((args) => args[0] === "exec" && Boolean(args.at(-1)?.includes("/dev/urandom")));
+      expect(at((args) => args[0] === "inspect")).toBeLessThan(cloned);
+      expect(cloned).toBeLessThan(checked);
+      expect(checked).toBeLessThan(guest);
+      expect(calls[cloned].slice(0, 3)).toEqual(["exec", "-i", name]);
+      expect(hostsApi.workspaceCreates).toEqual([{ source: { kind: "directory", path: "/workspaces/a" }, title: "app/task-1" }]);
+      expect(created.record).toMatchObject({
+        mode: "work",
+        staging: null,
+        source: repo,
+        repository: keyOf(repo),
+        branch: "task-1",
+        workFolder: folder,
+        openRepo: "a",
+        state: "active",
+        project: {
+          id: projectId,
+          name: "Shop",
+          repos: [
+            { name: "a", source: repo, gitDir: realpathSync(join(repo, ".git")), repository: keyOf(repo), base: "main", newBranch: "task-1", mirror: mirrorOf(name, "a") },
+            { name: "b", source: betaWt, gitDir: realpathSync(join(beta, ".git")), repository: keyOf(beta), base: "feat", newBranch: "task-1", mirror: mirrorOf(name, "b") },
+          ],
+        },
+      });
+      // Every repository's network rules, once each.
+      expect(calls.filter((args) => args[0] === "policy" && args[1] === "allow" && args[4] === name).map((args) => args[5])).toEqual(["localhost:41235", "github.com", "pypi.org"]);
+    });
+
+    it("opens the repository asked for, on the branches given", async () => {
+      gitRun(repo, "branch", "develop");
+      const created = await createHost(deps, hostsApi, { project: projectId, openRepo: "b", branches: { a: "develop" } });
+      expect(cloneRuns.map((input) => input.split("\n").slice(0, 3))).toEqual([["a", "develop", ""], ["b", "feat", ""]]);
+      expect(hostsApi.workspaceCreates).toEqual([{ source: { kind: "directory", path: "/workspaces/b" }, title: "beta-wt/feat" }]);
+      expect(created.record).toMatchObject({ source: betaWt, repository: keyOf(beta), branch: "feat", openRepo: "b" });
+    });
+
+    it("refuses a project, branch or folder that does not fit, before anything is made", async () => {
+      gitRun(beta, "branch", "taken");
+      const docs = join(root, "docs");
+      mkdirSync(docs);
+      const refusals: [CreateHostInput, RegExp][] = [
+        [{ project: projectId, branches: { a: "nope" } }, /a: .* has no branch nope/],
+        [{ project: projectId, newBranch: "taken" }, /b: .* already has a branch taken/],
+        [{ project: projectId, newBranch: "main" }, /a: main is its base branch/],
+        [{ project: projectId, newBranch: "bad..name" }, /not a valid branch name/],
+        [{ project: projectId, openRepo: "c" }, /Shop has no repository c to open/],
+        [{ project: projectId, branches: { c: "main" } }, /Shop has no repository c$/],
+        [{ project: projectId, source: repo }, /takes a project, not a source folder/],
+        [{ project: projectId, branch: "main" }, /in branches, not branch/],
+        [{ mode: "clone", source: repo, project: projectId }, /choose the work mode/],
+        [{ mode: "work" }, /needs a project/],
+        [{ project: "p-000000" }, /no project p-000000/],
+        [{ project: projectId, mounts: [{ path: repo }] }, /is the project's repository a/],
+        [{ project: projectId, mounts: [{ path: docs, target: "/workspaces/docs" }] }, /overlaps \/workspaces/],
+      ];
+      for (const [input, error] of refusals) await expect(createHost(deps, hostsApi, input)).rejects.toThrow(error);
+      expect(calls.filter((args) => args[0] === "create" || args[0] === "exec")).toEqual([]);
+      expect(listRecords(paths)).toEqual([]);
+      expect(existsSync(paths.workDir)).toBe(false);
+      expect(existsSync(paths.mirrorsDir)).toBe(false);
+    });
+
+    it("removes the work folder and the copies of a failed creation the way Remove does, after the VM", async () => {
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "keep.txt"), "keep\n");
+      // The VM leaves a folder at mode 000 and links out of the work folder, then b is not a clone.
+      onClone = async (vm) => {
+        const folder = folderOf(vm);
+        mkdirSync(join(folder, "a", "locked"), { recursive: true });
+        chmodSync(join(folder, "a", "locked"), 0o000);
+        if (!existsSync(join(folder, "link-out"))) symlinkSync(outside, join(folder, "link-out"));
+        if (!existsSync(join(folder, "link-root"))) symlinkSync("/", join(folder, "link-root"));
+        return ok();
+      };
+      cloneCheck = "b\n";
+      await expect(createHost(deps, hostsApi, { project: projectId })).rejects.toThrow("/workspaces/b is not a git clone in the VM");
+      expect(atRm).toEqual([true]);
+      expect(listRecords(paths)).toEqual([]);
+      expect(readdirSync(paths.workDir)).toEqual([]);
+      expect(readdirSync(paths.mirrorsDir)).toEqual([]);
+      expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
+      expect(daemons.start).not.toHaveBeenCalled();
+    });
+
+    it("Recreate makes the VM again over the same work folder and copies, fetching nothing", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const name = created.record.name;
+      const folder = folderOf(name);
+      mkdirSync(join(folder, "a"), { recursive: true });
+      writeFileSync(join(folder, "a", "wip.txt"), "uncommitted\n");
+      // A VM sbx lists as stopped: a clone-mode host would be started for its commits.
+      listed = [{ name, status: "stopped" }];
+      cloneRuns = [];
+      const before = calls.length;
+      const after = await recreateHost(deps, hostsApi, name, { agents: ["claude", "codex"] });
+      const recreated = calls.slice(before);
+      expect(recreated.some((args) => args[0] === "exec" && args.at(-1) === "true")).toBe(false);
+      expect(readFileSync(join(folder, "a", "wip.txt"), "utf8")).toBe("uncommitted\n");
+      expect(existsSync(mirrorOf(name, "a"))).toBe(true);
+      const create = recreated.find((args) => args[0] === "create")!;
+      expect(beforeSkills(create).slice(-6, -1)).toEqual([WORKLOAD.ref, folder, `${folder}:/workspaces`, `${mirrorOf(name, "a")}:/run/paseo-sbx/sources/a.git:ro`, `${mirrorOf(name, "b")}:/run/paseo-sbx/sources/b.git:ro`]);
+      expect(cloneRuns).toHaveLength(2);
+      expect(recreated.findIndex((args) => args[0] === "rm")).toBeLessThan(recreated.findIndex((args) => args.at(-1) === CLONE_SCRIPT));
+      expect(hostsApi.workspaceCreates.at(-1)).toEqual({ source: { kind: "directory", path: "/workspaces/a" }, title: "app/main" });
+      expect(after).toMatchObject({ state: "active", mode: "work", workFolder: folder, project: created.record.project, mix: [{ id: "claude" }, { id: "codex" }] });
+
+      // A copy that is gone leaves nothing to build from: refused before anything changes.
+      rmSync(mirrorOf(name, "b"), { recursive: true });
+      const refused = calls.length;
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(/its copy of b .* is gone: nothing to build from, remove the host/);
+      expect(calls.slice(refused).filter((args) => args[0] === "rm" || args[0] === "create")).toEqual([]);
+    });
+
+    it("Remove takes the VM, then the work folder (following no link) and the copies, fetching nothing", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const name = created.record.name;
+      const folder = folderOf(name);
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "keep.txt"), "keep\n");
+      mkdirSync(join(folder, "a", "locked", "deep"), { recursive: true });
+      chmodSync(join(folder, "a", "locked"), 0o000);
+      symlinkSync(outside, join(folder, "a", "link-out"));
+      symlinkSync(join(repo, ".git"), join(folder, "repo-git"));
+      await removeHost(deps, hostsApi, name);
+      expect(atRm).toEqual([true]);
+      expect(existsSync(folder)).toBe(false);
+      expect(existsSync(join(paths.mirrorsDir, name))).toBe(false);
+      expect(readRecord(paths, name)).toBeNull();
+      expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
+      expect(gitRun(repo, "rev-parse", "--verify", "main")).toMatch(/^[0-9a-f]{40}$/);
+      expect(calls.some((args) => args.includes("git-upload-pack"))).toBe(false);
+    });
+
+    it("Start clones what is missing before B, and an archived host opens /workspaces/<openRepo>", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId, openRepo: "b" });
+      const name = created.record.name;
+      updateRecord(paths, name, { state: "archived", workspaceId: null });
+      const order: string[] = [];
+      onClone = async () => {
+        order.push("clone");
+        return ok();
+      };
+      daemons.start.mockImplementation(() => order.push("B"));
+      const opened: unknown[] = [];
+      hostsApi.client = (async () => ({
+        workspaces: {
+          async open(input: unknown) {
+            opened.push(input);
+            return { id: "ws_2" };
+          },
+        },
+        async dispose() {},
+      })) as never;
+      await expect(startHost(deps, hostsApi, name)).resolves.toMatchObject({ state: "active", workspaceId: "ws_2" });
+      expect(order).toEqual(["clone", "clone", "B"]);
+      expect(opened).toEqual([{ cwd: "/workspaces/b" }]);
+
+      // A work folder that is gone stops the Start, named.
+      updateRecord(paths, name, { state: "stopped" });
+      removeTree(folderOf(name));
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow(/\(its work folder\) is gone/);
+    });
+
+    it("Fetch commits runs only on a running work-folder host", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const name = created.record.name;
+      await expect(fetchHostCommits(deps, name)).rejects.toThrow(`${name}'s VM is not running: start it first`);
+      updateRecord(paths, name, { state: "stopped" });
+      await expect(fetchHostCommits(deps, name)).rejects.toThrow(/is stopped: start it first/);
+      writeRecord(paths, record());
+      await expect(fetchHostCommits(deps, "paseo-host-app-0123abcd")).rejects.toThrow(/not a work-folder sandbox/);
+      expect(calls.some((args) => args.includes("git-upload-pack"))).toBe(false);
+    });
+
+    it("gets the rules of every repository of its project when any of them changes", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const name = created.record.name;
+      writeRecord(paths, record({ name: "paseo-host-c-0000000c", source: "/src/other", repository: "git:/src/other/.git" }));
+      deps.run = async (args) => {
+        calls.push(args);
+        return args[1] === "ls" ? ok(JSON.stringify({ rules: [] })) : ok();
+      };
+      const rules = (key: string) => (key === keyOf(repo) ? ["github.com"] : key === keyOf(beta) ? ["pypi.org"] : ["other.example"]);
+      const before = calls.length;
+      await reconcileNetwork(deps, rules, new Set([keyOf(beta)]));
+      const allows = calls.slice(before).filter((args) => args[1] === "allow").map((args) => [args[4], args[5]]);
+      expect(allows).toEqual([
+        [name, "github.com"],
+        [name, "pypi.org"],
+      ]);
+    });
+
+    it("is turned into a template without its project, and a template keeps the work mode asked for", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const template = await saveTemplateFromHost(deps, { host: created.record.name, name: "From work" });
+      expect(template.mode).toBe("clone");
+      expect(JSON.stringify(template)).not.toContain(projectId);
+      const applied = await applyTemplate(deps, { template: template.id, project: projectId, kubeAccess: null });
+      expect(applied).toMatchObject({ mode: "work", project: projectId });
+      const direct = await applyTemplate(deps, { template: template.id, source: repo, mode: "direct", kubeAccess: null });
+      expect(direct.mode).toBe("direct");
     });
   });
 

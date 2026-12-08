@@ -9,7 +9,7 @@ import {
   type TemplateView,
 } from "../../shared/hosts";
 import { profileOf, profilesOf, resolveProfiles, rulesUnion, skillsUnion, type AgentProfile, type ProfileInput } from "../../shared/profiles";
-import type { MountInput, WorkspaceMode } from "../../shared/workspace";
+import type { MountInput, SourceMode } from "../../shared/workspace";
 import { agentModes, planEndpoint } from "./access";
 import { checkSecrets, mixOf } from "./agents";
 import { CredentialsUnreadable, keptToken, readHostCredentials, type Credentials } from "./credentials";
@@ -232,7 +232,8 @@ export async function saveTemplateFromHost(deps: TemplateDeps, input: SaveFromHo
       memoryMiB: record.memoryMiB,
       cpus: record.cpus || null,
       kubeAccess: record.kubeAccess,
-      mode: record.mode,
+      // A template holds no project: a work-folder host's is saved with the clone default.
+      mode: record.mode === "work" ? "clone" : record.mode,
       mounts: record.mounts.map(mountInputOf),
     },
     { secrets, endpoints },
@@ -253,7 +254,7 @@ export interface SaveTemplateInput {
   memoryMiB?: number | null;
   cpus?: number | null;
   kubeAccess?: { context: string; file: string } | null;
-  mode?: WorkspaceMode;
+  mode?: SourceMode;
   mounts?: MountInput[];
 }
 
@@ -516,7 +517,8 @@ export async function applyTemplate(deps: TemplateDeps, input: CreateRpcInput & 
     memoryMiB: input.memoryMiB !== undefined ? input.memoryMiB : template.memoryMiB,
     cpus: input.cpus !== undefined ? input.cpus : template.cpus,
     kubeAccess: input.kubeAccess ?? null,
-    mode: input.mode ?? template.mode,
+    // A template never has the work mode: one asked for (or a project given) is kept.
+    mode: input.mode ?? (input.project ? "work" : template.mode),
     mounts: input.mounts ?? template.mounts,
     template: { id: template.id, name: template.name },
   };

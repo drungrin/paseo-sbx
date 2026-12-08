@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostRecord } from "../../shared/hosts";
-import { checkTarget, GUEST_PROFILES, isInside, overlaps, type GitDirMount, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
+import type { WorkProject } from "../../shared/projects";
+import { checkTarget, GUEST_PROFILES, GUEST_SOURCES, GUEST_WORKSPACES, isInside, overlaps, type GitDirMount, type HostMount, type MountInput, type WorkspaceMode } from "../../shared/workspace";
 import type { RequestedMount } from "./mounts";
 import type { HostPaths } from "./paths";
 import type { SourceInfo } from "./staging";
@@ -194,6 +195,11 @@ export async function worktreeGitDirs(mounts: readonly MountInput[]): Promise<Ma
  * extras (one inside another would be reached through it, whatever its read-only says). Its
  * path in the sandbox passes `checkTarget`, and is apart from the workspace's, the plugin's state
  * (where the Paseo runtime and the clones are mounted), the other extras' and the git folder.
+ *
+ * Work mode: `primary` is the work folder (inside the plugin's state, which no extra may overlap,
+ * nor so the mirrors), no extra may overlap a repository of the project or its git folder
+ * (`reserved`: the VM gets only the mirrors' clean copies of them), and no path in the sandbox may
+ * overlap `/workspaces` or `/run/paseo-sbx/sources`.
  */
 export function planMounts(input: {
   mode: WorkspaceMode;
@@ -203,13 +209,21 @@ export function planMounts(input: {
   paths: HostPaths;
   /** `worktreeGitDirs` of the mounts. */
   worktrees?: ReadonlyMap<string, string>;
+  /** Work mode: host folders no extra (nor an extra's git folder) may overlap, with what each is (`projectFolders`). */
+  reserved?: readonly ReservedFolder[];
 }): PlannedMounts {
   const { mode, primary, gitDir, paths } = input;
+  const reserved = input.reserved ?? [];
   const stateRoot = canonicalPath(paths.root);
   const planned: HostMount[] = [];
   const targets: { at: string; path: string }[] = [];
   for (const mount of input.mounts) {
     const real = checkFolder(mount.path, paths);
+    const clash = reserved.find((folder) => overlaps(real, folder.path));
+    if (clash) {
+      const where = real === clash.path ? "is" : isInside(real, clash.path) ? "is inside" : "holds";
+      throw new Error(`${mount.path} ${where} ${clash.what} ${clash.path}: the VM gets only the plugin's clean copy of it`);
+    }
     if (overlaps(real, primary)) {
       const where = real === primary ? "is the workspace folder" : isInside(real, primary) ? "is inside the workspace folder" : "holds the workspace folder";
       const why = mode === "clone" ? "it would show the VM what the clone leaves out, such as .env" : "the VM already has it";
@@ -230,6 +244,10 @@ export function planMounts(input: {
     }
     const at = target ?? real;
     if (overlaps(at, primary)) throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps the workspace folder ${primary}`);
+    if (mode === "work") {
+      const guest = [GUEST_WORKSPACES, GUEST_SOURCES].find((path) => overlaps(at, path));
+      if (guest) throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps ${guest}, where the work folder's repositories are`);
+    }
     if (overlaps(at, stateRoot)) {
       throw new Error(`${mount.path}: its path in the sandbox ${at} overlaps the plugin's state ${stateRoot}, where the Paseo runtime and the clones are mounted`);
     }
@@ -253,6 +271,20 @@ export function planMounts(input: {
   return { mounts: planned, gitDir: covered ? null : gitDir, extraGitDirs: plannedGitDirs(input, planned, targets, stateRoot) };
 }
 
+/** A host folder no extra may overlap (`planMounts`), and what it is, for the error. */
+export interface ReservedFolder {
+  path: string;
+  what: string;
+}
+
+/** Work mode: the project's repositories and their git folders (`planMounts`'s `reserved`). */
+export function projectFolders(project: Pick<WorkProject, "repos">): ReservedFolder[] {
+  return project.repos.flatMap((repo) => [
+    { path: repo.source, what: `the project's repository ${repo.name}` },
+    ...(repo.gitDir === repo.source || isInside(repo.gitDir, repo.source) ? [] : [{ path: repo.gitDir, what: `the git folder of the project's repository ${repo.name}` }]),
+  ]);
+}
+
 /**
  * The extras' worktree git folders (`planMounts`): one mount each, read-only when every extra that
  * needs it is, left out when the VM already has it at its own path, writable if needed (the
@@ -261,7 +293,7 @@ export function planMounts(input: {
  * that worktree. Any other overlap with what the VM mounts is refused, as for an extra.
  */
 function plannedGitDirs(
-  input: { mode: WorkspaceMode; primary: string; gitDir: string | null; paths: HostPaths; worktrees?: ReadonlyMap<string, string> },
+  input: { mode: WorkspaceMode; primary: string; gitDir: string | null; paths: HostPaths; worktrees?: ReadonlyMap<string, string>; reserved?: readonly ReservedFolder[] },
   planned: readonly HostMount[],
   targets: readonly { at: string; path: string }[],
   stateRoot: string,
@@ -292,6 +324,8 @@ function plannedGitDirs(
     if ("error" in checked) throw why(`cannot be mounted at its own path, which ${checked.error}`);
     if (overlaps(dir, primary)) throw why(`holds the workspace folder ${primary}`);
     if (overlaps(dir, stateRoot)) throw why(`overlaps the plugin's state ${stateRoot}`);
+    const clash = (input.reserved ?? []).find((folder) => overlaps(dir, folder.path));
+    if (clash) throw why(`overlaps ${clash.what} ${clash.path}, which the VM gets only as the plugin's clean copy`);
     if (gitDir !== null && overlaps(dir, gitDir)) throw why(`overlaps the workspace's git folder ${gitDir}`);
     const other = targets.find((target) => overlaps(target.at, dir));
     if (other) throw why(`overlaps ${other.at}, where ${other.path} is mounted${planned.find((m) => (m.target ?? m.path) === other.at)?.readOnly ? " read-only" : ""}`);
@@ -307,14 +341,22 @@ export function mountInputOf(mount: HostMount): MountInput {
   return { path: mount.path, ...(mount.target ? { target: mount.target } : {}), readOnly: mount.readOnly };
 }
 
+/** Work mode: each repository's mirror on this host, mounted read-only at `/run/paseo-sbx/sources/<name>.git`. */
+export interface MirrorMount {
+  name: string;
+  path: string;
+}
+
 /**
  * `sbx create`'s workspace arguments: the workspace, the extras (`PATH[:TARGET][:ro]`), the git
  * folder, the Paseo runtime and the sandbox's profiles folder, read-only at `GUEST_PROFILES` (the VM
- * is made with `--skills off`; B's launch links each agent's skills there, `profileLinks`).
+ * is made with `--skills off`; B's launch links each agent's skills there, `profileLinks`). Work
+ * mode: the work folder (sbx's primary, at its own path) again at `/workspaces`, and the mirrors.
  */
-export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: string, profiles: string): string[] {
+export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: string, profiles: string, mirrors?: readonly MirrorMount[]): string[] {
   return [
     primary,
+    ...(mirrors ? [`${primary}:${GUEST_WORKSPACES}`, ...mirrors.map((mirror) => `${mirror.path}:${GUEST_SOURCES}/${mirror.name}.git:ro`)] : []),
     ...planned.mounts.map((mount) => [mount.path, ...(mount.target ? [mount.target] : []), ...(mount.readOnly ? ["ro"] : [])].join(":")),
     ...(planned.gitDir ? [planned.gitDir] : []),
     ...planned.extraGitDirs.map((dir) => (dir.readOnly ? `${dir.path}:ro` : dir.path)),
@@ -326,11 +368,19 @@ export function workspaceArgs(primary: string, planned: PlannedMounts, runtime: 
 /**
  * What `sbx inspect` must show (`mountProblems`): the Paseo runtime read-only, the profiles folder
  * read-only at `GUEST_PROFILES`, each extra, and in direct mode the workspace and the git folder,
- * writable at their own paths. In clone mode sbx's read-only mount of the source is its own.
+ * writable at their own paths. In clone mode sbx's read-only mount of the source is its own. In work
+ * mode the work folder, writable at its own path and at `/workspaces`, and each mirror, read-only.
  */
-export function requestedMounts(mode: WorkspaceMode, primary: string, planned: PlannedMounts, runtime: string, profiles: string): RequestedMount[] {
+export function requestedMounts(mode: WorkspaceMode, primary: string, planned: PlannedMounts, runtime: string, profiles: string, mirrors: readonly MirrorMount[] = []): RequestedMount[] {
   return [
     ...(mode === "direct" ? [{ path: primary, target: null, readOnly: false }] : []),
+    ...(mode === "work"
+      ? [
+          { path: primary, target: null, readOnly: false },
+          { path: primary, target: GUEST_WORKSPACES, readOnly: false },
+          ...mirrors.map((mirror) => ({ path: mirror.path, target: `${GUEST_SOURCES}/${mirror.name}.git`, readOnly: true })),
+        ]
+      : []),
     ...planned.mounts,
     ...(planned.gitDir ? [{ path: planned.gitDir, target: null, readOnly: false }] : []),
     ...planned.extraGitDirs.map((dir) => ({ path: dir.path, target: null, readOnly: dir.readOnly })),
@@ -352,9 +402,13 @@ export interface MissingFolder {
  * leading elsewhere (each was recorded canonical: a path that resolves elsewhere now was swapped
  * for a symlink, which the VM can do through a writable extra holding it).
  */
-export function missingFolders(record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir"> & { extraGitDirs?: readonly GitDirMount[] }): MissingFolder[] {
+export function missingFolders(
+  record: Pick<HostRecord, "mode" | "source" | "mounts" | "gitDir"> & { extraGitDirs?: readonly GitDirMount[] } & Partial<Pick<HostRecord, "workFolder" | "project">>,
+): MissingFolder[] {
   const folders: { path: string; what: string; extra: boolean }[] = [
     ...(record.mode === "direct" ? [{ path: record.source, what: "its workspace folder", extra: false }] : []),
+    ...(record.mode === "work" && record.workFolder ? [{ path: record.workFolder, what: "its work folder", extra: false }] : []),
+    ...(record.mode === "work" ? (record.project?.repos ?? []).map((repo) => ({ path: repo.mirror, what: `its copy of ${repo.name}`, extra: false })) : []),
     ...record.mounts.map((mount) => ({ path: mount.path, what: "an extra folder", extra: true })),
     ...(record.gitDir ? [{ path: record.gitDir, what: "its repository's git folder", extra: false }] : []),
     // Recreate, with the same extras, goes without it once it is gone (git then not working in that worktree).
