@@ -203,7 +203,8 @@ async function prepareWork(input: CreateHostInput, paths: HostPaths): Promise<{ 
   const openRepo = input.openRepo ?? project.repos[0].name;
   if (!project.repos.some((repo) => repo.name === openRepo)) throw new Error(`${project.name} has no repository ${openRepo} to open`);
   if (input.newBranch) await checkBranchName(input.newBranch);
-  const name = hostName(project.name);
+  // `hostName` keeps a path's last part: a project's `/` must not cut its name.
+  const name = hostName(project.name.replace(/\//g, "-"));
   const repos: WorkRepo[] = [];
   let uncommitted = 0;
   for (const repo of project.repos) {
@@ -822,8 +823,8 @@ export async function createHost(
           await removeSandbox(deps.run, name).catch((error: unknown) => {
             throw new Error(`its work folder and mirrors are kept, as the VM was not removed (${message(error)})`);
           });
-          removeWorkFolder(deps.paths, name);
-          removeMirrors(deps.paths, name);
+          await removeWorkFolder(deps.paths, name);
+          await removeMirrors(deps.paths, name);
         });
         copying = (async () => {
           for (const repo of work.project.repos) await makeMirror(repo.name, repo.source, repo.gitDir, repo.mirror, signal);
@@ -929,8 +930,8 @@ export async function removeHost(deps: HostDeps, hosts: HostsApi, name: string):
     // The host's own folder under staging: it holds the clone (or is the clone, for hosts created
     // before the clone kept the repository's name).
     rmSync(join(deps.paths.stagingDir, name), { recursive: true, force: true });
-    removeWorkFolder(deps.paths, name);
-    removeMirrors(deps.paths, name);
+    await removeWorkFolder(deps.paths, name);
+    await removeMirrors(deps.paths, name);
     removeFrontKey(deps.paths, name);
     removeHostCredentials(deps.paths, name);
     removeSkillsDir(deps.paths, name);

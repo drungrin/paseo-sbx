@@ -4493,6 +4493,27 @@ exec "${realGit}" "$@"
       expect(daemons.start).not.toHaveBeenCalled();
     });
 
+    it("runs no git in a repository inside the plugin's state, whatever the way in", async () => {
+      // A clone in a VM's work folder, with a clean filter the VM wrote: it must never run here.
+      const inState = makeRepo(join(paths.root, "work", "paseo-host-x-1", "app"));
+      const marker = join(root, "filter-ran");
+      gitRun(inState, "config", "filter.evil.clean", `touch '${marker}'; cat`);
+      writeFileSync(join(inState, ".gitattributes"), "* filter=evil\n");
+      writeFileSync(join(inState, "README.md"), "changed\n");
+      // A project file that points there (saving it would be refused first).
+      const id = "p-instate1";
+      writeFileSync(join(paths.root, "projects", `${id}.json`), JSON.stringify({ id, name: "In state", repos: [{ name: "app", path: inState, branch: "main" }], createdAt: 1, updatedAt: 1 }));
+      await expect(createHost(deps, hostsApi, { project: id })).rejects.toThrow(/app: .* is inside the plugin's state/);
+      await expect(createHost(deps, hostsApi, { source: inState })).rejects.toThrow(/is inside the plugin's state/);
+      const handlers = new Map<string, (input: object, context: object) => Promise<unknown>>();
+      registerHostHandlers({ handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never, deps, new HostObserver(deps, async () => 30), () => {
+        throw new Error("not in this test");
+      });
+      await expect(handlers.get("hosts.branches")!({ source: inState }, {})).rejects.toThrow(/is inside the plugin's state/);
+      expect(existsSync(marker)).toBe(false);
+      expect(calls.filter((args) => args[0] === "create")).toEqual([]);
+    });
+
     it("keeps the work folder and the copies of a failed creation whose VM could not be removed", async () => {
       cloneCheck = "b\n";
       rmFails = true;
@@ -4602,7 +4623,7 @@ exec "${realGit}" "$@"
 
       // A work folder that is gone stops the Start, named.
       updateRecord(paths, name, { state: "stopped" });
-      removeTree(folderOf(name));
+      await removeTree(folderOf(name));
       await expect(startHost(deps, hostsApi, name)).rejects.toThrow(/\(its work folder\) is gone/);
     });
 

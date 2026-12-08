@@ -399,10 +399,11 @@ export const reconcileHostsRpc = defineRpc({
 
 /**
  * Builds a sandbox host's VM again with these agents (its mix, now at the catalog's versions), keeping
- * its name, port, branch and staging clone. The VM's commits are first brought into the staging
- * clone, and nothing changes if that fails. Lost: uncommitted work in the VM (a work-folder host
- * keeps it: its work folder is mounted again, nothing fetched), and B's agents and their history. The host's own secrets in sbx go with the old VM; the new VM gets them again from
- * the plugin's credentials copy of the host, `secrets` winning.
+ * its name, port, branch and staging clone (a work-folder host: its work folder and mirrors). In clone
+ * mode the VM's commits are first brought into the staging clone, and nothing changes if that fails.
+ * Lost: uncommitted work in the VM (a work-folder host keeps it: its work folder is mounted again,
+ * nothing fetched), and B's agents and their history. The host's own secrets in sbx go with the old
+ * VM; the new VM gets them again from the plugin's credentials copy of the host, `secrets` winning.
  */
 export const recreateHostRpc = defineRpc({
   name: "hosts.recreate",

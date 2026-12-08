@@ -54,14 +54,16 @@ function forbiddenRoots(paths: HostPaths): { path: string; what: string }[] {
 
 /**
  * Refuses a repository the host's git is to read (`inspectSource` runs `git status`, whose clean
- * filters run what the repository's config says) that is in, or holds, the plugin's state, Paseo's
- * home or sbx's own state, compared canonical: a work folder there is written by a VM.
+ * filters run what the repository's config says) that is, or is inside, the plugin's state, Paseo's
+ * home or sbx's own state, compared canonical: a work folder there is written by a VM. One that
+ * holds them (dotfiles at the home) is the user's own config, and git does not enter a repository
+ * nested in it.
  */
 export function checkOutsideState(raw: string, paths: HostPaths): void {
   const real = canonicalPath(raw);
   for (const root of forbiddenRoots(paths)) {
-    if (overlaps(real, root.path)) {
-      const where = real === root.path ? "is" : isInside(real, root.path) ? "is inside" : "holds";
+    if (real === root.path || isInside(real, root.path)) {
+      const where = real === root.path ? "is" : "is inside";
       throw new Error(`${raw} ${where} ${root.what} (${root.path}): no sandbox starts from it`);
     }
   }

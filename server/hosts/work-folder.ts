@@ -1,4 +1,5 @@
-import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmod, lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { GUEST_SOURCES, GUEST_WORKSPACES } from "../../shared/workspace";
 import { MIRROR_SANDBOX_REFS, workFetchCommand, type WorkRepo } from "../../shared/projects";
@@ -47,11 +48,12 @@ export function makeWorkFolder(paths: HostPaths, vm: string): string {
  * Removes a folder a VM wrote, without following any link in it: the folders are first made
  * readable, writable and searchable by their owner (a VM can leave one at mode 000, which stops a
  * plain recursive removal partway), walking real folders only, then everything goes. A link is
- * removed, never its target. Gone already is fine.
+ * removed, never its target. Gone already is fine. Asynchronous: a work folder with `node_modules`
+ * holds many files, and the plugin's server keeps answering meanwhile.
  */
-export function removeTree(dir: string): void {
+export async function removeTree(dir: string): Promise<void> {
   try {
-    lstatSync(dir);
+    await lstat(dir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
@@ -59,20 +61,20 @@ export function removeTree(dir: string): void {
   const pending = [dir];
   while (pending.length > 0) {
     const folder = pending.pop()!;
-    const stat = lstatSync(folder);
+    const stat = await lstat(folder);
     if (!stat.isDirectory()) continue;
-    if ((stat.mode & 0o700) !== 0o700) chmodSync(folder, (stat.mode & 0o7777) | 0o700);
-    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    if ((stat.mode & 0o700) !== 0o700) await chmod(folder, (stat.mode & 0o7777) | 0o700);
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
       // A Dirent is the entry itself: a link to a folder is a link here, and is not walked.
       if (entry.isDirectory()) pending.push(join(folder, entry.name));
     }
   }
-  rmSync(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true });
 }
 
 /** Removes a sandbox's work folder (`removeTree`). */
-export function removeWorkFolder(paths: HostPaths, vm: string): void {
-  removeTree(workFolderOf(paths, vm));
+export function removeWorkFolder(paths: HostPaths, vm: string): Promise<void> {
+  return removeTree(workFolderOf(paths, vm));
 }
 
 /**
@@ -244,23 +246,36 @@ export interface FetchedRepo {
 /**
  * Brings every repository's branches from a running VM into its mirror, over `ext::` (`extUrl`): the
  * host's git runs only in the mirror, and only `git-upload-pack` in the VM reads the work folder.
- * Stops at the first repository that fails, named.
+ * A repository that fails does not stop the others: they are fetched, and then the failure is
+ * thrown, naming each repository that failed and the ones fetched all the same.
  */
 export async function fetchWorkCommits(paths: HostPaths, vm: string, repos: readonly WorkRepo[], signal?: AbortSignal): Promise<FetchedRepo[]> {
   ensureSbxStateLink(paths);
   const wrapper = writeExtWrapper(paths);
   const fetched: FetchedRepo[] = [];
+  const failed: string[] = [];
   for (const repo of repos) {
+    if (signal?.aborted) break;
     const { args, env } = fetchCommand(paths, repo.mirror, extUrl(wrapper, vm, repo.name));
     const ran = await gitRun(args, 600_000, signal, env);
-    if (!ran.ok) throw new Error(`cannot fetch ${repo.name}'s branches from the VM (${guestRepo(repo.name)}): ${ran.said}`);
+    if (!ran.ok) {
+      failed.push(`cannot fetch ${repo.name}'s branches from the VM (${guestRepo(repo.name)}): ${ran.said}`);
+      continue;
+    }
     const listed = await git(["-C", repo.mirror, "for-each-ref", "--format=%(refname)", `${MIRROR_SANDBOX_REFS}/`], 60_000, signal, env);
-    if (listed === null) throw new Error(`cannot list the branches fetched into ${repo.mirror}`);
+    if (listed === null) {
+      failed.push(`cannot list the branches fetched into ${repo.mirror}`);
+      continue;
+    }
     const branches = listed
       .split("\n")
       .filter(Boolean)
       .map((ref) => ref.slice(`${MIRROR_SANDBOX_REFS}/`.length));
     fetched.push({ name: repo.name, mirror: repo.mirror, branches, command: workFetchCommand(repo.mirror, vm) });
+  }
+  if (failed.length > 0) {
+    const done = fetched.length > 0 ? `; fetched all the same: ${fetched.map((repo) => `${repo.name} (${repo.command})`).join(", ")}` : "";
+    throw new Error(`${failed.join("; ")}${done}`);
   }
   return fetched;
 }

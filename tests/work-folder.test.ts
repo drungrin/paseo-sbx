@@ -37,9 +37,9 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "paseo-sbx-work-")));
   paths = hostPaths({ XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: "/tmp" }, join(root, "home"));
 });
-afterEach(() => {
+afterEach(async () => {
   // A test that failed halfway may leave a folder at mode 000.
-  removeTree(root);
+  await removeTree(root);
 });
 
 function git(cwd: string, ...args: string[]): string {
@@ -105,7 +105,7 @@ describe("mirrors", () => {
     const dest = mirrorPath(paths, "paseo-host-x-1", "app");
     await makeMirror("app", repo, join(repo, ".git"), dest);
     await expect(makeMirror("app", repo, join(repo, ".git"), dest)).rejects.toThrow(/already exists/);
-    removeMirrors(paths, "paseo-host-x-1");
+    await removeMirrors(paths, "paseo-host-x-1");
     expect(existsSync(join(paths.mirrorsDir, "paseo-host-x-1"))).toBe(false);
     // The repository itself is untouched.
     expect(git(repo, "rev-parse", "--verify", "main")).toMatch(/^[0-9a-f]{40}$/);
@@ -332,10 +332,30 @@ describe("Fetch commits' failure", () => {
       fetchWorkCommits(paths, "paseo-host-a-1", [{ name: "app", source: repo, gitDir: join(repo, ".git"), repository: repo, base: "main", newBranch: null, mirror }]),
     ).rejects.toThrow("cannot fetch app's branches from the VM (/workspaces/app): sandbox paseo-host-a-1 is not running");
   });
+
+  it("fetches the other repositories when one fails, and names both", async () => {
+    const repoA = makeRepo(join(root, "a"));
+    const repoB = makeRepo(join(root, "b"));
+    const mirrorA = await makeMirror("a", repoA, join(repoA, ".git"), mirrorPath(paths, "paseo-host-a-1", "a"));
+    const mirrorB = await makeMirror("b", repoB, join(repoB, ".git"), mirrorPath(paths, "paseo-host-a-1", "b"));
+    // The "VM": a's clone is broken, b's is served.
+    const vm = join(root, "vm");
+    mkdirSync(join(vm, "workspaces"), { recursive: true });
+    git(root, "clone", "-q", mirrorB, join(vm, "workspaces", "b"));
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "sbx"), `#!/bin/sh\n[ "$5" = /workspaces/a ] && { echo "a is broken" >&2; exit 1; }\nexec git-upload-pack "${vm}$5"\n`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${path}`;
+    const repo = (name: string, source: string, mirror: string) => ({ name, source, gitDir: join(source, ".git"), repository: source, base: "main", newBranch: null, mirror });
+    await expect(fetchWorkCommits(paths, "paseo-host-a-1", [repo("a", repoA, mirrorA), repo("b", repoB, mirrorB)])).rejects.toThrow(
+      /cannot fetch a's branches from the VM \(\/workspaces\/a\): a is broken; fetched all the same: b \(git fetch/,
+    );
+    expect(git(mirrorB, "rev-parse", "refs/remotes/sandbox/main")).toBe(git(repoB, "rev-parse", "main"));
+  });
 });
 
 describe("removing a work folder", () => {
-  it("removes a folder at mode 000 and links, never what a link leads to", () => {
+  it("removes a folder at mode 000 and links, never what a link leads to", async () => {
     const outside = join(root, "outside");
     mkdirSync(outside);
     writeFileSync(join(outside, "keep.txt"), "keep\n");
@@ -348,20 +368,20 @@ describe("removing a work folder", () => {
     symlinkSync(outside, join(folder, "link-out"));
     symlinkSync("/", join(folder, "link-root"));
     symlinkSync(join(outside, "keep.txt"), join(folder, "app", "file-out"));
-    removeWorkFolder(paths, "paseo-host-a-1");
+    await removeWorkFolder(paths, "paseo-host-a-1");
     expect(existsSync(folder)).toBe(false);
     expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
     // Gone already is fine.
-    expect(() => removeWorkFolder(paths, "paseo-host-a-1")).not.toThrow();
+    await expect(removeWorkFolder(paths, "paseo-host-a-1")).resolves.toBeUndefined();
   });
 
-  it("removes a link given as the folder itself, not its target", () => {
+  it("removes a link given as the folder itself, not its target", async () => {
     const outside = join(root, "outside");
     mkdirSync(outside);
     writeFileSync(join(outside, "keep.txt"), "keep\n");
     mkdirSync(paths.workDir, { recursive: true });
     symlinkSync(outside, workFolderOf(paths, "paseo-host-a-1"));
-    removeWorkFolder(paths, "paseo-host-a-1");
+    await removeWorkFolder(paths, "paseo-host-a-1");
     expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
   });
 
@@ -461,7 +481,10 @@ describe("projects", () => {
     writeFileSync(join(inState, ".gitattributes"), "* filter=evil\n");
     writeFileSync(join(inState, "README.md"), "changed\n");
     await expect(saveProject(paths, { name: "P", repos: [{ name: "app", path: inState }] })).rejects.toThrow(/app: .* is inside the plugin's state/);
-    await expect(saveProject(paths, { name: "P", repos: [{ name: "all", path: root }] })).rejects.toThrow(/all: .* holds the plugin's state/);
+    // One that holds the state (dotfiles at the home) is the user's own config: taken.
+    const home = makeRepo(join(root, "dotfiles-home"));
+    const holder = hostPaths({ XDG_STATE_HOME: join(home, ".local", "state"), XDG_RUNTIME_DIR: "/tmp" }, join(root, "home"));
+    await expect(saveProject(holder, { name: "Dotfiles", repos: [{ name: "home", path: home }] })).resolves.toMatchObject({ name: "Dotfiles" });
     expect(existsSync(marker)).toBe(false);
     expect(listProjects(paths)).toEqual([]);
   });

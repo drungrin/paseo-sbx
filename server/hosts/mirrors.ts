@@ -41,6 +41,6 @@ export async function makeMirror(name: string, source: string, gitDir: string, d
 }
 
 /** Removes a sandbox's mirrors (`removeTree`); none is fine. */
-export function removeMirrors(paths: HostPaths, vm: string): void {
-  removeTree(mirrorsOf(paths, vm));
+export function removeMirrors(paths: HostPaths, vm: string): Promise<void> {
+  return removeTree(mirrorsOf(paths, vm));
 }
