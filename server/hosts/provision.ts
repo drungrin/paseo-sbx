@@ -12,7 +12,7 @@ import { profileOf, profilesOf, resolveProfiles, rulesUnion, skillsUnion, type A
 import { accessEntries, modesOf, resolveAccess, type AgentAccess } from "./access";
 import { agentStates, approvalsOf, baseUrlOf, checkSecrets, credentialModes, guestProviders, mixOf, piFiles, servicesOf, type GuestEndpoint } from "./agents";
 import { approveCredentials } from "./bindings";
-import { GUEST_PORT, prepareGuest, readGuestPassword, type HostDaemons } from "./daemon";
+import { GUEST_PORT, prepareGuest, readGuestPassword, withLastExit, type HostDaemons } from "./daemon";
 import { pluginRulesOf, type Gateway } from "./gateway";
 import { requireConfirmedDownloads } from "./downloads";
 import { ensureKubectlKit } from "./kube-kit";
@@ -27,7 +27,8 @@ import { applyRepositoryRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
 import { checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
-import { syncPaseoRuntime, type PaseoInstall } from "./paseo-install";
+import { syncPaseoRuntime } from "./paseo-install";
+import type { NodeRuntime } from "./node-runtime";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostName, listRecords, readRecord, removeRecord, updateRecord, writeRecord } from "./records";
 import { repositoryKey, repositoryOf } from "./repository";
@@ -41,8 +42,10 @@ export interface HostDeps {
   paths: HostPaths;
   run: SbxRunner;
   daemons: HostDaemons;
-  /** This daemon's Paseo install: its node binary and `@getpaseo/cli` package (throws when there is none to mount). */
-  paseoInstall: () => PaseoInstall;
+  /** This daemon's `@getpaseo/cli` package (throws when there is none to mount). */
+  paseoInstall: () => string;
+  /** The pinned Node.js that runs Paseo in the VMs, downloaded once the user agreed. */
+  node: NodeRuntime;
   readGateway: () => Gateway | null;
   freePort: () => Promise<number>;
   waitHealthy: (port: number) => Promise<void>;
@@ -524,7 +527,9 @@ async function buildSandbox(deps: HostDeps, hosts: HostsApi, build: SandboxBuild
   await prepareGuest(deps.run, name, guestProviders(mix, agents, access, endpoints), piFiles(access, endpoints));
   undo.push(async () => deps.daemons.stop(name));
   deps.daemons.start(record);
-  await abortable(signal, deps.waitHealthy(port));
+  await abortable(signal, deps.waitHealthy(port)).catch((error: unknown) => {
+    throw withLastExit(error, deps.daemons.lastExit(name));
+  });
 
   step("Connecting it to this Paseo");
   const password = await readGuestPassword(deps.run, name);
@@ -577,6 +582,16 @@ async function catchUp(deps: HostDeps, name: string, repository: string, rules: 
 }
 
 /**
+ * The Paseo copy the VMs mount, on the pinned Node.js: downloaded first when it is not here, which
+ * the caller's confirmation already covered (`requireConfirmedDownloads`).
+ */
+export async function runtimeWithNode(deps: Pick<HostDeps, "paths" | "paseoInstall" | "node">): Promise<{ dir: string; changed: boolean }> {
+  const cli = deps.paseoInstall();
+  const node = await deps.node.ensure();
+  return syncPaseoRuntime(deps.paths, cli, { path: node, version: deps.node.build().version });
+}
+
+/**
  * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
  * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
  * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
@@ -600,7 +615,7 @@ export async function createHost(
   const branch = mode === "clone" ? (input.newBranch ?? base) : source.branch;
   const access = input.kubeAccess ? await deps.fronts.validateAccess(input.kubeAccess) : null;
   await requireSbxVersion(deps.run);
-  await requireConfirmedDownloads(deps.run, mix, access !== null, input.confirmedDownloads, "Nothing was created");
+  await requireConfirmedDownloads(deps.run, deps.node, mix, access !== null, input.confirmedDownloads, "Nothing was created");
   // Each creation gets a new name (random suffix): two of the same repository, on the same branch
   // or not, are two sandboxes, by design.
   const controller = new AbortController();
@@ -612,7 +627,7 @@ export async function createHost(
       throw error instanceof Cancelled ? new Error("Cancelled: nothing was created yet") : error;
     });
     await ensureInstance(deps.run);
-    const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
+    const paseoRuntime = (await abortable(signal, runtimeWithNode(deps))).dir;
     // The clone keeps the repository's name, which B shows as the project's.
     const hostDir = join(deps.paths.stagingDir, name);
     const staging = mode === "clone" ? join(hostDir, basename(source.root)) : null;
@@ -966,10 +981,10 @@ export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string
   const selected = input.kubeAccess === undefined ? (record.kubeAccess ? record : null) : input.kubeAccess;
   const access = selected ? await deps.fronts.validateAccess(selected, input.kubeAccess?.keep ? record : undefined) : null;
   await requireSbxVersion(deps.run);
-  await requireConfirmedDownloads(deps.run, mix, access !== null, input.confirmedDownloads, "Nothing was changed");
+  await requireConfirmedDownloads(deps.run, deps.node, mix, access !== null, input.confirmedDownloads, "Nothing was changed");
   await instanceReady();
   await ensureInstance(deps.run);
-  const paseoRuntime = (await syncPaseoRuntime(deps.paths, deps.paseoInstall())).dir;
+  const paseoRuntime = (await runtimeWithNode(deps)).dir;
   const repository = await repositoryOf(deps.paths, record);
   // New servers or skills given are checked as at creation; a host from before per-sandbox skills
   // gets every library skill. Otherwise it keeps its own, read once it is marked provisioning below.
@@ -1188,7 +1203,9 @@ export async function startHost(deps: HostDeps, hosts: HostsApi, name: string): 
   let workspaceId = record.workspaceId;
   try {
     deps.daemons.start(record);
-    await deps.waitHealthy(record.port);
+    await deps.waitHealthy(record.port).catch((error: unknown) => {
+      throw withLastExit(error, deps.daemons.lastExit(name));
+    });
     await hosts.update(registrationId, { enabled: true });
     if (record.state === "archived") {
       await waitOnline(hosts, record.registrationId, deps.onlineTimeoutMs ?? 60_000);

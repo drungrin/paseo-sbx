@@ -212,7 +212,7 @@ export function registerHostHandlers(
   });
   // What a creation or Recreate with these agents would download, for its confirmation.
   server.handle(hostDownloadsRpc, async ({ agents, kubernetes }) =>
-    pendingDownloads(deps.run, agents.flatMap((id) => catalogAgent(id) ?? []), kubernetes),
+    pendingDownloads(deps.run, deps.node, agents.flatMap((id) => catalogAgent(id) ?? []), kubernetes),
   );
   server.handle(listHostsRpc, async (_input, { paseo }) => {
     observer.attach(paseo.hosts);
@@ -534,7 +534,9 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
     return;
   }
   try {
-    const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall());
+    // Never a download here: without the pinned Node.js yet, the copy keeps the node it has.
+    const node = deps.node.cached();
+    const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall(), node ? { path: node, version: deps.node.build().version } : null);
     if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's install`);
   } catch (error) {
     console.warn(`[paseo-sbx] updating the sandbox hosts' Paseo copy: ${error instanceof Error ? error.message : error}`);

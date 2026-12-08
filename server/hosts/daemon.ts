@@ -288,6 +288,15 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
 
 export type FetchLike = (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
 
+/**
+ * A wait for B's health that failed, with how B's last launch ended when it did (its stderr says why,
+ * as a node that cannot load a library), so the error does not stop at the timeout.
+ */
+export function withLastExit(error: unknown, lastExit: string | null): unknown {
+  if (!lastExit || !(error instanceof Error) || !error.message.startsWith("B did not answer")) return error;
+  return new Error(`${error.message}; ${lastExit}`);
+}
+
 /** Waits for B's health endpoint; each try is cut at 2 s so a silent port cannot outlast the deadline. */
 export async function waitHealthy(port: number, timeoutMs = 60_000, fetchFn: FetchLike = fetch): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -338,7 +347,7 @@ export function sbxSpawner(paths: HostPaths, command = "sbx"): Spawner {
 export class HostDaemons {
   private readonly wanted = new Map<
     string,
-    { record: HostRecord; child: ChildProcess | null; failures: number; timer: NodeJS.Timeout | null; notices: string[] }
+    { record: HostRecord; child: ChildProcess | null; failures: number; timer: NodeJS.Timeout | null; notices: string[]; lastExit: string | null }
   >();
 
   constructor(
@@ -359,7 +368,7 @@ export class HostDaemons {
     this.companion?.start(record);
     const current = this.wanted.get(record.name);
     if (current?.child) return;
-    const entry = current ?? { record, child: null, failures: 0, timer: null, notices: [] };
+    const entry = current ?? { record, child: null, failures: 0, timer: null, notices: [], lastExit: null };
     entry.record = record;
     // A restart may be pending: launching now replaces it, never adds a second B.
     if (entry.timer) {
@@ -382,6 +391,11 @@ export class HostDaemons {
   /** What B's latest launch reported with `NOTICE_PREFIX` (a step that failed while B still started). */
   notices(name: string): string[] {
     return [...(this.wanted.get(name)?.notices ?? [])];
+  }
+
+  /** How B's latest launch ended, with the end of its stderr (`B exited (code 127): node: …`); null while none ended. */
+  lastExit(name: string): string | null {
+    return this.wanted.get(name)?.lastExit ?? null;
   }
 
   isRunning(name: string): boolean {
@@ -436,7 +450,9 @@ export class HostDaemons {
       entry.child = null;
       entry.failures = Date.now() - started > 60_000 ? 1 : entry.failures + 1;
       const delay = Math.min(30_000, 1000 * 2 ** (entry.failures - 1));
-      this.log(`${name}: B ${reason}, restarting in ${delay / 1000} s${stderr ? `: ${stderr.trim().slice(-300)}` : ""}`);
+      const why = stderr ? `: ${stderr.trim().slice(-300)}` : "";
+      entry.lastExit = `B ${reason}${why}`;
+      this.log(`${name}: B ${reason}, restarting in ${delay / 1000} s${why}`);
       entry.timer = setTimeout(() => {
         entry.timer = null;
         this.launch(name);

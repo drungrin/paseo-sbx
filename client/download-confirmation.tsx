@@ -20,7 +20,7 @@ interface Pending {
 }
 
 /**
- * Asks before a creation or Recreate makes sbx download images (`hosts.downloads`): `confirm`
+ * Asks before a creation or Recreate downloads images or the VMs' Node.js (`hosts.downloads`): `confirm`
  * resolves to the references the user agreed to (empty when nothing would download, with no
  * question), or null when they declined or the check failed (`error`): then nothing is to run.
  * Render `dialog` once in the screen.
@@ -81,7 +81,7 @@ function DownloadDialog({ pending, onDecline, onConfirm }: { pending: Pending; o
     >
       <View accessibilityLabel="Images to download" style={{ gap: 12 }}>
         <HelperText>
-          {`To ${verb} the VM, Docker Sandboxes needs these images, which may not be on this machine yet. The shell workload and the kits are pinned by digest; with Kubernetes, sbx's kit builder comes by its tag. Not now ${verb === "recreate" ? "changes" : "creates"} nothing.`}
+          {`To ${verb} the VM, these downloads are needed, which may not be on this machine yet. The shell workload and the kits are pinned by digest, Node.js by its SHA-256; with Kubernetes, sbx's kit builder comes by its tag. Not now ${verb === "recreate" ? "changes" : "creates"} and downloads nothing.`}
         </HelperText>
         {cacheError ? (
           <Alert tone="warning" title="Could not check which images this machine has" description={`${cacheError}. Every image is listed.`} />

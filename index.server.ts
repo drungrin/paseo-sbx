@@ -11,6 +11,7 @@ import { changedKeys } from "./server/hosts/network";
 import { reconcileMcp } from "./server/hosts/mcp";
 import { HostObserver } from "./server/hosts/observer";
 import { HostFronts } from "./server/hosts/kubernetes";
+import { nodeRuntime } from "./server/hosts/node-runtime";
 import { findPaseoInstall } from "./server/hosts/paseo-install";
 import { hostPaths } from "./server/hosts/paths";
 import { freeLoopbackPort, type HostDeps } from "./server/hosts/provision";
@@ -49,6 +50,7 @@ export default function contribute(server: PluginServerContext) {
     // Every launch of B goes through the instance check, whoever asks for it.
     daemons: new HostDaemons(sbxSpawner(hosts), hosts.paseoRuntime, undefined, instanceSecured, fronts),
     paseoInstall: () => findPaseoInstall(),
+    node: nodeRuntime(hosts.root),
     readGateway: () => readGateway(),
     fronts,
     freePort: freeLoopbackPort,

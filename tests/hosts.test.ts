@@ -8,7 +8,7 @@ import { CAPTURING_COMMITS, type HostRecord, type KubeSelection } from "../share
 import { GUEST_PROFILES } from "../shared/workspace";
 import { addSkills, syncSkills } from "../server/hosts/skills";
 import { saveRule } from "../server/hosts/rules";
-import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, type Spawner } from "../server/hosts/daemon";
+import { daemonArgs, GUEST_CONFIG, HostDaemons, prepareGuest, readGuestPassword, sbxSpawner, waitHealthy, withLastExit, type Spawner } from "../server/hosts/daemon";
 import { gatewayRuleOf, pluginRulesOf, readGateway } from "../server/hosts/gateway";
 import { blockedDestinations, changedKeys, checkAccess, reconcileSandboxRules, rulesApplyError, sandboxRules } from "../server/hosts/network";
 import { bringUpHosts, reconcileNetwork, registerHostHandlers, startHostRuntime } from "../server/hosts/handlers";
@@ -33,7 +33,8 @@ import {
 import { mountProblems } from "../server/hosts/mounts";
 import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
-import { findPaseoInstall, sharedNodeLibrary, syncPaseoRuntime, type PaseoInstall } from "../server/hosts/paseo-install";
+import { findPaseoInstall, syncPaseoRuntime, type RuntimeNode } from "../server/hosts/paseo-install";
+import { nodeBuild, nodeDownload, type NodeRuntime } from "../server/hosts/node-runtime";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import {
@@ -200,6 +201,21 @@ describe("sbx environment", () => {
     await vi.waitFor(() => expect(logged).toHaveLength(1));
     daemons.stopAll();
     expect(logged[0]).toMatch(/B exited \(code 1\).*is not the sandbox instance's state link/s);
+  });
+
+  it("keeps how B's last launch ended, its stderr included, for a wait that runs out", async () => {
+    writeFileSync(paths.sbxStateLink, "");
+    const daemons = new HostDaemons(sbxSpawner(paths, "false"), paths.paseoRuntime, () => undefined);
+    expect(daemons.lastExit(record().name)).toBeNull();
+    daemons.start(record());
+    await vi.waitFor(() => expect(daemons.lastExit(record().name)).toMatch(/^B exited \(code 1\): .*is not the sandbox instance's state link/s));
+    const timeout = new Error("B did not answer on 127.0.0.1:1 within 60 s (fetch failed)");
+    expect((withLastExit(timeout, daemons.lastExit(record().name)) as Error).message).toMatch(/^B did not answer .*\(fetch failed\); B exited \(code 1\): /s);
+    daemons.stopAll();
+    // Anything else, or nothing known about B, is left as it is.
+    expect(withLastExit(timeout, null)).toBe(timeout);
+    const other = new Error("Cancelled");
+    expect(withLastExit(other, "B exited (code 1)")).toBe(other);
   });
 
   it("calls back on Cancel only once sbx has exited", async () => {
@@ -1430,7 +1446,7 @@ describe("B", () => {
 
 describe("Paseo install", () => {
   /** A node prefix at `dir`, with the CLI in it or, given `prefix`, in that separate npm prefix. */
-  function fakeInstall(dir: string, version: string, prefix: string = dir): PaseoInstall {
+  function fakeInstall(dir: string, version: string, prefix: string = dir): { node: string; cli: string } {
     mkdirSync(join(dir, "bin"), { recursive: true });
     writeFileSync(join(dir, "bin", "node"), `node for ${version}`, { mode: 0o755 });
     const cli = join(prefix, "lib", "node_modules", "@getpaseo", "cli");
@@ -1441,7 +1457,13 @@ describe("Paseo install", () => {
     return { node: join(dir, "bin", "node"), cli };
   }
 
-  const standalone = () => null;
+  /** The pinned Node.js as the plugin keeps it (`nodeRuntime`). */
+  function pinnedNode(version: string, content = `pinned node ${version}`): RuntimeNode {
+    const path = join(root, "pinned", version, "bin", "node");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content, { mode: 0o755 });
+    return { path, version };
+  }
 
   /** A plugin-process script inside the CLI at `cli`, as the daemon runs it. */
   function pluginProcess(cli: string): string {
@@ -1454,72 +1476,79 @@ describe("Paseo install", () => {
 
   it("finds the CLI next to node", () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    expect(findPaseoInstall(install.node, null, standalone)).toEqual(install);
+    expect(findPaseoInstall(install.node, null)).toBe(install.cli);
     // A node with no CLI beside it, such as the desktop app's bundled runtime.
     mkdirSync(join(root, "bundled", "bin"), { recursive: true });
     writeFileSync(join(root, "bundled", "bin", "node"), "");
-    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), null, standalone)).toThrow(/no Paseo CLI install found for .* \(looked above no script/);
+    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), null)).toThrow(/no Paseo CLI install found for .* \(looked above no script/);
   });
 
   it("finds the CLI the daemon runs from in an npm prefix apart from node's", () => {
     // A system node with `npm config prefix ~/.npm-global`: the plugin process runs a script inside the CLI.
     const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
-    expect(findPaseoInstall(install.node, pluginProcess(install.cli), standalone)).toEqual(install);
+    expect(findPaseoInstall(install.node, pluginProcess(install.cli))).toBe(install.cli);
     // A script outside any CLI falls back to node's prefix, which has none here.
     writeFileSync(join(root, "elsewhere.js"), "");
-    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toThrow(/no Paseo CLI install/);
+    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"))).toThrow(/no Paseo CLI install/);
   });
 
   it("falls back to the CLI next to node when the script is outside any CLI", () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     writeFileSync(join(root, "elsewhere.js"), "");
-    expect(findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toEqual(install);
+    expect(findPaseoInstall(install.node, join(root, "elsewhere.js"))).toBe(install.cli);
   });
 
   it("prefers the CLI the daemon runs over another one next to node", () => {
     const stale = fakeInstall(join(root, "usr"), "0.18.2");
     const running = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
-    expect(findPaseoInstall(stale.node, pluginProcess(running.cli), standalone).cli).toBe(running.cli);
+    expect(findPaseoInstall(stale.node, pluginProcess(running.cli))).toBe(running.cli);
   });
 
-  it("refuses a node that links Node's shared libraries, which cannot run in the VM", () => {
+  it("copies the CLI with the pinned Node.js, never this daemon's node", async () => {
     const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
-    const distro = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibnode.so.115 => /lib/x86_64-linux-gnu/libnode.so.115 (0x00007f1)\n\tlibuv.so.1 => /lib/x86_64-linux-gnu/libuv.so.1 (0x00007f2)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f3)\n`;
-    expect(() => findPaseoInstall(install.node, pluginProcess(install.cli), () => distro)).toThrow(/links a shared libnode\.so\.115.*standalone node build/);
-  });
-
-  it("tells a standalone node from one linking Node's shared libraries", () => {
-    const official = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x1)\n\tlibstdc++.so.6 => /usr/lib/x86_64-linux-gnu/libstdc++.so.6 (0x2)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x3)\n\t/lib64/ld-linux-x86-64.so.2 (0x4)\n`;
-    expect(sharedNodeLibrary(official)).toBeNull();
-    expect(sharedNodeLibrary(null)).toBeNull();
-    expect(sharedNodeLibrary("\tlibuv.so.1 => /usr/lib/libuv.so.1 (0x1)\n\tlibc.so.6 => /usr/lib/libc.so.6 (0x2)\n")).toBe("libuv.so.1");
-  });
-
-  it("copies a CLI from an npm prefix apart from node's", async () => {
-    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
-    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
-    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("node for 0.19.0");
+    expect((await syncPaseoRuntime(paths, install.cli, pinnedNode("24.23.0"))).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("pinned node 24.23.0");
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
+    expect(JSON.parse(readFileSync(join(paths.paseoRuntime, ".stamp.json"), "utf8"))).toMatchObject({ node: "nodejs 24.23.0", cliVersion: "0.19.0" });
   });
 
-  it("refreshes the copy when only the node binary changed", async () => {
+  it("refreshes the copy when the pinned Node.js changes", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    await syncPaseoRuntime(paths, install);
-    writeFileSync(install.node, "a rebuilt node, longer than before", { mode: 0o755 });
-    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
-    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
+    await syncPaseoRuntime(paths, install.cli, pinnedNode("24.23.0"));
+    expect((await syncPaseoRuntime(paths, install.cli, pinnedNode("24.23.0"))).changed).toBe(false);
+    expect((await syncPaseoRuntime(paths, install.cli, pinnedNode("24.24.0"))).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("pinned node 24.24.0");
+  });
+
+  it("keeps the node a copy has while the pinned one is not downloaded, and refuses a first copy without it", async () => {
+    const first = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    await expect(syncPaseoRuntime(paths, first.cli, null)).rejects.toThrow(/Node\.js that runs Paseo in the VMs is not downloaded yet/);
+    // A copy made before the pinned Node.js (this daemon's node), as after an upgrade.
+    mkdirSync(join(paths.paseoRuntime, "bin"), { recursive: true });
+    writeFileSync(join(paths.paseoRuntime, "bin", "node"), "the host's node", { mode: 0o755 });
+    writeFileSync(join(paths.paseoRuntime, ".stamp.json"), JSON.stringify({ source: "old", cli: "0.18.2", node: "123:456" }));
+    // A Paseo upgrade on this host: the CLI follows, the node stays.
+    const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
+    expect((await syncPaseoRuntime(paths, second.cli, null)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("the host's node");
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
+    expect((await syncPaseoRuntime(paths, second.cli, null)).changed).toBe(false);
+    // Downloaded: every VM gets it.
+    expect((await syncPaseoRuntime(paths, second.cli, pinnedNode("24.23.0"))).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("pinned node 24.23.0");
   });
 
   it("removes what an unfinished copy of another process left", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     mkdirSync(join(paths.paseoRuntime, ".next-99999", "lib"), { recursive: true });
-    await syncPaseoRuntime(paths, install);
+    await syncPaseoRuntime(paths, install.cli, pinnedNode("24.23.0"));
     expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
   });
 
   it("syncs the copy once when asked twice at the same time", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    const results = await Promise.all([syncPaseoRuntime(paths, install), syncPaseoRuntime(paths, install)]);
+    const node = pinnedNode("24.23.0");
+    const results = await Promise.all([syncPaseoRuntime(paths, install.cli, node), syncPaseoRuntime(paths, install.cli, node)]);
     expect(results.map((result) => result.changed)).toEqual([true, false]);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
     expect(readdirSync(paths.paseoRuntime).sort()).toEqual([".stamp.json", "bin", "lib"]);
@@ -1529,19 +1558,20 @@ describe("Paseo install", () => {
     // The first layout was a link to the install.
     mkdirSync(dirname(paths.paseoRuntime), { recursive: true });
     symlinkSync(root, paths.paseoRuntime);
+    const node = pinnedNode("24.23.0");
     const first = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    const synced = await syncPaseoRuntime(paths, first);
+    const synced = await syncPaseoRuntime(paths, first.cli, node);
     expect(synced).toEqual({ dir: paths.paseoRuntime, changed: true });
     expect(paths.paseoRuntime).toMatch(/paseo-runtime$/);
     expect(lstatSync(paths.paseoRuntime).isDirectory()).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.18.2");
     expect(statSync(join(paths.paseoRuntime, "bin", "node")).mode & 0o111).not.toBe(0);
-    expect((await syncPaseoRuntime(paths, first)).changed).toBe(false);
+    expect((await syncPaseoRuntime(paths, first.cli, node)).changed).toBe(false);
 
-    // A node switch: the old prefix is gone, the copy follows the new one.
+    // A node switch on the host: the old prefix is gone, the copy follows the new CLI.
     const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
     rmSync(join(root, "node", "24.20.0"), { recursive: true });
-    expect((await syncPaseoRuntime(paths, second)).changed).toBe(true);
+    expect((await syncPaseoRuntime(paths, second.cli, node)).changed).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
     const cli = join(paths.paseoRuntime, "lib", "node_modules", "@getpaseo", "cli");
     expect(existsSync(join(cli, "only-in-0.18.2"))).toBe(false);
@@ -1570,11 +1600,15 @@ describe("provisioning", () => {
   let guestConfig: { agents?: { providers: Record<string, { enabled: boolean }> } } | null;
   /** The front keys written into the VM, in order. */
   let frontKeys: string[];
-  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean; notices: (name: string) => string[] };
+  let daemons: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; stopAll: ReturnType<typeof vi.fn>; isRunning: () => boolean; notices: (name: string) => string[]; lastExit: (name: string) => string | null };
   let deps: HostDeps;
   let kubeSettings: KubernetesSettings;
   /** The image references `sbx df --json` lists as stored: every catalog image unless a test takes one out. */
   let storedRefs: string[];
+  /** Whether the pinned Node.js is on this host, and how often the fake downloaded it. */
+  let nodeHere: boolean;
+  let nodeDownloads: number;
+  let node: NodeRuntime;
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
@@ -1583,7 +1617,24 @@ describe("provisioning", () => {
     writeFileSync(join(prefix, "bin", "node"), "");
     mkdirSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
     writeFileSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
-    const install: PaseoInstall = { node: join(prefix, "bin", "node"), cli: join(prefix, "lib", "node_modules", "@getpaseo", "cli") };
+    const install = join(prefix, "lib", "node_modules", "@getpaseo", "cli");
+    // The pinned Node.js, on this host unless a test takes it out (`nodeHere`).
+    nodeHere = true;
+    nodeDownloads = 0;
+    const pinned = join(root, "pinned-node", "bin", "node");
+    mkdirSync(dirname(pinned), { recursive: true });
+    writeFileSync(pinned, "pinned node", { mode: 0o755 });
+    node = {
+      build: () => nodeBuild("x64"),
+      cached: () => (nodeHere ? pinned : null),
+      ensure: async () => {
+        if (!nodeHere) {
+          nodeDownloads++;
+          nodeHere = true;
+        }
+        return pinned;
+      },
+    };
     calls = [];
     inspectMounts = [];
     skillsMounted = true;
@@ -1664,12 +1715,13 @@ describe("provisioning", () => {
       },
     };
     hostsApi = fakeHosts as unknown as typeof hostsApi;
-    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false, notices: () => [] };
+    daemons = { start: vi.fn(), stop: vi.fn(), stopAll: vi.fn(), isRunning: () => false, notices: () => [], lastExit: () => null };
     deps = {
       paths,
       run,
       daemons: daemons as never,
       paseoInstall: () => install,
+      node,
       readGateway: () => ({ baseUrl: "http://172.17.0.1:8317/", token: "sk-real" }),
       freePort: async () => nextPort++,
       waitHealthy: async () => undefined,
@@ -2070,6 +2122,37 @@ describe("provisioning", () => {
       expect(calls.filter((args) => !["version", "settings", "policy", "secret", "skills", "mcp", "df"].includes(args[0]))).toEqual([]);
       const recreated = await recreateHost(deps, hostsApi, name, { agents: ["codex", "pi"], confirmedDownloads: [catalogAgent("pi")!.ref] });
       expect(recreated.mix.map((entry) => entry.id)).toEqual(["codex", "pi"]);
+    });
+
+    it("makes or recreates no VM before the VMs' Node.js download is confirmed, and downloads it once it is", async () => {
+      nodeHere = false;
+      const pinned = nodeDownload(nodeBuild("x64")).ref;
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"] })).rejects.toThrow(/^Nothing was created: .*Node\.js 24\.23\.0/);
+      expect(nodeDownloads).toBe(0);
+      expect(listRecords(paths)).toEqual([]);
+      expect(calls.some((args) => args[0] === "create")).toBe(false);
+      await createHost(deps, hostsApi, { source: repo, agents: ["claude"], confirmedDownloads: [pinned] });
+      expect(nodeDownloads).toBe(1);
+      expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("pinned node");
+
+      // Gone again (say, removed by hand): a Recreate asks too.
+      const name = nameOf();
+      nodeHere = false;
+      deps.run = ((base) => async (args: string[], options?: RunOptions) => (args[0] === "ls" ? ok("[]") : base(args, options)))(deps.run);
+      await expect(recreateHost(deps, hostsApi, name, { agents: ["claude"] })).rejects.toThrow(/^Nothing was changed: .*nodejs\.org/);
+      expect(nodeDownloads).toBe(1);
+      await recreateHost(deps, hostsApi, name, { agents: ["claude"], confirmedDownloads: [pinned] });
+      expect(nodeDownloads).toBe(2);
+    });
+
+    it("says why B ended when a creation's wait for it runs out", async () => {
+      daemons.lastExit = () => "B exited (code 127): node: error while loading shared libraries: libatomic.so.1";
+      deps.waitHealthy = async () => {
+        throw new Error("B did not answer on 127.0.0.1:1 within 60 s (fetch failed)");
+      };
+      await expect(createHost(deps, hostsApi, { source: repo, agents: ["claude"] })).rejects.toThrow(
+        "B did not answer on 127.0.0.1:1 within 60 s (fetch failed); B exited (code 127): node: error while loading shared libraries: libatomic.so.1",
+      );
     });
 
     it("gives a Codex-only host no gateway, binds the OpenAI key and ChatGPT sign-in, and leaves Codex off without either", async () => {
