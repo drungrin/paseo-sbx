@@ -26,6 +26,10 @@ export interface HostPaths {
   sbxCache: string;
   /** Host-side staging clones, one per sandbox. */
   stagingDir: string;
+  /** Work mode: each sandbox's work folder (`work/<vm>`), which its VM writes. */
+  workDir: string;
+  /** Work mode: each sandbox's bare copies of its repositories (`mirrors/<vm>/<name>.git`), read-only to its VM. */
+  mirrorsDir: string;
   /** One JSON record per sandbox host. */
   recordsDir: string;
   /**
@@ -57,6 +61,8 @@ export function hostPaths(env: NodeJS.ProcessEnv = process.env, home = homedir()
     sbxConfig: join(root, "sbx", "config"),
     sbxCache: join(root, "sbx", "cache"),
     stagingDir: join(root, "staging"),
+    workDir: join(root, "work"),
+    mirrorsDir: join(root, "mirrors"),
     recordsDir: join(root, "records"),
     paseoRuntime: join(root, "paseo-runtime"),
     locksDir: join(root, "locks"),

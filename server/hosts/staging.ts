@@ -8,15 +8,32 @@ import { killOnAbort } from "./sbx";
  * hook through it; `status` still runs the clean filters the repository's config defines, as the
  * user's own git does there.
  */
-export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+export async function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+  const ran = await gitRun(args, timeoutMs, signal, env);
+  return ran.ok ? ran.stdout : null;
+}
+
+/**
+ * `git`, with what it said on a failure: the first line of its stderr, where the cause comes before
+ * git's own advice (a transport's own message, then "fatal: Could not read from remote repository."),
+ * or the failure itself.
+ */
+export function gitRun(
+  args: string[],
+  timeoutMs = 120_000,
+  signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ ok: true; stdout: string } | { ok: false; said: string }> {
   return new Promise((resolve) => {
     const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
       { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...(env ? { env } : {}) },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         release();
-        resolve(error ? null : stdout.trim());
+        if (!error) return resolve({ ok: true, stdout: stdout.trim() });
+        const first = `${stderr ?? ""}`.split("\n").map((line) => line.trim()).find(Boolean);
+        resolve({ ok: false, said: (first ?? error.message).slice(0, 300) });
       },
     );
     // Calls back once git has exited, so a cancelled clone has let go of its folder.
@@ -111,8 +128,26 @@ export async function cloneStaging(source: SourceInfo, branch: string, dest: str
     signal,
   );
   if (cloned === null) throw new Error(`cannot clone ${source.root} on branch ${branch}`);
-  const remotes = (await git(["-C", source.root, "config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"])) ?? "";
-  const network = remotes
+  const network = await networkRemotes(source.root);
+  if ((await git(["-C", dest, "remote", "remove", "origin"])) === null) throw new Error(`cannot drop the source path from the staging clone`);
+  await copyRemotes(dest, network, "the staging clone");
+}
+
+/** A remote's URL or push URL, as `networkRemotes` reads it. */
+export interface RemoteUrl {
+  name: string;
+  push: boolean;
+  url: string;
+}
+
+/**
+ * A repository's network remotes (URLs and push URLs, in its config's order), without credentials
+ * (`remoteUrlForVm`); local-path remotes are left out. `local`: its own config file only (a mirror's,
+ * which the plugin wrote), not the user's global one.
+ */
+export async function networkRemotes(repository: string, local = false): Promise<RemoteUrl[]> {
+  const remotes = (await git(["-C", repository, "config", ...(local ? ["--local"] : []), "--get-regexp", "^remote\\..*\\.(url|pushurl)$"])) ?? "";
+  return remotes
     .split("\n")
     .filter(Boolean)
     .map((line) => {
@@ -123,19 +158,29 @@ export async function cloneStaging(source: SourceInfo, branch: string, dest: str
     })
     .filter((remote) => isNetworkUrl(remote.url))
     .map((remote) => ({ ...remote, url: remoteUrlForVm(remote.url) }));
-  if ((await git(["-C", dest, "remote", "remove", "origin"])) === null) throw new Error(`cannot drop the source path from the staging clone`);
-  // A remote may have several URLs and push URLs: URLs first (the first adds the remote, the others
-  // join it), then push URLs. A push URL whose remote has no network URL is dropped with it.
+}
+
+/**
+ * The remotes in the order to add them: a remote may have several URLs and push URLs, so URLs first
+ * (the first adds the remote, the others join it), then push URLs. A push URL whose remote has no
+ * network URL is dropped with it.
+ */
+export function remotesInOrder(network: readonly RemoteUrl[]): RemoteUrl[] {
+  const named = new Set(network.filter((remote) => !remote.push).map((remote) => remote.name));
+  return [...network.filter((remote) => !remote.push), ...network.filter((remote) => remote.push && named.has(remote.name))];
+}
+
+/** Adds the remotes (`remotesInOrder`) to the repository at `dest`, `what` naming it in errors. */
+export async function copyRemotes(dest: string, network: readonly RemoteUrl[], what: string): Promise<void> {
   const added = new Set<string>();
-  for (const remote of [...network.filter((r) => !r.push), ...network.filter((r) => r.push)]) {
-    if (remote.push && !added.has(remote.name)) continue;
+  for (const remote of remotesInOrder(network)) {
     const args = remote.push
       ? ["remote", "set-url", "--add", "--push", remote.name, remote.url]
       : added.has(remote.name)
         ? ["remote", "set-url", "--add", remote.name, remote.url]
         : ["remote", "add", remote.name, remote.url];
     if ((await git(["-C", dest, ...args])) === null) {
-      throw new Error(`cannot copy remote ${remote.name} to the staging clone`);
+      throw new Error(`cannot copy remote ${remote.name} to ${what}`);
     }
     added.add(remote.name);
   }

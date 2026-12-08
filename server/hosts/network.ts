@@ -1,6 +1,17 @@
 import { NETWORK_RULE } from "../../shared/settings";
 import { HostSbxError, sbxOk, type SbxRunner } from "./sbx";
 
+/**
+ * The repository rules a host gets: every rule of each of its repositories (`repositoriesOf`: a
+ * work-folder host has its project's), once each, in order. The one place creation, its catch-up and
+ * `reconcileNetwork` work them out.
+ */
+export async function hostRules(repositories: readonly string[], rules: (repository: string) => readonly string[] | Promise<readonly string[]>): Promise<string[]> {
+  const all: string[] = [];
+  for (const repository of new Set(repositories)) all.push(...(await rules(repository)));
+  return [...new Set(all)];
+}
+
 /** Where a sandbox's allow rule comes from. */
 export type RuleSource = "kit" | "gateway" | "front" | "endpoint" | "repository";
 

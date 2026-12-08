@@ -6,10 +6,23 @@ import { z } from "zod";
  *   VM (`sbx create --clone`). Untracked files such as `.env` stay on this host.
  * - `direct`: the folder itself, mounted read-write at its own path. The agents see everything in
  *   it and change it in place.
+ * - `work`: a project's repositories (`shared/projects.ts`), each cloned in the VM at
+ *   `/workspaces/<name>` from a clean copy the plugin keeps (its mirror), in a work folder of the
+ *   plugin's that the VM writes and Recreate keeps.
  */
-export const WORKSPACE_MODES = ["clone", "direct"] as const;
+export const WORKSPACE_MODES = ["clone", "direct", "work"] as const;
 export const workspaceModeSchema = z.enum(WORKSPACE_MODES);
 export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
+
+/** The modes of one source folder, the ones a template keeps: it never stores the work mode or a project. */
+export const SOURCE_MODES = ["clone", "direct"] as const;
+export const sourceModeSchema = z.enum(SOURCE_MODES);
+export type SourceMode = z.infer<typeof sourceModeSchema>;
+
+/** Where a work-folder sandbox's clones are, in the VM: its work folder, mounted again here. */
+export const GUEST_WORKSPACES = "/workspaces";
+/** Where a work-folder sandbox's mirrors are mounted read-only in the VM (`<name>.git` each). */
+export const GUEST_SOURCES = "/run/paseo-sbx/sources";
 
 /**
  * An extra folder as asked for: a host path, the path in the sandbox (the host path when omitted)

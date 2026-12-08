@@ -506,7 +506,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
       memoryMiB: memoryMiB === "invalid" ? null : memoryMiB,
       cpus: cpuCount === "invalid" ? null : cpuCount,
       kubeAccess: templateKubeAccess(kubernetes, grant, template?.kubeAccess ?? null),
-      mode,
+      // A template never stores the work mode.
+      mode: mode === "work" ? ("clone" as const) : mode,
       mounts: mountPayload(extras),
     };
   }
