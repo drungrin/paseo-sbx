@@ -205,17 +205,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const settingsReady = settings.status === "ready";
   // In work mode the folder picked before (hidden) is not the sandbox's: its choices are not used.
   const ownRepository = working ? null : repository;
-  function repositoryMix() {
+  function repositoryMix(repository: string | null = ownRepository) {
     if (settings.status !== "ready") return;
-    const repository = ownRepository;
     const own = repository ? knownMix(settings.values.hostAgents[repository] ?? []) : [];
     const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
   }
   // Each repository starts from the mode and extra folders last chosen for it.
-  function repositoryWorkspace() {
+  function repositoryWorkspace(repository: string | null = ownRepository) {
     if (settings.status !== "ready") return;
-    const repository = ownRepository;
     setMode(repository ? (settings.values.hostWorkspaceMode[repository] ?? "clone") : "clone");
     // A sibling worktree remembered as an extra is this folder itself here: left out.
     const root = branches.data?.root;
@@ -224,6 +222,15 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   useEffect(() => {
     if (!fromTemplate.current) repositoryMix();
   }, [repository, settingsReady]);
+  // Out of the work mode, back to the folder's own choices (the work mode left them out); the mode clicked stays.
+  function toFolder(next: WorkspaceMode) {
+    if (working && !fromTemplate.current) {
+      repositoryMix(repository);
+      repositoryWorkspace(repository);
+    }
+    setWorking(false);
+    setMode(next);
+  }
   useEffect(() => {
     if (!fromTemplate.current) repositoryWorkspace();
   }, [repository, branches.data?.root, settingsReady]);
@@ -664,20 +671,14 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 accessibilityLabel={cloneable ? MODE_TEXT.clone.title : `${MODE_TEXT.clone.title}. ${cloneReason}`}
                 selected={effectiveMode === "clone"}
                 disabled={!cloneable}
-                onPress={() => {
-                  setWorking(false);
-                  setMode("clone");
-                }}
+                onPress={() => toFolder("clone")}
               />
               <ChoiceCard
                 mode="radio"
                 title={MODE_TEXT.direct.title}
                 description={MODE_TEXT.direct.description}
                 selected={effectiveMode === "direct"}
-                onPress={() => {
-                  setWorking(false);
-                  setMode("direct");
-                }}
+                onPress={() => toFolder("direct")}
               />
               <ChoiceCard
                 mode="radio"
@@ -690,7 +691,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                   // The folder's remembered agents and extra folders are not the work folder's: the
                   // general defaults, as No template gives (a template's choices stay).
                   if (!fromTemplate.current) {
-                    setMix(settings.status === "ready" && knownMix(settings.values.hostAgentsDefault).length > 0 ? knownMix(settings.values.hostAgentsDefault) : [...DEFAULT_MIX]);
+                    repositoryMix(null);
                     setExtras([]);
                   }
                 }}
