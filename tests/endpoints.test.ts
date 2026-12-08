@@ -246,6 +246,26 @@ describe("B's endpoints", () => {
     expect(script.indexOf("modelProvider")).toBeLessThan(script.indexOf("exec paseo daemon run"));
   });
 
+  it("starts B with the VM user's login shell as SHELL, or bash, and 24-bit colour for its terminals", () => {
+    const record = hostRecordSchema.parse({ name: "paseo-host-app-0123abcd", source: "/s", branch: "main", staging: "/st", port: 1, registrationId: null, serverId: null, state: "active", error: null, createdAt: 1, access: [] });
+    const home = mkdtempSync(join(tmpdir(), "psbx-shell-"));
+    try {
+      const bin = join(home, ".local/bin");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "paseo"), '#!/bin/sh\n[ "$1 $2" = "daemon run" ] && echo "$SHELL $COLORTERM"\nexit 0\n', { mode: 0o755 });
+      const run = () => spawnSync("sh", ["-c", daemonArgs(record, join(home, "rt")).at(-1)!], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" }).stdout.trim();
+      writeFileSync(join(bin, "getent"), "#!/bin/sh\necho 'agent:x:1000:1000:agent:/home/agent:/bin/sh'\n", { mode: 0o755 });
+      expect(run()).toBe("/bin/sh truecolor");
+      // No entry, or a login shell that is not there: bash.
+      writeFileSync(join(bin, "getent"), "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+      expect(run()).toBe("/bin/bash truecolor");
+      writeFileSync(join(bin, "getent"), "#!/bin/sh\necho 'agent:x:1000:1000:agent:/home/agent:/nowhere/zsh'\n", { mode: 0o755 });
+      expect(run()).toBe("/bin/bash truecolor");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("reports a failed modelProvider write as a notice and still starts B", () => {
     const record = hostRecordSchema.parse({ name: "paseo-host-app-0123abcd", source: "/s", branch: "main", staging: "/st", port: 1, registrationId: null, serverId: null, state: "active", error: null, createdAt: 1, access: [entry("antigravity", {})] });
     const home = mkdtempSync(join(tmpdir(), "psbx-agy-"));

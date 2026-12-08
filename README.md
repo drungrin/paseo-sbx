@@ -239,7 +239,7 @@ A template is what a new sandbox starts from: its agents and their access (an en
 
 ## Working with a sandbox host
 
-- **Open** in **Sandbox hosts**, or the host in the app's host list, gets you to its workspace. Agents and terminals on that host run in the VM.
+- **Open** in **Sandbox hosts**, or the host in the app's host list, gets you to its workspace. Agents and terminals on that host run in the VM. A terminal there runs the VM user's login shell (bash), with the image's banner and prompt, as `sbx exec -it <sandbox> bash` does; a host gets it the next time its B starts.
 - **Commits come back by fetching.** sbx adds a remote named `sandbox-<sandbox>` to the staging clone (**Details** shows both). Run `git fetch sandbox-<sandbox>` in the staging clone, then fetch from the staging clone in your repository:
 
   ```bash
