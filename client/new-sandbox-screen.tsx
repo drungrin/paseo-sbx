@@ -297,7 +297,8 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // Skills and MCP servers: what is chosen, else the defaults a creation without them gets.
   const libraryNames = library.data && !library.data.error ? library.data.skills.map((skill) => skill.name) : null;
   const registryNames = registry.data?.listed ? registry.data.servers.map((server) => server.name) : null;
-  const preselection = settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
+  // A work-folder sandbox has no one repository's pre-selection: none, and the form sends what it shows.
+  const preselection = !working && settings.status === "ready" && repository ? (settings.values.hostMcp[repository] ?? []) : [];
   const ruleNames = rulesLibrary.data ? rulesLibrary.data.rules.map((rule) => rule.name) : null;
   // An agent without a profile in the form (none chosen yet, or just added): the template's fallback,
   // else every library skill, no rules, MCP on (what a creation without profiles gives it).
@@ -445,7 +446,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               ...(typeof cpuCount === "number" ? { cpus: cpuCount } : {}),
               // No profile chosen: the server's default (every library skill for every agent, no rules, MCP on).
               ...(profiles !== null ? { skills: shownSkills, profiles: profilesPayload() } : {}),
-              ...(mcp !== null ? { mcp } : {}),
+              ...(mcp !== null ? { mcp } : working ? { mcp: shownMcp } : {}),
             }),
       },
       {
@@ -884,7 +885,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
               />
             ) : null}
 
-            <HelperText>Your agents, workspace mode and extra folders are remembered as the starting choice for this repository or folder. Use the settings button on an agent to configure credentials or inspect network hosts.</HelperText>
+            <HelperText>
+              {working
+                ? "Use the settings button on an agent to configure credentials or inspect network hosts. A work-folder sandbox remembers nothing as a repository's next choice."
+                : "Your agents, workspace mode and extra folders are remembered as the starting choice for this repository or folder. Use the settings button on an agent to configure credentials or inspect network hosts."}
+            </HelperText>
           </Card>
         </Section>
 
@@ -966,7 +971,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
             <Divider />
             <Field
               label={`MCP servers (${mcpSummary})`}
-              hint={template ? "Reached through sbx's gateway. Change them later in Details → MCP." : "Starts from this repository's last choice. Reached through sbx's gateway; change them later in Details → MCP."}
+              hint={template || working ? "Reached through sbx's gateway. Change them later in Details → MCP." : "Starts from this repository's last choice. Reached through sbx's gateway; change them later in Details → MCP."}
             >
               {registryNames ? (
                 registryNames.length + shownMcp.length > 0 ? (
@@ -1439,7 +1444,7 @@ function WorkspaceSummaryCard({
           </Text>
         ) : (
           <Text style={{ color: tokens.mutedForeground, fontSize: 11, textAlign: "center" }}>
-            {mode === "direct" ? "The VM works in your folder itself." : "Your local working copy stays untouched."}
+            {mode === "direct" ? "The VM works in your folder itself." : mode === "work" ? "Your repositories stay untouched: the VM gets copies." : "Your local working copy stays untouched."}
           </Text>
         )}
       </View>
