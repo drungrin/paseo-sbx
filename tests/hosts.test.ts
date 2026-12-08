@@ -33,7 +33,7 @@ import {
 import { mountProblems } from "../server/hosts/mounts";
 import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
-import { findPaseoInstall, syncPaseoRuntime } from "../server/hosts/paseo-install";
+import { findPaseoInstall, sharedNodeLibrary, syncPaseoRuntime, type PaseoInstall } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import {
@@ -1429,27 +1429,83 @@ describe("B", () => {
 });
 
 describe("Paseo install", () => {
-  function fakeInstall(dir: string, version: string): string {
+  /** A node prefix at `dir`, with the CLI in it or, given `prefix`, in that separate npm prefix. */
+  function fakeInstall(dir: string, version: string, prefix: string = dir): PaseoInstall {
     mkdirSync(join(dir, "bin"), { recursive: true });
     writeFileSync(join(dir, "bin", "node"), `node for ${version}`, { mode: 0o755 });
-    const cli = join(dir, "lib", "node_modules", "@getpaseo", "cli");
+    const cli = join(prefix, "lib", "node_modules", "@getpaseo", "cli");
     mkdirSync(join(cli, "bin"), { recursive: true });
     writeFileSync(join(cli, "bin", "paseo"), version, { mode: 0o755 });
-    writeFileSync(join(cli, "package.json"), JSON.stringify({ version }));
+    writeFileSync(join(cli, "package.json"), JSON.stringify({ name: "@getpaseo/cli", version }));
     writeFileSync(join(cli, `only-in-${version}`), "");
-    return dir;
+    return { node: join(dir, "bin", "node"), cli };
   }
 
-  it("finds the install next to node", () => {
+  const standalone = () => null;
+
+  /** A plugin-process script inside the CLI at `cli`, as the daemon runs it. */
+  function pluginProcess(cli: string): string {
+    const server = join(cli, "node_modules", "@getpaseo", "server");
+    mkdirSync(join(server, "dist"), { recursive: true });
+    writeFileSync(join(server, "package.json"), JSON.stringify({ name: "@getpaseo/server" }));
+    writeFileSync(join(server, "dist", "plugin-process.js"), "");
+    return join(server, "dist", "plugin-process.js");
+  }
+
+  it("finds the CLI next to node", () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    expect(findPaseoInstall(join(install, "bin", "node"))).toBe(install);
-    expect(() => findPaseoInstall(join(root, "nowhere", "bin", "node"))).toThrow();
+    expect(findPaseoInstall(install.node, null, standalone)).toEqual(install);
+    // A node with no CLI beside it, such as the desktop app's bundled runtime.
+    mkdirSync(join(root, "bundled", "bin"), { recursive: true });
+    writeFileSync(join(root, "bundled", "bin", "node"), "");
+    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), null, standalone)).toThrow(/no Paseo CLI install found for .* \(looked above no script/);
+  });
+
+  it("finds the CLI the daemon runs from in an npm prefix apart from node's", () => {
+    // A system node with `npm config prefix ~/.npm-global`: the plugin process runs a script inside the CLI.
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    expect(findPaseoInstall(install.node, pluginProcess(install.cli), standalone)).toEqual(install);
+    // A script outside any CLI falls back to node's prefix, which has none here.
+    writeFileSync(join(root, "elsewhere.js"), "");
+    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toThrow(/no Paseo CLI install/);
+  });
+
+  it("falls back to the CLI next to node when the script is outside any CLI", () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    writeFileSync(join(root, "elsewhere.js"), "");
+    expect(findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toEqual(install);
+  });
+
+  it("prefers the CLI the daemon runs over another one next to node", () => {
+    const stale = fakeInstall(join(root, "usr"), "0.18.2");
+    const running = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    expect(findPaseoInstall(stale.node, pluginProcess(running.cli), standalone).cli).toBe(running.cli);
+  });
+
+  it("refuses a node that links Node's shared libraries, which cannot run in the VM", () => {
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    const distro = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibnode.so.115 => /lib/x86_64-linux-gnu/libnode.so.115 (0x00007f1)\n\tlibuv.so.1 => /lib/x86_64-linux-gnu/libuv.so.1 (0x00007f2)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f3)\n`;
+    expect(() => findPaseoInstall(install.node, pluginProcess(install.cli), () => distro)).toThrow(/links a shared libnode\.so\.115.*standalone node build/);
+  });
+
+  it("tells a standalone node from one linking Node's shared libraries", () => {
+    const official = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x1)\n\tlibstdc++.so.6 => /usr/lib/x86_64-linux-gnu/libstdc++.so.6 (0x2)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x3)\n\t/lib64/ld-linux-x86-64.so.2 (0x4)\n`;
+    expect(sharedNodeLibrary(official)).toBeNull();
+    expect(sharedNodeLibrary(null)).toBeNull();
+    expect(sharedNodeLibrary("\tlibuv.so.1 => /usr/lib/libuv.so.1 (0x1)\n\tlibc.so.6 => /usr/lib/libc.so.6 (0x2)\n")).toBe("libuv.so.1");
+  });
+
+  it("copies a CLI from an npm prefix apart from node's", async () => {
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("node for 0.19.0");
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
   });
 
   it("refreshes the copy when only the node binary changed", async () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
     await syncPaseoRuntime(paths, install);
-    writeFileSync(join(install, "bin", "node"), "a rebuilt node, longer than before", { mode: 0o755 });
+    writeFileSync(install.node, "a rebuilt node, longer than before", { mode: 0o755 });
     expect((await syncPaseoRuntime(paths, install)).changed).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("a rebuilt node, longer than before");
   });
@@ -1484,7 +1540,7 @@ describe("Paseo install", () => {
 
     // A node switch: the old prefix is gone, the copy follows the new one.
     const second = fakeInstall(join(root, "node", "24.21.0"), "0.19.0");
-    rmSync(first, { recursive: true });
+    rmSync(join(root, "node", "24.20.0"), { recursive: true });
     expect((await syncPaseoRuntime(paths, second)).changed).toBe(true);
     expect(readFileSync(join(paths.paseoRuntime, "bin", "paseo"), "utf8")).toBe("0.19.0");
     const cli = join(paths.paseoRuntime, "lib", "node_modules", "@getpaseo", "cli");
@@ -1522,11 +1578,12 @@ describe("provisioning", () => {
 
   beforeEach(() => {
     repo = makeRepo(join(root, "app"));
-    const install = join(root, "install");
-    mkdirSync(join(install, "bin"), { recursive: true });
-    writeFileSync(join(install, "bin", "node"), "");
-    mkdirSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
-    writeFileSync(join(install, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
+    const prefix = join(root, "install");
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+    writeFileSync(join(prefix, "bin", "node"), "");
+    mkdirSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "bin"), { recursive: true });
+    writeFileSync(join(prefix, "lib", "node_modules", "@getpaseo", "cli", "package.json"), '{"version":"0.18.2"}');
+    const install: PaseoInstall = { node: join(prefix, "bin", "node"), cli: join(prefix, "lib", "node_modules", "@getpaseo", "cli") };
     calls = [];
     inspectMounts = [];
     skillsMounted = true;
