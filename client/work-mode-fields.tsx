@@ -111,16 +111,25 @@ export function WorkModeFields({
 function RepoBranchRow({ repo, value, onChange }: { repo: ProjectRepo; value: string; onChange(branch: string): void }) {
   const branches = useHostBranches(repo.path);
   const names = branches.data?.branches ?? [];
+  const missing = Boolean(branches.data) && !names.includes(value);
   const options: SelectOption<string>[] = (names.includes(value) ? names : [value, ...names]).map((branch) => ({
     value: branch,
     label: branch,
-    description: branch === repo.branch ? "The project's default" : branch === branches.data?.current ? "Checked out on this host" : undefined,
+    description:
+      missing && branch === value
+        ? "Not found in this repository"
+        : branch === repo.branch
+          ? "The project's default"
+          : branch === branches.data?.current
+            ? "Checked out on this host"
+            : undefined,
   }));
   return (
     <View style={{ gap: 2 }}>
       <Field label={`${GUEST_WORKSPACES}/${repo.name}`} hint={`From ${repo.path}`}>
         <Combobox<string> value={value} options={options} onChange={onChange} accessibilityLabel={`${repo.name} base branch`} searchPlaceholder="Search branches…" />
       </Field>
+      {missing ? <HelperText tone="warning">{`${repo.path} has no branch ${value} now: choose another.`}</HelperText> : null}
       {branches.error ? <HelperText tone="warning">{`Its branches could not be read: ${errorMessage(branches.error)}`}</HelperText> : null}
     </View>
   );

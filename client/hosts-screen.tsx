@@ -882,7 +882,8 @@ export function SandboxHostsScreen({ theme, layout, navigation }: PluginScreenPr
               ? "This permanently deletes the VM, its agents and chat history, its work folder and the plugin's copies of its repositories: commits not pushed or fetched into your repositories are lost. Fetch commits first and run each command in its repository. Your repositories and the additional folders stay on this host, untouched."
               : "This permanently deletes the VM, its agents and chat history, and its staging clone. Make sure you have fetched any commits you want to keep first. The additional folders stay on this host, untouched."}
         </HelperText>
-        {removing?.mode === "work" ? <WorkRepositories record={removing} compact /> : null}
+        {/* The live record (a Start in the dialog shows), the one clicked once it has left the list. */}
+        {removing?.mode === "work" ? <WorkRepositories record={hosts.find((host) => host.name === removing.name) ?? removing} compact /> : null}
       </Dialog>
     </Frame>
   );

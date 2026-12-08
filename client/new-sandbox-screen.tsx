@@ -203,8 +203,11 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
 
   const repository = branches.data?.repository ?? null;
   const settingsReady = settings.status === "ready";
+  // In work mode the folder picked before (hidden) is not the sandbox's: its choices are not used.
+  const ownRepository = working ? null : repository;
   function repositoryMix() {
     if (settings.status !== "ready") return;
+    const repository = ownRepository;
     const own = repository ? knownMix(settings.values.hostAgents[repository] ?? []) : [];
     const last = own.length > 0 ? own : knownMix(settings.values.hostAgentsDefault);
     setMix(last.length > 0 ? last : [...DEFAULT_MIX]);
@@ -212,6 +215,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   // Each repository starts from the mode and extra folders last chosen for it.
   function repositoryWorkspace() {
     if (settings.status !== "ready") return;
+    const repository = ownRepository;
     setMode(repository ? (settings.values.hostWorkspaceMode[repository] ?? "clone") : "clone");
     // A sibling worktree remembered as an extra is this folder itself here: left out.
     const root = branches.data?.root;
@@ -493,7 +497,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const templateKeys = template ? storedSecrets(template) : [];
   const blocker = (working && workProblem !== "Choose a project." ? workProblem : null) ?? accessIssue ?? goneIssue ?? templateIssue ?? readIssue ?? (countPending ? "Counting uncommitted changes…" : null);
   const skillsSummary = libraryNames || profiles !== null ? shownProfiles.map(profileSummary).join(" · ") || "No agent yet" : "Every library skill for every agent";
-  const mcpSummary = registryNames || mcp !== null ? String(shownMcp.length) : "Repository's pre-selection";
+  const mcpSummary = registryNames || mcp !== null || working ? String(shownMcp.length) : "Repository's pre-selection";
   const templateOptions: SelectOption<string>[] = [
     { value: "", label: "No template", description: "Start from this repository's own choices" },
     ...(templates.data?.templates ?? []).map((entry) => ({ value: entry.id, label: entry.name, description: templateLine(entry) })),
@@ -1113,6 +1117,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
         <>
           <CompactStickyFooter
             repoName={working ? (workProject?.name ?? null) : repoDisplayName}
+            waiting={working ? "Select a project to continue" : "Select a repository to continue"}
             branch={
               working
                 ? newBranch.trim() || (workProject ? "each repository's base" : null)
@@ -1454,6 +1459,7 @@ function WorkspaceSummaryCard({
 
 function CompactStickyFooter({
   repoName,
+  waiting,
   branch,
   agents,
   advancedSummary,
@@ -1463,6 +1469,8 @@ function CompactStickyFooter({
   onSubmit,
 }: {
   repoName: string | null;
+  /** Shown while nothing is chosen. */
+  waiting: string;
   branch: string | null;
   agents: readonly CatalogAgent[];
   advancedSummary: string;
@@ -1476,7 +1484,7 @@ function CompactStickyFooter({
     <StickyBar>
       <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
         <Text numberOfLines={1} style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>
-          {repoName ? `${repoName}${branch ? ` / ${branch}` : ""}` : "Select a repository to continue"}
+          {repoName ? `${repoName}${branch ? ` / ${branch}` : ""}` : waiting}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
           {agents.length > 0 ? (

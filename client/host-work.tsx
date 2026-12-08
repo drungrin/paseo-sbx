@@ -51,8 +51,8 @@ export function WorkRepositories({ record, compact = false }: { record: WorkReco
           />
           {!running && (record.state === "stopped" || record.state === "archived") ? (
             <Button
-              label="Start"
-              busyLabel="Starting…"
+              label={record.state === "archived" ? "Restore" : "Start"}
+              busyLabel={record.state === "archived" ? "Restoring…" : "Starting…"}
               size="sm"
               variant="secondary"
               busy={start.isPending}

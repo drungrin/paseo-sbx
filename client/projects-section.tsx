@@ -160,7 +160,8 @@ function ProjectRepoRow({
   const info = useHostBranches(settled.startsWith("/") ? settled : null);
   const options: SelectOption<string>[] = [
     { value: "", label: "Checked out there", description: info.data?.current ? `Now ${info.data.current}` : undefined },
-    ...(info.data?.branches ?? []).map((branch) => ({ value: branch, label: branch })),
+    // Only the branches of the path shown: a row that took another's place waits for its own.
+    ...(settled === row.path.trim() ? (info.data?.branches ?? []) : []).map((branch) => ({ value: branch, label: branch })),
   ];
   const label = `Repository ${index + 1}`;
   return (
@@ -233,7 +234,7 @@ function EditProjectDialog({ project, projects, onClose }: { project: Project | 
       actions={
         <>
           <Button label="Cancel" variant="secondary" onPress={onClose} />
-          <Button label="Save project" busyLabel="Saving…" variant="primary" busy={save.isPending} disabled={invalid} onPress={submit} />
+          <Button label="Save project" busyLabel="Saving…" variant="primary" busy={save.isPending} onPress={submit} />
         </>
       }
     >
