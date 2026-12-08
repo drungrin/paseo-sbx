@@ -56,7 +56,11 @@ export function WorkRepositories({ record, compact = false }: { record: WorkReco
               size="sm"
               variant="secondary"
               busy={start.isPending}
-              onPress={() => start.mutate(record.name, { onSuccess: () => fetchCommits.reset() })}
+              onPress={() => {
+                // The refusal goes now, not when Start ends: a Fetch pressed once the host shows running must keep its result.
+                fetchCommits.reset();
+                start.mutate(record.name);
+              }}
             />
           ) : null}
           <HelperText>
