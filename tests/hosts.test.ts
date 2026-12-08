@@ -1470,6 +1470,12 @@ describe("Paseo install", () => {
     expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toThrow(/no Paseo CLI install/);
   });
 
+  it("falls back to the CLI next to node when the script is outside any CLI", () => {
+    const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
+    writeFileSync(join(root, "elsewhere.js"), "");
+    expect(findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toEqual(install);
+  });
+
   it("prefers the CLI the daemon runs over another one next to node", () => {
     const stale = fakeInstall(join(root, "usr"), "0.18.2");
     const running = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
