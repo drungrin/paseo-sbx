@@ -28,7 +28,7 @@ import { mcpUsers, usersLine } from "./library";
 
 /**
  * A sandbox host's MCP servers: what it is to have against what its gateway has loaded, changed live
- * with a switch per registered server (its repository's next sandboxes start with the same choice);
+ * with a switch per registered server (its repository's next sandboxes start with the same choice; not a work-folder sandbox's);
  * and, per agent, whether it gets them at all (`AgentMcpSection`).
  * The registry itself (register, sign-in commands, remove) is the MCP servers tab of Sandbox hosts.
  */

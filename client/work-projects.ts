@@ -111,6 +111,29 @@ export function workCreateFields(project: Pick<Project, "id" | "repos">, chosen:
   };
 }
 
+/**
+ * A work-folder host's network rules that come from its project's other repositories (the server
+ * gives it every repository's, `repositoriesOf`): each with the first repository it comes from, left
+ * out when `own` (the opened repository's, edited in Network) has it too.
+ */
+export function projectRules(
+  record: Pick<HostRecord, "repository" | "project">,
+  hostNetwork: Readonly<Record<string, readonly string[]>>,
+  own: readonly string[],
+): { resource: string; repo: string }[] {
+  const seen = new Set(own);
+  const result: { resource: string; repo: string }[] = [];
+  for (const repo of record.project?.repos ?? []) {
+    if (repo.repository === record.repository) continue;
+    for (const resource of hostNetwork[repo.repository] ?? []) {
+      if (seen.has(resource)) continue;
+      seen.add(resource);
+      result.push({ resource, repo: repo.name });
+    }
+  }
+  return result;
+}
+
 /** A work-folder host's repositories as Details shows them: where each is in the VM, where it came from, and how its fetched commits reach the user's repository. */
 export function workRepoRows(record: Pick<HostRecord, "name" | "project" | "openRepo">) {
   return (record.project?.repos ?? []).map((repo) => ({

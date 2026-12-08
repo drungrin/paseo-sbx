@@ -62,7 +62,9 @@ export function WorkRepositories({ record, compact = false }: { record: WorkReco
           <HelperText>
             {running
               ? "Brings the VM's branches of every repository into the plugin's copy of it on this host. Then run each command below in that repository."
-              : "Start the sandbox to fetch its commits: a stopped VM is not woken for it."}
+              : record.state === "stopped" || record.state === "archived"
+                ? `${record.state === "archived" ? "Restore" : "Start"} the sandbox to fetch its commits: a stopped VM is not woken for it.`
+                : "Fetching its commits needs the sandbox running."}
           </HelperText>
         </View>
         {fetchCommits.error ? <Alert tone="destructive" title="Fetch commits failed" description={errorMessage(fetchCommits.error)} /> : null}

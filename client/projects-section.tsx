@@ -158,10 +158,14 @@ function ProjectRepoRow({
   const tokens = useKitTokens();
   const settled = useSettled(row.path.trim(), 600);
   const info = useHostBranches(settled.startsWith("/") ? settled : null);
+  // Only the branches of the path shown: a row that took another's place waits for its own.
+  const own = settled === row.path.trim() && info.data ? info.data.branches : null;
+  // A branch kept (a saved project's, or the previous path's) that this repository does not have.
+  const missing = own !== null && row.branch !== "" && !own.includes(row.branch);
   const options: SelectOption<string>[] = [
     { value: "", label: "Checked out there", description: info.data?.current ? `Now ${info.data.current}` : undefined },
-    // Only the branches of the path shown: a row that took another's place waits for its own.
-    ...(settled === row.path.trim() ? (info.data?.branches ?? []) : []).map((branch) => ({ value: branch, label: branch })),
+    ...(missing ? [{ value: row.branch, label: row.branch, description: "Not found in this repository" }] : []),
+    ...(own ?? []).map((branch) => ({ value: branch, label: branch })),
   ];
   const label = `Repository ${index + 1}`;
   return (
@@ -197,6 +201,7 @@ function ProjectRepoRow({
         </View>
         <IconButton icon={<Icon name="Trash2" size={15} color={tokens.mutedForeground} />} accessibilityLabel={`Remove ${label.toLowerCase()}`} onPress={onRemove} size="sm" />
       </View>
+      {missing ? <HelperText tone="warning">{`This repository has no branch ${row.branch}: choose another.`}</HelperText> : null}
       {info.error && settled === row.path.trim() ? <HelperText tone="warning">{errorMessage(info.error)}</HelperText> : null}
       {problem ? <HelperText tone="destructive">{problem}</HelperText> : null}
     </View>

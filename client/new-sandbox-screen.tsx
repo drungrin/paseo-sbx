@@ -233,7 +233,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   useEffect(() => {
     if (templateId === null || !templates.data || template) return;
     pickTemplate(null);
-    setTemplateGone("The template picked was deleted: the form is back to this repository's own choices.");
+    setTemplateGone(working ? "The template picked was deleted: the form is back to the general defaults." : "The template picked was deleted: the form is back to this repository's own choices.");
   }, [templateId, templates.data, template]);
 
   // A template's context is only pre-selected: the switch goes on (once Kubernetes is available, even
@@ -499,7 +499,7 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
   const skillsSummary = libraryNames || profiles !== null ? shownProfiles.map(profileSummary).join(" · ") || "No agent yet" : "Every library skill for every agent";
   const mcpSummary = registryNames || mcp !== null || working ? String(shownMcp.length) : "Repository's pre-selection";
   const templateOptions: SelectOption<string>[] = [
-    { value: "", label: "No template", description: "Start from this repository's own choices" },
+    { value: "", label: "No template", description: working ? "Start from the general defaults" : "Start from this repository's own choices" },
     ...(templates.data?.templates ?? []).map((entry) => ({ value: entry.id, label: entry.name, description: templateLine(entry) })),
   ];
   // Why Save as template cannot go: a missing token is saved as missing, so only the rest is checked.
@@ -684,7 +684,16 @@ export function NewSandboxScreen({ theme, host, layout, navigation }: PluginScre
                 title={MODE_TEXT.work.title}
                 description={MODE_TEXT.work.description}
                 selected={working}
-                onPress={() => setWorking(true)}
+                onPress={() => {
+                  if (working) return;
+                  setWorking(true);
+                  // The folder's remembered agents and extra folders are not the work folder's: the
+                  // general defaults, as No template gives (a template's choices stay).
+                  if (!fromTemplate.current) {
+                    setMix(settings.status === "ready" && knownMix(settings.values.hostAgentsDefault).length > 0 ? knownMix(settings.values.hostAgentsDefault) : [...DEFAULT_MIX]);
+                    setExtras([]);
+                  }
+                }}
               />
             </View>
             <Divider />

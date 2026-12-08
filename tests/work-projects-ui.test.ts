@@ -4,6 +4,7 @@ import {
   hasProblems,
   projectDraftProblems,
   projectLine,
+  projectRules,
   projectRepoDrafts,
   projectSaveInput,
   suggestedRepoName,
@@ -143,5 +144,34 @@ describe("a work-folder host", () => {
     const row = { mode: "work" as const, workload: null, mix: [], template: null, mounts: [], skills: [], mcp: [], project: record.project };
     expect(hostRowLine(row).startsWith("Work folder · Shop (2 repositories) · ")).toBe(true);
     expect(hostRowLine({ ...row, project: null }).startsWith("Work folder · ")).toBe(true);
+  });
+});
+
+describe("a work-folder host's network rules", () => {
+  const record = {
+    repository: "git:/srv/code/web/.git",
+    project: {
+      id: "p-abcdef",
+      name: "Shop",
+      repos: [
+        { name: "api", source: "/srv/code/api", gitDir: "/srv/code/api/.git", repository: "git:/srv/code/api/.git", base: "main", newBranch: null, mirror: "/m/api.git" },
+        { name: "web", source: "/srv/code/web", gitDir: "/srv/code/web/.git", repository: "git:/srv/code/web/.git", base: "main", newBranch: null, mirror: "/m/web.git" },
+        { name: "lib", source: "/srv/code/lib", gitDir: "/srv/code/lib/.git", repository: "git:/srv/code/lib/.git", base: "main", newBranch: null, mirror: "/m/lib.git" },
+      ],
+    },
+  };
+  it("names the other repositories' rules, each once, leaving out the opened one's", () => {
+    const hostNetwork = {
+      "git:/srv/code/api/.git": ["registry.npmjs.org", "shared.example.com"],
+      "git:/srv/code/web/.git": ["cdn.example.com", "shared.example.com"],
+      "git:/srv/code/lib/.git": ["registry.npmjs.org", "pypi.org"],
+    };
+    expect(projectRules(record, hostNetwork, hostNetwork["git:/srv/code/web/.git"])).toEqual([
+      { resource: "registry.npmjs.org", repo: "api" },
+      { resource: "pypi.org", repo: "lib" },
+    ]);
+  });
+  it("is empty for a host of another mode", () => {
+    expect(projectRules({ repository: "git:/x/.git", project: null }, { "git:/x/.git": ["a.example.com"] }, ["a.example.com"])).toEqual([]);
   });
 });
