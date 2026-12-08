@@ -2,11 +2,15 @@ import { describe, expect, it } from "vitest";
 import { CATALOG, catalogAgent, WORKLOAD } from "../shared/catalog";
 import { isStored, neededImages, pendingDownloads, requireConfirmedDownloads, storedImages } from "../server/hosts/downloads";
 import { KUBECTL } from "../server/hosts/kube-kit";
+import { nodeBuild, nodeDownload, type NodeRuntime } from "../server/hosts/node-runtime";
 import type { SbxResult, SbxRunner } from "../server/hosts/sbx";
 
 const ok = (stdout = ""): SbxResult => ({ code: 0, stdout, stderr: "" });
 const claude = catalogAgent("claude")!;
 const pi = catalogAgent("pi")!;
+/** The VMs' Node.js, on this host (`here`) or not. */
+const node = (here = true): NodeRuntime => ({ build: () => nodeBuild("x64"), cached: () => (here ? "/pinned/bin/node" : null), ensure: async () => "/pinned/bin/node" });
+const N = node();
 
 /** An image as `sbx df --json` (sbx 0.55) lists one pulled by digest. */
 const listed = (ref: string) => ({ id: ref.slice(ref.indexOf("@") + 1), names: [ref.replace(/:[^/:@]+@/, "@")], size: 1 });
@@ -86,35 +90,57 @@ describe("image downloads", () => {
 
   it("lists what is not stored, the kubectl kit always, and everything when the store cannot be read", async () => {
     const everything = [WORKLOAD.ref, ...CATALOG.map((agent) => agent.ref)];
-    expect(await pendingDownloads(df(everything), [claude, pi], false)).toEqual({ downloads: [], cacheError: null });
-    const withoutPi = await pendingDownloads(df(everything.filter((ref) => ref !== pi.ref)), [claude, pi], true);
+    expect(await pendingDownloads(df(everything), N, [claude, pi], false)).toEqual({ downloads: [], cacheError: null });
+    const withoutPi = await pendingDownloads(df(everything.filter((ref) => ref !== pi.ref)), N, [claude, pi], true);
     expect(withoutPi.downloads.map((image) => [image.ref, image.note === null])).toEqual([
       [pi.ref, true],
       [KUBECTL.image, false],
     ]);
-    const unreadable = await pendingDownloads(async () => ({ code: 1, stdout: "", stderr: "sandboxd is not running" }), [claude], false);
+    const unreadable = await pendingDownloads(async () => ({ code: 1, stdout: "", stderr: "sandboxd is not running" }), N, [claude], false);
     expect(unreadable.downloads.map((image) => image.ref)).toEqual([WORKLOAD.ref, claude.ref]);
     expect(unreadable.cacheError).toMatch(/sandboxd is not running/);
   });
 
   it("reads sbx 0.55's own df output: its shell and Codex kit are stored, Pi's is not", async () => {
     const run: SbxRunner = async () => ok(SBX_055_DF);
-    expect(await pendingDownloads(run, [catalogAgent("codex")!], false)).toEqual({ downloads: [], cacheError: null });
-    expect((await pendingDownloads(run, [catalogAgent("codex")!, pi], false)).downloads.map((image) => image.ref)).toEqual([pi.ref]);
+    expect(await pendingDownloads(run, N, [catalogAgent("codex")!], false)).toEqual({ downloads: [], cacheError: null });
+    expect((await pendingDownloads(run, N, [catalogAgent("codex")!, pi], false)).downloads.map((image) => image.ref)).toEqual([pi.ref]);
   });
 
   it("refuses a VM that would download an image the request did not confirm, naming it and its source", async () => {
     const run = df([WORKLOAD.ref, claude.ref]);
-    await expect(requireConfirmedDownloads(run, [claude], false, undefined, "Nothing was created")).resolves.toBeUndefined();
-    await expect(requireConfirmedDownloads(run, [claude, pi], false, undefined, "Nothing was created")).rejects.toThrow(
-      `Nothing was created: sbx would download images that were not confirmed (Pi ${pi.version} kit (the agent's CLI): ${pi.ref} from Docker Hub)`,
+    await expect(requireConfirmedDownloads(run, N, [claude], false, undefined, "Nothing was created")).resolves.toBeUndefined();
+    await expect(requireConfirmedDownloads(run, N, [claude, pi], false, undefined, "Nothing was created")).rejects.toThrow(
+      `Nothing was created: it would download what was not confirmed (Pi ${pi.version} kit (the agent's CLI): ${pi.ref} from Docker Hub)`,
     );
-    await expect(requireConfirmedDownloads(run, [claude, pi], false, [claude.ref], "Nothing was changed")).rejects.toThrow(/^Nothing was changed: .*pi-mixin/);
-    await expect(requireConfirmedDownloads(run, [claude, pi], true, [pi.ref, KUBECTL.image], "Nothing was created")).resolves.toBeUndefined();
+    await expect(requireConfirmedDownloads(run, N, [claude, pi], false, [claude.ref], "Nothing was changed")).rejects.toThrow(/^Nothing was changed: .*pi-mixin/);
+    await expect(requireConfirmedDownloads(run, N, [claude, pi], true, [pi.ref, KUBECTL.image], "Nothing was created")).resolves.toBeUndefined();
     // A store the server cannot read: refused, saying why every image counts.
     const unreadable: SbxRunner = async () => ({ code: 1, stdout: "", stderr: "sandboxd is not running" });
-    await expect(requireConfirmedDownloads(unreadable, [claude], false, undefined, "Nothing was created")).rejects.toThrow(
+    await expect(requireConfirmedDownloads(unreadable, N, [claude], false, undefined, "Nothing was created")).rejects.toThrow(
       /The image store could not be read \(sbx df failed .*sandboxd is not running\), so every image counts as a download/,
     );
+  });
+
+  it("lists the VMs' Node.js first while it is not on this host, and refuses it unconfirmed", async () => {
+    const run = df([WORKLOAD.ref, claude.ref]);
+    const pinned = nodeDownload(nodeBuild("x64"));
+    expect(pinned).toEqual({
+      ref: "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.gz#sha256=87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
+      what: "Node.js 24.23.0 (linux-x64), which runs Paseo in each VM",
+      source: "nodejs.org",
+      note: null,
+    });
+    expect((await pendingDownloads(run, node(false), [claude, pi], false)).downloads.map((image) => image.ref)).toEqual([pinned.ref, pi.ref]);
+    expect((await pendingDownloads(run, node(true), [claude], false)).downloads).toEqual([]);
+    await expect(requireConfirmedDownloads(run, node(false), [claude], false, undefined, "Nothing was created")).rejects.toThrow(
+      /^Nothing was created: it would download what was not confirmed \(Node\.js 24\.23\.0 \(linux-x64\), which runs Paseo in each VM: https:\/\/nodejs\.org\/.* from nodejs\.org\)/,
+    );
+    await expect(requireConfirmedDownloads(run, node(false), [claude], false, [pinned.ref], "Nothing was created")).resolves.toBeUndefined();
+  });
+
+  it("refuses an architecture with no pinned Node.js when the confirmation asks", async () => {
+    const odd: NodeRuntime = { build: () => nodeBuild("s390x"), cached: () => null, ensure: async () => "" };
+    await expect(pendingDownloads(df([]), odd, [claude], false)).rejects.toThrow(/linux-x64 or linux-arm64; this host is s390x/);
   });
 });

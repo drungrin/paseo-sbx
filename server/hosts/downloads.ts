@@ -1,6 +1,7 @@
 import { WORKLOAD, type CatalogAgent } from "../../shared/catalog";
 import type { ImageDownload } from "../../shared/downloads";
 import { KIT_BUILDER, KUBECTL } from "./kube-kit";
+import { nodeDownload, type NodeRuntime } from "./node-runtime";
 import { sbxOk, type SbxRunner } from "./sbx";
 
 /**
@@ -8,7 +9,8 @@ import { sbxOk, type SbxRunner } from "./sbx";
  * workload and each agent's kit from Docker Hub when they are not in the instance's image store, and
  * builds the kubectl kit with sbx's kit builder. sbx's `--pull` does not govern kit downloads, so this
  * check is the gate: a creation or Recreate that would download an image nobody confirmed is refused
- * before anything is made or changed.
+ * before anything is made or changed. The Node.js that runs Paseo in the VMs (`NodeRuntime`), which
+ * the plugin itself downloads from nodejs.org, is listed and confirmed the same way.
  */
 
 /** An image a VM is made from, with whether the image store can prove it is there. */
@@ -79,11 +81,13 @@ export function isStored(ref: string, stored: ReadonlySet<string>): boolean {
 }
 
 /**
- * The images a VM with these agents would download: those not in the store, and those it cannot
- * tell. A store sbx cannot list lists them all, with why (`cacheError`).
+ * What a VM with these agents would download: the VMs' Node.js when it is not on this host, the
+ * images not in the store, and those it cannot tell. A store sbx cannot list lists every image, with
+ * why (`cacheError`).
  */
 export async function pendingDownloads(
   run: SbxRunner,
+  node: NodeRuntime,
   mix: readonly CatalogAgent[],
   kubernetes: boolean,
 ): Promise<{ downloads: ImageDownload[]; cacheError: string | null }> {
@@ -98,7 +102,7 @@ export async function pendingDownloads(
   const downloads = needed
     .filter((image) => !image.checkable || stored === null || !isStored(image.ref, stored))
     .map(({ checkable: _checkable, ...image }) => image);
-  return { downloads, cacheError };
+  return { downloads: [...(node.cached() ? [] : [nodeDownload(node.build())]), ...downloads], cacheError };
 }
 
 /**
@@ -107,15 +111,16 @@ export async function pendingDownloads(
  */
 export async function requireConfirmedDownloads(
   run: SbxRunner,
+  node: NodeRuntime,
   mix: readonly CatalogAgent[],
   kubernetes: boolean,
   confirmed: readonly string[] | undefined,
   nothing: string,
 ): Promise<void> {
-  const { downloads, cacheError } = await pendingDownloads(run, mix, kubernetes);
+  const { downloads, cacheError } = await pendingDownloads(run, node, mix, kubernetes);
   const missing = downloads.filter((image) => !confirmed?.includes(image.ref));
   if (missing.length === 0) return;
   const list = missing.map((image) => `${image.what}: ${image.ref} from ${image.source}`).join("; ");
   const why = cacheError ? ` The image store could not be read (${cacheError}), so every image counts as a download.` : "";
-  throw new Error(`${nothing}: sbx would download images that were not confirmed (${list}).${why} Confirm the download to go on.`);
+  throw new Error(`${nothing}: it would download what was not confirmed (${list}).${why} Confirm the download to go on.`);
 }
