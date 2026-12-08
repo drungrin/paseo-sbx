@@ -352,6 +352,25 @@ describe("Fetch commits' failure", () => {
     );
     expect(git(mirrorB, "rev-parse", "refs/remotes/sandbox/main")).toBe(git(repoB, "rev-parse", "main"));
   });
+
+  it("gives the whole fetch one time budget: a VM that hangs is not waited for again on each repository", async () => {
+    const repoA = makeRepo(join(root, "a"));
+    const repoB = makeRepo(join(root, "b"));
+    const mirrorA = await makeMirror("a", repoA, join(repoA, ".git"), mirrorPath(paths, "paseo-host-a-1", "a"));
+    const mirrorB = await makeMirror("b", repoB, join(repoB, ".git"), mirrorPath(paths, "paseo-host-a-1", "b"));
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    const tried = join(root, "tried");
+    writeFileSync(join(bin, "sbx"), `#!/bin/sh\necho "$5" >> '${tried}'\nexec sleep 30\n`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${path}`;
+    const repo = (name: string, source: string, mirror: string) => ({ name, source, gitDir: join(source, ".git"), repository: source, base: "main", newBranch: null, mirror });
+    const started = Date.now();
+    await expect(fetchWorkCommits(paths, "paseo-host-a-1", [repo("a", repoA, mirrorA), repo("b", repoB, mirrorB)], undefined, 1500)).rejects.toThrow(
+      /cannot fetch a's branches .*; out of time \(2 s\): b not fetched/,
+    );
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(readFileSync(tried, "utf8")).toBe("/workspaces/a\n");
+  });
 });
 
 describe("removing a work folder", () => {
@@ -487,6 +506,9 @@ describe("projects", () => {
     await expect(saveProject(holder, { name: "Dotfiles", repos: [{ name: "home", path: home }] })).resolves.toMatchObject({ name: "Dotfiles" });
     expect(existsSync(marker)).toBe(false);
     expect(listProjects(paths)).toEqual([]);
+    // Paseo's home (where its worktrees are) is no VM's to write: taken.
+    const inPaseo = makeRepo(join(paths.paseoHome, "worktrees", "app"));
+    await expect(saveProject(paths, { name: "Paseo worktree", repos: [{ name: "app", path: inPaseo }] })).resolves.toMatchObject({ name: "Paseo worktree" });
   });
 
   it("names a project file that cannot be read, and lists the others", async () => {

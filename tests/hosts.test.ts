@@ -4493,6 +4493,12 @@ exec "${realGit}" "$@"
       expect(daemons.start).not.toHaveBeenCalled();
     });
 
+    it("names the VM of a project with a / after its whole name", async () => {
+      const slashed = await saveProject(paths, { name: "Shop/Back", repos: [{ name: "a", path: repo }] });
+      const created = await createHost(deps, hostsApi, { project: slashed.id });
+      expect(created.record.name).toMatch(/^paseo-host-shop-back-[0-9a-f]{8}$/);
+    });
+
     it("runs no git in a repository inside the plugin's state, whatever the way in", async () => {
       // A clone in a VM's work folder, with a clean filter the VM wrote: it must never run here.
       const inState = makeRepo(join(paths.root, "work", "paseo-host-x-1", "app"));

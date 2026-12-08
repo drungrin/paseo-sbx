@@ -247,17 +247,31 @@ export interface FetchedRepo {
  * Brings every repository's branches from a running VM into its mirror, over `ext::` (`extUrl`): the
  * host's git runs only in the mirror, and only `git-upload-pack` in the VM reads the work folder.
  * A repository that fails does not stop the others: they are fetched, and then the failure is
- * thrown, naming each repository that failed and the ones fetched all the same.
+ * thrown, naming each repository that failed and the ones fetched all the same. The whole fetch has
+ * one time budget (a VM that stops answering holds the host's queue no longer than that): the
+ * repositories not tried within it, or once cancelled, are named too.
  */
-export async function fetchWorkCommits(paths: HostPaths, vm: string, repos: readonly WorkRepo[], signal?: AbortSignal): Promise<FetchedRepo[]> {
+export async function fetchWorkCommits(
+  paths: HostPaths,
+  vm: string,
+  repos: readonly WorkRepo[],
+  signal?: AbortSignal,
+  budgetMs = 600_000,
+): Promise<FetchedRepo[]> {
   ensureSbxStateLink(paths);
   const wrapper = writeExtWrapper(paths);
+  const deadline = Date.now() + budgetMs;
   const fetched: FetchedRepo[] = [];
   const failed: string[] = [];
-  for (const repo of repos) {
-    if (signal?.aborted) break;
+  for (const [index, repo] of repos.entries()) {
+    const left = deadline - Date.now();
+    if (signal?.aborted || left <= 0) {
+      const untried = repos.slice(index).map((item) => item.name).join(", ");
+      failed.push(`${signal?.aborted ? "cancelled" : `out of time (${Math.round(budgetMs / 1000)} s)`}: ${untried} not fetched`);
+      break;
+    }
     const { args, env } = fetchCommand(paths, repo.mirror, extUrl(wrapper, vm, repo.name));
-    const ran = await gitRun(args, 600_000, signal, env);
+    const ran = await gitRun(args, left, signal, env);
     if (!ran.ok) {
       failed.push(`cannot fetch ${repo.name}'s branches from the VM (${guestRepo(repo.name)}): ${ran.said}`);
       continue;
