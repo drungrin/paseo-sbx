@@ -254,7 +254,7 @@ describe("B's endpoints", () => {
       mkdirSync(bin, { recursive: true });
       writeFileSync(join(bin, "paseo"), '#!/bin/sh\n[ "$1 $2" = "daemon run" ] && echo "$SHELL $COLORTERM"\nexit 0\n', { mode: 0o755 });
       const run = () => spawnSync("sh", ["-c", daemonArgs(record, join(home, "rt")).at(-1)!], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" }).stdout.trim();
-      writeFileSync(join(bin, "getent"), "#!/bin/sh\necho 'agent:x:1000:1000:agent:/home/agent:/bin/sh'\n", { mode: 0o755 });
+      writeFileSync(join(bin, "getent"), "#!/bin/sh\n[ \"$1 $2\" = \"passwd $(id -un)\" ] || exit 2\necho 'agent:x:1000:1000:agent:/home/agent:/bin/sh'\n", { mode: 0o755 });
       expect(run()).toBe("/bin/sh truecolor");
       // No entry, or a login shell that is not there: bash.
       writeFileSync(join(bin, "getent"), "#!/bin/sh\nexit 2\n", { mode: 0o755 });
