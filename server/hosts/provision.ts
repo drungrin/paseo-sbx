@@ -41,7 +41,7 @@ export interface HostDeps {
   paths: HostPaths;
   run: SbxRunner;
   daemons: HostDaemons;
-  /** Root of this daemon's Paseo install (throws when there is none to mount). */
+  /** This daemon's Paseo install: its node binary and `@getpaseo/cli` package (throws when there is none to mount). */
   paseoInstall: () => PaseoInstall;
   readGateway: () => Gateway | null;
   freePort: () => Promise<number>;

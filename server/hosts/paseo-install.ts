@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { cp, rm } from "node:fs/promises";
 import {
   existsSync,
@@ -30,17 +31,47 @@ export interface PaseoInstall {
  * package that holds the script this process runs (the daemon's plugin process lives inside it), so
  * an npm prefix apart from node's (a system `/usr/bin/node` with `npm config prefix ~/.npm-global`)
  * works too; failing that, the CLI next to node. A daemon run by the desktop app's bundled runtime
- * has neither; it needs `npm install -g @getpaseo/cli`.
+ * has neither; it needs `npm install -g @getpaseo/cli`. A node that links Node's own shared
+ * libraries (a distribution package) is refused: the VM gets the binary alone, which cannot run there.
  */
-export function findPaseoInstall(execPath: string = process.execPath, entry: string | undefined = process.argv[1]): PaseoInstall {
+export function findPaseoInstall(
+  execPath: string = process.execPath,
+  entry: string | null = process.argv[1] ?? null,
+  libraries: (node: string) => string | null = lddOutput,
+): PaseoInstall {
   const node = realpathSync(execPath);
-  const cli = (entry && cliAbove(entry)) ?? cliPackage(join(dirname(dirname(node)), "lib", "node_modules", "@getpaseo", "cli"));
+  const besideNode = join(dirname(dirname(node)), "lib", "node_modules");
+  const cli = (entry ? cliAbove(entry) : null) ?? cliPackage(join(besideNode, "@getpaseo", "cli"));
   if (!cli) {
     throw new Error(
-      `no Paseo CLI install found for ${execPath}: sandbox hosts run the daemon's own install, which needs the daemon started from @getpaseo/cli installed with npm`,
+      `no Paseo CLI install found for ${execPath} (looked above ${entry ?? "no script"} and in ${besideNode}): sandbox hosts run the daemon's own install, which needs the daemon started from @getpaseo/cli installed with npm`,
+    );
+  }
+  const shared = sharedNodeLibrary(libraries(node));
+  if (shared) {
+    throw new Error(
+      `the node at ${node} links a shared ${shared}, as a distribution's package does: sandbox hosts copy the node binary alone into each VM, so they need a standalone node build (nodejs.org, NodeSource, nvm, mise and the like) running the daemon`,
     );
   }
   return { node, cli };
+}
+
+/** `ldd`'s output for `node`, or null when it cannot be read (no `ldd`, a static binary). */
+function lddOutput(node: string): string | null {
+  try {
+    return execFileSync("ldd", [node], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The shared library of Node's own (`libnode`, or `libuv` that Node otherwise builds in) that `ldd`'s
+ * output lists, if any. A standalone build links only the C and C++ runtime.
+ */
+export function sharedNodeLibrary(ldd: string | null): string | null {
+  const match = ldd?.match(/^\s*(lib(?:node|uv)\.so[^\s]*)/m);
+  return match ? match[1]! : null;
 }
 
 /** The `@getpaseo/cli` package folder holding `path`, if any. */

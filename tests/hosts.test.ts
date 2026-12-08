@@ -33,7 +33,7 @@ import {
 import { mountProblems } from "../server/hosts/mounts";
 import { hostDetails, isPaseoPort, listedSandbox, publishHostPort, reservedPorts, unpublishHostPort } from "../server/hosts/dashboard";
 import { ensureKubectlKit, KUBECTL } from "../server/hosts/kube-kit";
-import { findPaseoInstall, syncPaseoRuntime, type PaseoInstall } from "../server/hosts/paseo-install";
+import { findPaseoInstall, sharedNodeLibrary, syncPaseoRuntime, type PaseoInstall } from "../server/hosts/paseo-install";
 import { ensureSbxStateLink, hostPaths, type HostPaths } from "../server/hosts/paths";
 import { HostObserver, ARCHIVE_GRACE_MS, PROBE_TIMEOUT_MS, type HostActivity } from "../server/hosts/observer";
 import {
@@ -1441,25 +1441,52 @@ describe("Paseo install", () => {
     return { node: join(dir, "bin", "node"), cli };
   }
 
+  const standalone = () => null;
+
+  /** A plugin-process script inside the CLI at `cli`, as the daemon runs it. */
+  function pluginProcess(cli: string): string {
+    const server = join(cli, "node_modules", "@getpaseo", "server");
+    mkdirSync(join(server, "dist"), { recursive: true });
+    writeFileSync(join(server, "package.json"), JSON.stringify({ name: "@getpaseo/server" }));
+    writeFileSync(join(server, "dist", "plugin-process.js"), "");
+    return join(server, "dist", "plugin-process.js");
+  }
+
   it("finds the CLI next to node", () => {
     const install = fakeInstall(join(root, "node", "24.20.0"), "0.18.2");
-    expect(findPaseoInstall(install.node, undefined)).toEqual(install);
+    expect(findPaseoInstall(install.node, null, standalone)).toEqual(install);
     // A node with no CLI beside it, such as the desktop app's bundled runtime.
     mkdirSync(join(root, "bundled", "bin"), { recursive: true });
     writeFileSync(join(root, "bundled", "bin", "node"), "");
-    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), undefined)).toThrow(/no Paseo CLI install/);
+    expect(() => findPaseoInstall(join(root, "bundled", "bin", "node"), null, standalone)).toThrow(/no Paseo CLI install found for .* \(looked above no script/);
   });
 
   it("finds the CLI the daemon runs from in an npm prefix apart from node's", () => {
     // A system node with `npm config prefix ~/.npm-global`: the plugin process runs a script inside the CLI.
     const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
-    const server = join(install.cli, "node_modules", "@getpaseo", "server");
-    mkdirSync(join(server, "dist"), { recursive: true });
-    writeFileSync(join(server, "package.json"), JSON.stringify({ name: "@getpaseo/server" }));
-    writeFileSync(join(server, "dist", "plugin-process.js"), "");
-    expect(findPaseoInstall(install.node, join(server, "dist", "plugin-process.js"))).toEqual(install);
+    expect(findPaseoInstall(install.node, pluginProcess(install.cli), standalone)).toEqual(install);
     // A script outside any CLI falls back to node's prefix, which has none here.
-    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"))).toThrow(/no Paseo CLI install/);
+    writeFileSync(join(root, "elsewhere.js"), "");
+    expect(() => findPaseoInstall(install.node, join(root, "elsewhere.js"), standalone)).toThrow(/no Paseo CLI install/);
+  });
+
+  it("prefers the CLI the daemon runs over another one next to node", () => {
+    const stale = fakeInstall(join(root, "usr"), "0.18.2");
+    const running = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    expect(findPaseoInstall(stale.node, pluginProcess(running.cli), standalone).cli).toBe(running.cli);
+  });
+
+  it("refuses a node that links Node's shared libraries, which cannot run in the VM", () => {
+    const install = fakeInstall(join(root, "usr"), "0.19.0", join(root, "npm-global"));
+    const distro = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibnode.so.115 => /lib/x86_64-linux-gnu/libnode.so.115 (0x00007f1)\n\tlibuv.so.1 => /lib/x86_64-linux-gnu/libuv.so.1 (0x00007f2)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f3)\n`;
+    expect(() => findPaseoInstall(install.node, pluginProcess(install.cli), () => distro)).toThrow(/links a shared libnode\.so\.115.*standalone node build/);
+  });
+
+  it("tells a standalone node from one linking Node's shared libraries", () => {
+    const official = `\tlinux-vdso.so.1 (0x00007ffd)\n\tlibdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x1)\n\tlibstdc++.so.6 => /usr/lib/x86_64-linux-gnu/libstdc++.so.6 (0x2)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x3)\n\t/lib64/ld-linux-x86-64.so.2 (0x4)\n`;
+    expect(sharedNodeLibrary(official)).toBeNull();
+    expect(sharedNodeLibrary(null)).toBeNull();
+    expect(sharedNodeLibrary("\tlibuv.so.1 => /usr/lib/libuv.so.1 (0x1)\n\tlibc.so.6 => /usr/lib/libc.so.6 (0x2)\n")).toBe("libuv.so.1");
   });
 
   it("copies a CLI from an npm prefix apart from node's", async () => {
