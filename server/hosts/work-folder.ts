@@ -4,7 +4,7 @@ import { GUEST_SOURCES, GUEST_WORKSPACES } from "../../shared/workspace";
 import { MIRROR_SANDBOX_REFS, workFetchCommand, type WorkRepo } from "../../shared/projects";
 import { ensureSbxStateLink, type HostPaths } from "./paths";
 import { hostSbxEnv, sbxOk, type SbxRunner } from "./sbx";
-import { git, networkRemotes, remotesInOrder, type RemoteUrl } from "./staging";
+import { git, gitRun, networkRemotes, remotesInOrder, type RemoteUrl } from "./staging";
 import { canonicalPath } from "./workspace";
 
 /**
@@ -138,24 +138,30 @@ export async function cloneInput(repo: Pick<WorkRepo, "name" | "base" | "newBran
 }
 
 /**
- * Clones each repository missing in the VM (`CLONE_SCRIPT`), stopping at the first failure, then
- * checks that every `/workspaces/<name>` is a clone: a folder there that is not (left by the VM)
+ * Checks the VM's clones (`CHECK_SCRIPT`) and clones each repository missing there (`CLONE_SCRIPT`),
+ * stopping at the first failure, then checks again that every `/workspaces/<name>` is a clone: a folder there that is not (left by the VM)
  * fails, named, rather than open B on it.
  */
 export async function cloneWorkRepos(run: SbxRunner, vm: string, repos: readonly WorkRepo[], signal?: AbortSignal): Promise<void> {
+  const check = async () =>
+    (
+      await sbxOk(run, ["exec", "-i", vm, "sh", "-c", CHECK_SCRIPT], "check the VM's clones", {
+        input: `${repos.map((repo) => repo.name).join("\n")}\n`,
+        timeoutMs: 120_000,
+        signal,
+      })
+    )
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  // One exec when every clone is there (every Start after the first); one per missing one else.
+  const absent = new Set(await check());
+  if (absent.size === 0) return;
   for (const repo of repos) {
+    if (!absent.has(repo.name)) continue;
     await sbxOk(run, ["exec", "-i", vm, "sh", "-c", CLONE_SCRIPT], `clone ${repo.name} in the VM`, { input: await cloneInput(repo), timeoutMs: 600_000, signal });
   }
-  const missing = (
-    await sbxOk(run, ["exec", "-i", vm, "sh", "-c", CHECK_SCRIPT], "check the VM's clones", {
-      input: `${repos.map((repo) => repo.name).join("\n")}\n`,
-      timeoutMs: 120_000,
-      signal,
-    })
-  )
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const missing = await check();
   if (missing.length > 0) {
     throw new Error(
       `${missing.map((name) => guestRepo(name)).join(", ")} ${missing.length > 1 ? "are not git clones" : "is not a git clone"} in the VM: move ${missing.length > 1 ? "them" : "it"} aside in the VM (it is kept in the work folder), then Start again`,
@@ -246,7 +252,8 @@ export async function fetchWorkCommits(paths: HostPaths, vm: string, repos: read
   const fetched: FetchedRepo[] = [];
   for (const repo of repos) {
     const { args, env } = fetchCommand(paths, repo.mirror, extUrl(wrapper, vm, repo.name));
-    if ((await git(args, 600_000, signal, env)) === null) throw new Error(`cannot fetch ${repo.name}'s branches from the VM (${guestRepo(repo.name)})`);
+    const ran = await gitRun(args, 600_000, signal, env);
+    if (!ran.ok) throw new Error(`cannot fetch ${repo.name}'s branches from the VM (${guestRepo(repo.name)}): ${ran.said}`);
     const listed = await git(["-C", repo.mirror, "for-each-ref", "--format=%(refname)", `${MIRROR_SANDBOX_REFS}/`], 60_000, signal, env);
     if (listed === null) throw new Error(`cannot list the branches fetched into ${repo.mirror}`);
     const branches = listed

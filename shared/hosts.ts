@@ -400,8 +400,8 @@ export const reconcileHostsRpc = defineRpc({
 /**
  * Builds a sandbox host's VM again with these agents (its mix, now at the catalog's versions), keeping
  * its name, port, branch and staging clone. The VM's commits are first brought into the staging
- * clone, and nothing changes if that fails. Lost: uncommitted work in the VM, and B's agents and
- * their history. The host's own secrets in sbx go with the old VM; the new VM gets them again from
+ * clone, and nothing changes if that fails. Lost: uncommitted work in the VM (a work-folder host
+ * keeps it: its work folder is mounted again, nothing fetched), and B's agents and their history. The host's own secrets in sbx go with the old VM; the new VM gets them again from
  * the plugin's credentials copy of the host, `secrets` winning.
  */
 export const recreateHostRpc = defineRpc({
@@ -523,7 +523,7 @@ export const checkHostAccessRpc = defineRpc({
 /**
  * Work mode: brings the VM's branches of every repository into its mirror on this host, under
  * `refs/remotes/sandbox/` (forced: amend and rebase in the VM are followed; a branch deleted there
- * goes). Only on a running host, in its operation queue: a stopped one is started first. The
+ * goes). Only on a running host, in its operation queue: a stopped one is refused (Start it first). The
  * result has, per repository, the command that brings them into the user's repository
  * (`workFetchCommand`).
  */

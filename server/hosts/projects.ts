@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { PROJECT_ID, projectSchema, type Project } from "../../shared/projects";
 import type { HostPaths } from "./paths";
 import { checkBranchName, git, inspectSource } from "./staging";
+import { checkOutsideState } from "./workspace";
 
 /**
  * Projects on disk: one file per project (`projects/<id>.json`), as the templates are kept
@@ -18,7 +19,7 @@ function projectFile(paths: HostPaths, id: string): string {
   return join(projectsDir(paths), `${id}.json`);
 }
 
-/** A project, or null when there is none of that id (or its file cannot be read: logged). */
+/** A project, or null when there is none of that id; a file that cannot be read is an error that says why. */
 export function readProject(paths: HostPaths, id: string): Project | null {
   let text: string;
   try {
@@ -30,8 +31,7 @@ export function readProject(paths: HostPaths, id: string): Project | null {
   try {
     return projectSchema.parse(JSON.parse(text));
   } catch (error) {
-    console.warn(`[paseo-sbx] project ${id} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
+    throw new Error(`project ${id} cannot be read (${projectFile(paths, id)}): ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -47,7 +47,14 @@ export function listProjects(paths: HostPaths): Project[] {
   return files
     .flatMap((file) => {
       const id = file.endsWith(".json") ? file.slice(0, -".json".length) : "";
-      return PROJECT_ID.test(id) ? [readProject(paths, id)] : [];
+      if (!PROJECT_ID.test(id)) return [];
+      try {
+        return [readProject(paths, id)];
+      } catch (error) {
+        // Left out of the list, named in the log; creating from it or saving it says why.
+        console.warn(`[paseo-sbx] ${error instanceof Error ? error.message : String(error)}`);
+        return [];
+      }
     })
     .filter((project): project is Project => project !== null)
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -88,6 +95,11 @@ export async function saveProject(paths: HostPaths, input: SaveProjectInput, now
   if (taken) throw new Error(`a project named ${taken.name} already exists`);
   const repos = [];
   for (const repo of input.repos) {
+    try {
+      checkOutsideState(repo.path, paths);
+    } catch (error) {
+      throw new Error(`${repo.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const source = await inspectSource(repo.path).catch((error: unknown) => {
       throw new Error(`${repo.name}: ${error instanceof Error ? error.message : String(error)}`);
     });

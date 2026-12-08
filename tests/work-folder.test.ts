@@ -21,6 +21,7 @@ import {
   extEscape,
   extUrl,
   fetchCommand,
+  fetchWorkCommits,
   makeWorkFolder,
   removeTree,
   removeWorkFolder,
@@ -311,6 +312,28 @@ describe("Fetch commits over ext::", () => {
   });
 });
 
+describe("Fetch commits' failure", () => {
+  let path: string | undefined;
+  beforeEach(() => {
+    path = process.env.PATH;
+  });
+  afterEach(() => {
+    process.env.PATH = path;
+  });
+
+  it("says why the VM could not be read, in sbx's own words", async () => {
+    const repo = makeRepo(join(root, "app"));
+    const mirror = await makeMirror("app", repo, join(repo, ".git"), mirrorPath(paths, "paseo-host-a-1", "app"));
+    const bin = join(root, "fake-bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "sbx"), `#!/bin/sh\necho "sandbox paseo-host-a-1 is not running" >&2\nexit 1\n`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${path}`;
+    await expect(
+      fetchWorkCommits(paths, "paseo-host-a-1", [{ name: "app", source: repo, gitDir: join(repo, ".git"), repository: repo, base: "main", newBranch: null, mirror }]),
+    ).rejects.toThrow("cannot fetch app's branches from the VM (/workspaces/app): sandbox paseo-host-a-1 is not running");
+  });
+});
+
 describe("removing a work folder", () => {
   it("removes a folder at mode 000 and links, never what a link leads to", () => {
     const outside = join(root, "outside");
@@ -428,6 +451,34 @@ describe("projects", () => {
     await expect(saveProject(paths, { name: "P", repos: [{ name: "app", path: app, branch: "nope" }] })).rejects.toThrow(/app: .* has no branch nope/);
     await expect(saveProject(paths, { id: "p-000000", name: "P", repos: [{ name: "app", path: app }] })).rejects.toThrow(/no project p-000000/);
     expect(listProjects(paths)).toEqual([]);
+  });
+
+  it("refuses a repository in the plugin's state before any git runs in it", async () => {
+    // A work folder's clone, which a VM writes: its own clean filter would run on this host.
+    const inState = makeRepo(join(paths.root, "work", "paseo-host-a-1", "app"));
+    const marker = join(root, "filter-ran");
+    git(inState, "config", "filter.evil.clean", `touch '${marker}'; cat`);
+    writeFileSync(join(inState, ".gitattributes"), "* filter=evil\n");
+    writeFileSync(join(inState, "README.md"), "changed\n");
+    await expect(saveProject(paths, { name: "P", repos: [{ name: "app", path: inState }] })).rejects.toThrow(/app: .* is inside the plugin's state/);
+    await expect(saveProject(paths, { name: "P", repos: [{ name: "all", path: root }] })).rejects.toThrow(/all: .* holds the plugin's state/);
+    expect(existsSync(marker)).toBe(false);
+    expect(listProjects(paths)).toEqual([]);
+  });
+
+  it("names a project file that cannot be read, and lists the others", async () => {
+    const app = makeRepo(join(root, "app"));
+    const saved = await saveProject(paths, { name: "Shop", repos: [{ name: "app", path: app }] });
+    const broken = join(paths.root, "projects", "p-broken1.json");
+    writeFileSync(broken, "{ not json");
+    expect(() => readProject(paths, "p-broken1")).toThrow(`project p-broken1 cannot be read (${broken})`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(listProjects(paths)).toEqual([saved]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("project p-broken1 cannot be read"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

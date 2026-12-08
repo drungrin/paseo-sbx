@@ -1619,7 +1619,10 @@ describe("provisioning", () => {
   let node: NodeRuntime;
   /** Work mode: each clone script's stdin, what the check prints (the names not cloned), and what a clone does. */
   let cloneRuns: string[];
-  let cloneCheck: string;
+  /** What the fake check prints; null: the repositories not cloned yet (`cloned`). */
+  let cloneCheck: string | null;
+  /** `<vm>/<name>` of each clone the fake clone script made (the work folder keeps them). */
+  let cloned: Set<string>;
   let onClone: (vm: string, input: string) => Promise<SbxResult> = async () => ok();
 
   beforeEach(() => {
@@ -1663,15 +1666,21 @@ describe("provisioning", () => {
     storedRefs = [WORKLOAD.ref, ...CATALOG.map((agent) => agent.ref)];
     let nextPort = 41234;
     cloneRuns = [];
-    cloneCheck = "";
+    cloneCheck = null;
+    cloned = new Set();
     const run: SbxRunner = async (args, options) => {
       calls.push(args);
       // Work mode: the clone script and its check, with their values on stdin.
       if (args[0] === "exec" && args.at(-1) === CLONE_SCRIPT) {
         cloneRuns.push(options!.input!);
-        return onClone(args[2], options!.input!);
+        const result = await onClone(args[2], options!.input!);
+        if (result.code === 0) cloned.add(`${args[2]}/${options!.input!.split("\n")[0]}`);
+        return result;
       }
-      if (args[0] === "exec" && args.at(-1) === CHECK_SCRIPT) return ok(cloneCheck);
+      if (args[0] === "exec" && args.at(-1) === CHECK_SCRIPT) {
+        const names = options!.input!.split("\n").filter(Boolean);
+        return ok(cloneCheck ?? names.filter((repoName) => !cloned.has(`${args[2]}/${repoName}`)).map((repoName) => `${repoName}\n`).join(""));
+      }
       if (args[0] === "exec" && args.at(-1)?.includes("SBX_CRED_")) return ok(credentialEnv);
       if (args[0] === "exec" && args[1] === "-i" && args.at(-1)?.includes(".paseo-sbx-front-key")) frontKeys.push(options!.input!);
       else if (args[0] === "exec" && args[1] === "-i") guestConfig = JSON.parse(options!.input!);
@@ -4333,11 +4342,14 @@ exec "${realGit}" "$@"
     let atRm: boolean[];
     /** What `sbx ls --json` lists. */
     let listed: object[];
+    /** Whether `sbx rm` fails. */
+    let rmFails: boolean;
 
     beforeEach(async () => {
       onClone = async () => ok();
       atRm = [];
       listed = [];
+      rmFails = false;
       gitRun(repo, "remote", "add", "origin", "https://user:tok3n@github.com/acme/app.git");
       beta = makeRepo(join(root, "beta"));
       betaWt = join(root, "beta-wt");
@@ -4355,7 +4367,10 @@ exec "${realGit}" "$@"
             ...["a", "b"].map((name) => ({ host_path: mirrorOf(args[1], name), container_target: `/run/paseo-sbx/sources/${name}.git`, read_only: true })),
           ];
         }
-        if (args[0] === "rm") atRm.push(existsSync(folderOf(args[2])));
+        if (args[0] === "rm") {
+          atRm.push(existsSync(folderOf(args[2])));
+          if (rmFails) return { code: 1, stdout: "", stderr: "sbx: daemon not answering" };
+        }
         if (args[0] === "ls" && args[1] === "--json") {
           calls.push(args);
           return ok(JSON.stringify(listed));
@@ -4385,16 +4400,18 @@ exec "${realGit}" "$@"
       expect(gitRun(mirrorOf(name, "b"), "rev-parse", "refs/heads/feat")).toBe(gitRun(betaWt, "rev-parse", "HEAD"));
       expect(readFileSync(join(mirrorOf(name, "a"), "config"), "utf8")).not.toContain("tok3n");
       expect(gitRun(repo, "branch", "--list", "task-1")).toBe("");
-      // One clone script per repository, then the check, all before B's setup.
+      // The check, one clone script per missing repository, then the check again, all before B's setup.
       expect(cloneRuns).toEqual(["a\nmain\ntask-1\norigin\nurl origin https://github.com/acme/app.git\n", "b\nfeat\ntask-1\n\n"]);
       const at = (match: (args: string[]) => boolean) => calls.findIndex(match);
-      const cloned = at((args) => args.at(-1) === CLONE_SCRIPT);
-      const checked = at((args) => args.at(-1) === CHECK_SCRIPT);
+      const cloneAt = at((args) => args.at(-1) === CLONE_SCRIPT);
+      const firstCheck = at((args) => args.at(-1) === CHECK_SCRIPT);
+      const lastCheck = calls.findLastIndex((args) => args.at(-1) === CHECK_SCRIPT);
       const guest = at((args) => args[0] === "exec" && Boolean(args.at(-1)?.includes("/dev/urandom")));
-      expect(at((args) => args[0] === "inspect")).toBeLessThan(cloned);
-      expect(cloned).toBeLessThan(checked);
-      expect(checked).toBeLessThan(guest);
-      expect(calls[cloned].slice(0, 3)).toEqual(["exec", "-i", name]);
+      expect(at((args) => args[0] === "inspect")).toBeLessThan(firstCheck);
+      expect(firstCheck).toBeLessThan(cloneAt);
+      expect(cloneAt).toBeLessThan(lastCheck);
+      expect(lastCheck).toBeLessThan(guest);
+      expect(calls[cloneAt].slice(0, 3)).toEqual(["exec", "-i", name]);
       expect(hostsApi.workspaceCreates).toEqual([{ source: { kind: "directory", path: "/workspaces/a" }, title: "app/task-1" }]);
       expect(created.record).toMatchObject({
         mode: "work",
@@ -4467,11 +4484,36 @@ exec "${realGit}" "$@"
       };
       cloneCheck = "b\n";
       await expect(createHost(deps, hostsApi, { project: projectId })).rejects.toThrow("/workspaces/b is not a git clone in the VM");
-      expect(atRm).toEqual([true]);
+      // The build's undo removes the VM, and the work folder's undo makes sure of it first.
+      expect(atRm).toEqual([true, true]);
       expect(listRecords(paths)).toEqual([]);
       expect(readdirSync(paths.workDir)).toEqual([]);
       expect(readdirSync(paths.mirrorsDir)).toEqual([]);
       expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
+      expect(daemons.start).not.toHaveBeenCalled();
+    });
+
+    it("keeps the work folder and the copies of a failed creation whose VM could not be removed", async () => {
+      cloneCheck = "b\n";
+      rmFails = true;
+      await expect(createHost(deps, hostsApi, { project: projectId })).rejects.toThrow("/workspaces/b is not a git clone in the VM");
+      const [failed] = listRecords(paths);
+      expect(failed).toMatchObject({ state: "failed" });
+      expect(failed.error).toMatch(/not undone: .*its work folder and mirrors are kept, as the VM was not removed/);
+      expect(existsSync(folderOf(failed.name))).toBe(true);
+      expect(existsSync(mirrorOf(failed.name, "a"))).toBe(true);
+    });
+
+    it("a Start whose /workspaces/<name> is not a clone stops the VM and leaves B down, named", async () => {
+      const created = await createHost(deps, hostsApi, { project: projectId });
+      const name = created.record.name;
+      updateRecord(paths, name, { state: "stopped" });
+      daemons.start.mockClear();
+      cloneCheck = "b\n";
+      const before = calls.length;
+      await expect(startHost(deps, hostsApi, name)).rejects.toThrow("/workspaces/b is not a git clone in the VM");
+      expect(readRecord(paths, name)).toMatchObject({ state: "stopped", error: expect.stringContaining("/workspaces/b is not a git clone") });
+      expect(calls.slice(before).some((args) => args[0] === "stop" && args[1] === name)).toBe(true);
       expect(daemons.start).not.toHaveBeenCalled();
     });
 
@@ -4492,8 +4534,9 @@ exec "${realGit}" "$@"
       expect(existsSync(mirrorOf(name, "a"))).toBe(true);
       const create = recreated.find((args) => args[0] === "create")!;
       expect(beforeSkills(create).slice(-6, -1)).toEqual([WORKLOAD.ref, folder, `${folder}:/workspaces`, `${mirrorOf(name, "a")}:/run/paseo-sbx/sources/a.git:ro`, `${mirrorOf(name, "b")}:/run/paseo-sbx/sources/b.git:ro`]);
-      expect(cloneRuns).toHaveLength(2);
-      expect(recreated.findIndex((args) => args[0] === "rm")).toBeLessThan(recreated.findIndex((args) => args.at(-1) === CLONE_SCRIPT));
+      // The clones are in the work folder: only the check runs, after the old VM went.
+      expect(cloneRuns).toEqual([]);
+      expect(recreated.findIndex((args) => args[0] === "rm")).toBeLessThan(recreated.findIndex((args) => args.at(-1) === CHECK_SCRIPT));
       expect(hostsApi.workspaceCreates.at(-1)).toEqual({ source: { kind: "directory", path: "/workspaces/a" }, title: "app/main" });
       expect(after).toMatchObject({ state: "active", mode: "work", workFolder: folder, project: created.record.project, mix: [{ id: "claude" }, { id: "codex" }] });
 
@@ -4530,10 +4573,12 @@ exec "${realGit}" "$@"
       const name = created.record.name;
       updateRecord(paths, name, { state: "archived", workspaceId: null });
       const order: string[] = [];
-      onClone = async () => {
-        order.push("clone");
+      onClone = async (_vm, input) => {
+        order.push(`clone ${input.split("\n")[0]}`);
         return ok();
       };
+      // a is still cloned there; b was moved aside in the VM.
+      cloned.delete(`${name}/b`);
       daemons.start.mockImplementation(() => order.push("B"));
       const opened: unknown[] = [];
       hostsApi.client = (async () => ({
@@ -4546,8 +4591,14 @@ exec "${realGit}" "$@"
         async dispose() {},
       })) as never;
       await expect(startHost(deps, hostsApi, name)).resolves.toMatchObject({ state: "active", workspaceId: "ws_2" });
-      expect(order).toEqual(["clone", "clone", "B"]);
+      expect(order).toEqual(["clone b", "B"]);
       expect(opened).toEqual([{ cwd: "/workspaces/b" }]);
+
+      // Every clone there: the check alone, then B.
+      updateRecord(paths, name, { state: "stopped" });
+      order.length = 0;
+      await startHost(deps, hostsApi, name);
+      expect(order).toEqual(["B"]);
 
       // A work folder that is gone stops the Start, named.
       updateRecord(paths, name, { state: "stopped" });

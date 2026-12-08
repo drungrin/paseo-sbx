@@ -8,15 +8,32 @@ import { killOnAbort } from "./sbx";
  * hook through it; `status` still runs the clean filters the repository's config defines, as the
  * user's own git does there.
  */
-export function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+export async function git(args: string[], timeoutMs = 120_000, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+  const ran = await gitRun(args, timeoutMs, signal, env);
+  return ran.ok ? ran.stdout : null;
+}
+
+/**
+ * `git`, with what it said on a failure: the first line of its stderr, where the cause comes before
+ * git's own advice (a transport's own message, then "fatal: Could not read from remote repository."),
+ * or the failure itself.
+ */
+export function gitRun(
+  args: string[],
+  timeoutMs = 120_000,
+  signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ ok: true; stdout: string } | { ok: false; said: string }> {
   return new Promise((resolve) => {
     const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
       { timeout: timeoutMs, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...(env ? { env } : {}) },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         release();
-        resolve(error ? null : stdout.trim());
+        if (!error) return resolve({ ok: true, stdout: stdout.trim() });
+        const first = `${stderr ?? ""}`.split("\n").map((line) => line.trim()).find(Boolean);
+        resolve({ ok: false, said: (first ?? error.message).slice(0, 300) });
       },
     );
     // Calls back once git has exited, so a cancelled clone has let go of its folder.

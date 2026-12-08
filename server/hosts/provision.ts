@@ -27,7 +27,7 @@ import { checkRules, syncRules, syncRulesStarted } from "./rules";
 import { applyRepositoryRules, hostRules } from "./network";
 import { listedSandbox, publishedPorts, reservedPorts, restorePorts, withPort } from "./dashboard";
 import { inspectedMounts, mountProblems } from "./mounts";
-import { canonicalPath, checkFolder, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, projectFolders, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
+import { canonicalPath, checkFolder, checkOutsideState, folderProblem, inspectFolder, missingFolders, missingMessage, mountInputOf, planMounts, projectFolders, requestedMounts, workspaceArgs, worktreeGitDirs, type PlannedMounts } from "./workspace";
 import { makeMirror, mirrorPath, removeMirrors } from "./mirrors";
 import { hasBranch, readProject } from "./projects";
 import { cloneWorkRepos, fetchWorkCommits, guestRepo, makeWorkFolder, removeWorkFolder, workFolderOf, type FetchedRepo } from "./work-folder";
@@ -208,6 +208,11 @@ async function prepareWork(input: CreateHostInput, paths: HostPaths): Promise<{ 
   let uncommitted = 0;
   for (const repo of project.repos) {
     const failed = (error: unknown) => new Error(`${repo.name}: ${message(error)}`);
+    try {
+      checkOutsideState(repo.path, paths);
+    } catch (error) {
+      throw failed(error);
+    }
     const info = await inspectSource(repo.path).catch((error: unknown) => {
       throw failed(error);
     });
@@ -275,6 +280,7 @@ export async function prepareHost(input: CreateHostInput, deps: Pick<HostDeps, "
     source = { root: folder.root, branch: folder.branch, uncommitted: 0 };
     gitDir = folder.gitDir && checkFolder(folder.gitDir, deps.paths);
   } else {
+    checkOutsideState(input.source, deps.paths);
     source = await inspectSource(input.source);
   }
   const mounts = input.mounts ?? [];
@@ -806,11 +812,16 @@ export async function createHost(
         if (input.newBranch) await startBranch(staging, input.newBranch);
       }
       if (work) {
-        // Its work folder and mirrors go the way Remove takes them, once git has let go of them.
+        // Its work folder and mirrors go the way Remove takes them, once git has let go of them and
+        // only once the VM is gone (removed again here: nothing if the build's undo removed it, or
+        // never made it), never under a VM that still mounts them.
         makeWorkFolder(deps.paths, name);
         let copying: Promise<unknown> = Promise.resolve();
         undo.push(async () => {
           await copying.catch(() => undefined);
+          await removeSandbox(deps.run, name).catch((error: unknown) => {
+            throw new Error(`its work folder and mirrors are kept, as the VM was not removed (${message(error)})`);
+          });
           removeWorkFolder(deps.paths, name);
           removeMirrors(deps.paths, name);
         });
@@ -1058,13 +1069,15 @@ export function recreatedProfiles(
  *    If that fails, B is started again as it was and nothing has changed. A direct-mode VM has
  *    nothing to save: its work is in the folder; nor has a work-folder one, whose work (commits,
  *    uncommitted changes, untracked files) is in its work folder, never touched here.
- * 2. B's registration and the VM go (with the VM: uncommitted work, B's agents and their history,
- *    the host's own secrets and its sandbox-scoped rules).
- * 3. The VM is made again from the staging clone (clone mode) or over the folder (direct mode)
- *    (`buildSandbox`), with the same resources, and the ports the record keeps are published again.
+ * 2. B's registration and the VM go (with the VM: uncommitted work in clone mode, B's agents and
+ *    their history, the host's own secrets and its sandbox-scoped rules).
+ * 3. The VM is made again from the staging clone (clone mode), over the folder (direct mode) or
+ *    over the work folder and its mirrors (work mode) (`buildSandbox`), with the same resources,
+ *    and the ports the record keeps are published again.
  *
  * Past step 1, a failure (or Cancel) takes away what the new build made and leaves the record
- * failed, with the staging clone or the folder as they were: Recreate again, or Remove.
+ * failed, with the staging clone, the folder or the work folder as they were: Recreate again, or
+ * Remove.
  */
 export async function recreateHost(deps: HostDeps, hosts: HostsApi, name: string, input: RecreateHostInput): Promise<HostRecord> {
   const record = readRecord(deps.paths, name);
@@ -1413,8 +1426,8 @@ export function workspaceCwd(record: Pick<HostRecord, "mode" | "openRepo" | "sta
 
 /**
  * Work mode: brings the VM's branches of every repository into its mirrors (`fetchWorkCommits`). Only
- * on an active host whose VM runs: a fetch never starts a VM the plugin does not watch, so a stopped
- * one is started first. The caller runs it in the host's operation queue.
+ * on an active host whose VM runs, and it never starts one: a stopped host is refused (Start comes
+ * first, with its B watched). The caller runs it in the host's operation queue.
  */
 export async function fetchHostCommits(deps: Pick<HostDeps, "paths" | "run">, name: string, signal?: AbortSignal): Promise<FetchedRepo[]> {
   const record = readRecord(deps.paths, name);

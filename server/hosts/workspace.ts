@@ -53,6 +53,21 @@ function forbiddenRoots(paths: HostPaths): { path: string; what: string }[] {
 }
 
 /**
+ * Refuses a repository the host's git is to read (`inspectSource` runs `git status`, whose clean
+ * filters run what the repository's config says) that is in, or holds, the plugin's state, Paseo's
+ * home or sbx's own state, compared canonical: a work folder there is written by a VM.
+ */
+export function checkOutsideState(raw: string, paths: HostPaths): void {
+  const real = canonicalPath(raw);
+  for (const root of forbiddenRoots(paths)) {
+    if (overlaps(real, root.path)) {
+      const where = real === root.path ? "is" : isInside(real, root.path) ? "is inside" : "holds";
+      throw new Error(`${raw} ${where} ${root.what} (${root.path}): no sandbox starts from it`);
+    }
+  }
+}
+
+/**
  * Checks a folder a VM is to get (an extra folder, or the workspace in direct mode) and returns its
  * canonical path: an existing folder with no colon (sbx's `PATH:TARGET:ro` syntax) or NUL, not `/`
  * nor the home itself, and neither inside nor holding the plugin's state, Paseo's home or sbx's

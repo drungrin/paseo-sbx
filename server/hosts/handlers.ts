@@ -110,7 +110,7 @@ import {
 import { isHostName, listRecords, readRecord, updateRecord } from "./records";
 import { repositoriesOf, repositoryKey, repositoryOf } from "./repository";
 import { inspectSource, listBranches } from "./staging";
-import { inspectFolder, missingFolders, missingMessage } from "./workspace";
+import { checkOutsideState, inspectFolder, missingFolders, missingMessage } from "./workspace";
 
 function checkedName(name: string): string {
   if (!isHostName(name)) throw new Error(`not a sandbox host: ${name}`);
@@ -181,6 +181,8 @@ export function registerHostHandlers(
   server.handle(cancelHostRpc, async ({ name }) => ({ cancelled: cancelCreation(checkedName(name)) }));
   server.handle(hostBranchesRpc, async ({ source, folders }) => {
     // Without `folders` (the UI before direct mode), a folder outside git or with no commit is an error, as before.
+    // `inspectSource` runs `git status`: never in a folder of the plugin's state, which a VM may write.
+    if (!folders) checkOutsideState(source, deps.paths);
     const info = folders ? await inspectFolder(source) : { ...(await inspectSource(source)), git: true };
     const branches = info.git ? await listBranches(info.root) : [];
     if (!folders && branches.length === 0) throw new Error(`${info.root} has no commit yet: a sandbox starts from one`);
