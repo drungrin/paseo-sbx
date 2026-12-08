@@ -2274,6 +2274,17 @@ describe("provisioning", () => {
     expect(readRecord(paths, name)).toMatchObject({ state: "failed", error: expect.stringContaining("timed out") });
   });
 
+  it("downloads nothing at plugin start: without the pinned Node.js, the copy keeps its node and the host comes up", async () => {
+    nodeHere = false;
+    mkdirSync(join(paths.paseoRuntime, "bin"), { recursive: true });
+    writeFileSync(join(paths.paseoRuntime, "bin", "node"), "the node the copy had", { mode: 0o755 });
+    writeRecord(paths, record({ registrationId: "hst_1", serverId: "srv_b", state: "active" }));
+    await bringUpHosts(deps);
+    expect(nodeDownloads).toBe(0);
+    expect(readFileSync(join(paths.paseoRuntime, "bin", "node"), "utf8")).toBe("the node the copy had");
+    expect(daemons.start).toHaveBeenCalledWith(expect.objectContaining({ name: "paseo-host-app-0123abcd" }));
+  });
+
   it("removes and starts a recorded sandbox host", async () => {
     const staging = join(paths.stagingDir, "paseo-host-app-0123abcd");
     mkdirSync(staging, { recursive: true });

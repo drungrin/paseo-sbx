@@ -9,7 +9,7 @@ This plugin gives each sandboxed workspace its own Docker Sandboxes microVM with
 1. clones the branch into a staging clone on this host: tracked files and history only, so untracked files such as `.env` and uncommitted changes stay here (in direct mode there is no clone: the VM gets your folder itself, read-write, any folder, on whatever is checked out);
 2. creates a VM from that clone (or over your folder), with the extra folders you chose, with sbx's `shell` workload and the chosen agents' kits, pinned in this release, in an sbx instance of the plugin's own (when sbx would download any of them, or the plugin the VMs' Node.js, it lists them with where they come from and asks first; see [Data and downloads](#data-and-downloads));
 3. gives it a host front (a server of that sandbox on this host's loopback) for your Host gateway, when the host has Claude and your host Claude settings name one, and for the chosen Kubernetes context, and opens the repository's network destinations;
-4. starts Paseo in the VM from a read-only copy of this daemon's install, registers it here as a connected host, `sbx · <repository>/<branch>`, and opens its workspace.
+4. starts Paseo in the VM from a read-only copy of this daemon's `@getpaseo/cli`, on a Node.js of the plugin's own, registers it here as a connected host, `sbx · <repository>/<branch>`, and opens its workspace.
 
 Leaving the screen loses nothing; **Cancel** undoes a creation.
 

@@ -126,7 +126,7 @@ describe("image downloads", () => {
     const run = df([WORKLOAD.ref, claude.ref]);
     const pinned = nodeDownload(nodeBuild("x64"));
     expect(pinned).toEqual({
-      ref: "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz#sha256=2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+      ref: "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.gz#sha256=87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
       what: "Node.js 24.23.0 (linux-x64), which runs Paseo in each VM",
       source: "nodejs.org",
       note: null,

@@ -595,7 +595,7 @@ export async function runtimeWithNode(deps: Pick<HostDeps, "paths" | "paseoInsta
  * Creates a sandbox host for a repository: in clone mode a staging clone (tracked files and history)
  * on the base branch or a new branch cut from it and a clone-mode VM; in direct mode a VM over the
  * folder itself, read-write. Both in the deny-by-default instance, with the extra folders, a copy of
- * this daemon's Paseo install (`syncPaseoRuntime`) mounted read-only, each agent's skills folder (its
+ * this daemon's `@getpaseo/cli` on the pinned Node.js (`syncPaseoRuntime`) mounted read-only, each agent's skills folder (its
  * profile) and its MCP servers (given, or the repository's pre-selection) as its fixed set, the host front's key and network rule, B started with a fresh home and
  * password, B registered here, and a workspace opened on B for the workspace folder. The record
  * shows the current step. A failed or cancelled step undoes the earlier ones and drops the record;

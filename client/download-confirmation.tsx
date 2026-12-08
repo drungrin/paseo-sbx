@@ -79,7 +79,7 @@ function DownloadDialog({ pending, onDecline, onConfirm }: { pending: Pending; o
         </>
       }
     >
-      <View accessibilityLabel="Images to download" style={{ gap: 12 }}>
+      <View accessibilityLabel="Downloads" style={{ gap: 12 }}>
         <HelperText>
           {`To ${verb} the VM, these downloads are needed, which may not be on this machine yet. The shell workload and the kits are pinned by digest, Node.js by its SHA-256; with Kubernetes, sbx's kit builder comes by its tag. Not now ${verb === "recreate" ? "changes" : "creates"} and downloads nothing.`}
         </HelperText>

@@ -510,8 +510,8 @@ function secureInstance(deps: HostDeps, fresh = false): Promise<boolean> {
 /**
  * The instance is secured (its settings keep the user's SSH agent and browser out of the VMs, and it
  * is signed in to Docker with its own sign-in; creations and Starts wait for this, and no B starts
- * if it fails); the Paseo copy the VMs mount follows this daemon's install (an upgrade or a node
- * switch reaches every B as it starts again); and B daemons of active sandbox hosts start. Runs at
+ * if it fails); the Paseo copy the VMs mount follows this daemon's `@getpaseo/cli` (an upgrade reaches
+ * every B as it starts again), never downloading the pinned Node.js here; and B daemons of active sandbox hosts start. Runs at
  * plugin start and again once the instance is signed in. A failure stays with its host.
  */
 export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise<void> {
@@ -537,7 +537,7 @@ export async function bringUpHosts(deps: HostDeps, afterSignIn = false): Promise
     // Never a download here: without the pinned Node.js yet, the copy keeps the node it has.
     const node = deps.node.cached();
     const synced = await syncPaseoRuntime(deps.paths, deps.paseoInstall(), node ? { path: node, version: deps.node.build().version } : null);
-    if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's install`);
+    if (synced.changed) console.warn(`[paseo-sbx] the sandbox hosts' Paseo copy was updated from this daemon's @getpaseo/cli`);
   } catch (error) {
     console.warn(`[paseo-sbx] updating the sandbox hosts' Paseo copy: ${error instanceof Error ? error.message : error}`);
   }
