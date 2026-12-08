@@ -9,7 +9,7 @@ import { checkTarget, GUEST_SOURCES, GUEST_WORKSPACES } from "../shared/workspac
 import { makeMirror, mirrorPath, removeMirrors } from "../server/hosts/mirrors";
 import { hostRules } from "../server/hosts/network";
 import { hostPaths, type HostPaths } from "../server/hosts/paths";
-import { listProjects, readProject, removeProject, saveProject } from "../server/hosts/projects";
+import { listProjects, readProject, readProjects, removeProject, saveProject } from "../server/hosts/projects";
 import { repositoriesOf } from "../server/hosts/repository";
 import { hostSbxEnv } from "../server/hosts/sbx";
 import { cloneStaging } from "../server/hosts/staging";
@@ -521,6 +521,8 @@ describe("projects", () => {
     try {
       expect(listProjects(paths)).toEqual([saved]);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("project p-broken1 cannot be read"));
+      // projects.list names it beside the others, so it does not vanish without a word.
+      expect(readProjects(paths)).toEqual({ projects: [saved], unreadable: [{ id: "p-broken1", error: expect.stringContaining("project p-broken1 cannot be read") }] });
     } finally {
       warn.mockRestore();
     }

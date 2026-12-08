@@ -35,29 +35,44 @@ export function readProject(paths: HostPaths, id: string): Project | null {
   }
 }
 
-/** Every project that can be read, by name. */
-export function listProjects(paths: HostPaths): Project[] {
+/** A project file that could not be read: its id and why. */
+export interface UnreadableProject {
+  id: string;
+  error: string;
+}
+
+/**
+ * Every project that can be read, by name, and the files that cannot (each named in the log too):
+ * `projects.list` shows them, so a project does not vanish from the list without a word.
+ */
+export function readProjects(paths: HostPaths): { projects: Project[]; unreadable: UnreadableProject[] } {
   let files: string[];
   try {
     files = readdirSync(projectsDir(paths));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { projects: [], unreadable: [] };
     throw error;
   }
-  return files
-    .flatMap((file) => {
-      const id = file.endsWith(".json") ? file.slice(0, -".json".length) : "";
-      if (!PROJECT_ID.test(id)) return [];
-      try {
-        return [readProject(paths, id)];
-      } catch (error) {
-        // Left out of the list, named in the log; creating from it or saving it says why.
-        console.warn(`[paseo-sbx] ${error instanceof Error ? error.message : String(error)}`);
-        return [];
-      }
-    })
-    .filter((project): project is Project => project !== null)
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const projects: Project[] = [];
+  const unreadable: UnreadableProject[] = [];
+  for (const file of files) {
+    const id = file.endsWith(".json") ? file.slice(0, -".json".length) : "";
+    if (!PROJECT_ID.test(id)) continue;
+    try {
+      const project = readProject(paths, id);
+      if (project) projects.push(project);
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      console.warn(`[paseo-sbx] ${why}`);
+      unreadable.push({ id, error: why });
+    }
+  }
+  return { projects: projects.sort((a, b) => a.name.localeCompare(b.name)), unreadable: unreadable.sort((a, b) => a.id.localeCompare(b.id)) };
+}
+
+/** Every project that can be read, by name (`readProjects` without the unreadable files). */
+export function listProjects(paths: HostPaths): Project[] {
+  return readProjects(paths).projects;
 }
 
 function writeProject(paths: HostPaths, project: Project): Project {
