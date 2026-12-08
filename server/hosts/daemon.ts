@@ -246,7 +246,8 @@ export async function readGuestPassword(run: SbxRunner, sandbox: string): Promis
 
 /**
  * `sbx exec` arguments that run B in the foreground: the Paseo copy in `paseoRuntime` (read-only
- * mount, kept by `syncPaseoRuntime`), the VM's tools, B's password from the VM, the Host gateway
+ * mount, kept by `syncPaseoRuntime`), the VM's tools, the VM user's login shell as `SHELL` and
+ * `COLORTERM=truecolor` for B's terminals, B's password from the VM, the Host gateway
  * through the host front (its route as the base URL, the VM's front key, read in the VM, as the
  * token), with Kubernetes the kubeconfigs, with Antigravity's endpoint its `modelProvider`, on a
  * per-agent VM each agent's skills and rules (`profileLinks`), and each agent's MCP on or off
@@ -264,6 +265,11 @@ export function daemonArgs(record: HostRecord, paseoRuntime: string): string[] {
   }
   const script = [
     `export PATH="${paseoRuntime}/bin:$HOME/.local/bin:$PATH" PASEO_LISTEN=0.0.0.0:${GUEST_PORT} PASEO_RELAY_ENABLED=false`,
+    // B's terminals start $SHELL (Paseo falls back to /bin/sh), and `sbx exec` sets none: the VM
+    // user's login shell, an interactive bash that reads the image's bashrc (banner, prompt), as
+    // `sbx exec -it <vm> bash` does. Paseo's terminal renders 24-bit colour; the image's prompt uses
+    // it when COLORTERM says so.
+    `SHELL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"; { [ -n "$SHELL" ] && [ -x "$SHELL" ]; } || SHELL=/bin/bash; export SHELL COLORTERM=truecolor`,
     // The VM's own kubeconfig first: what the VM writes goes there, and its current context wins.
     ...(record.kube && record.kubeAccess ? [`export KUBECONFIG="${GUEST_OWN_KUBECONFIG}:${GUEST_KUBECONFIG}"`] : []),
     ...(gateway ? [`ANTHROPIC_AUTH_TOKEN="$(cat "${GUEST_FRONT_KEY}")"`, "export ANTHROPIC_AUTH_TOKEN"] : []),
